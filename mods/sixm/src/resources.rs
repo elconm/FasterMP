@@ -648,7 +648,7 @@ fn ctrl_v_types_the_clipboard_and_nothing_else_reads_it() {
 /// `map.marks(list)`: this resource's marks on the map, a list of
 /// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
 /// also stand as the game's checkpoint beam). Nil or an empty list takes them
-/// off. All resources share the 20 the game is given. True when this build
+/// off. All resources share [`crate::race::MAX_MARKS`] (100). True when this build
 /// can draw them; false: show it another way.
 fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
     let (shared, owner) = (shared.clone(), vm.name().to_owned());

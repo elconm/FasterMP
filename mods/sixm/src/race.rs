@@ -25,8 +25,11 @@ use larp_mod_api::{Args, Mod, Vector3, natives as n};
 use mlua::Table;
 
 pub(crate) const RESOURCE: &str = "race";
-/// Four for the race itself and sixteen saved races' starts.
-pub(crate) const MAX_MARKS: usize = 20;
+/// Shared by every resource: the race's own (four, and a start for each saved race) and
+/// `map.marks` (banks, garages and the like on a roleplay server). The game's blip pool
+/// holds hundreds (428 counted in free roam, 2026-12-16), so a server can mark its
+/// places across the whole map; it was 20.
+pub(crate) const MAX_MARKS: usize = 100;
 /// How often live blips are checked against the game while nothing changes.
 const RECHECK: Duration = Duration::from_millis(500);
 /// `blip_style_objective`: the style the game's own missions give the place
@@ -1343,7 +1346,9 @@ mod tests {
         // Never more than the game is given.
         by.insert(
             "a-lot".to_owned(),
-            (0..30).map(|i| m(i as f32, "after", "Many")).collect(),
+            (0..MAX_MARKS + 10)
+                .map(|i| m(i as f32, "after", "Many"))
+                .collect(),
         );
         let all = merged(&by);
         assert_eq!(all.len(), MAX_MARKS);
@@ -1588,9 +1593,11 @@ mod tests {
     }
 
     #[test]
-    fn at_most_twenty_marks() {
+    fn at_most_max_marks() {
         let (mut e, mut t) = (Mock::default(), RaceMarks::default());
-        let want: Vec<Mark> = (0..25).map(|i| m(i as f32 * 10.0, "after", "x")).collect();
+        let want: Vec<Mark> = (0..MAX_MARKS + 5)
+            .map(|i| m(i as f32 * 10.0, "after", "x"))
+            .collect();
         t.reconcile(&want, &mut e);
         assert_eq!(e.handles.len(), MAX_MARKS);
     }

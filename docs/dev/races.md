@@ -266,7 +266,7 @@ same words. [The host](../../mods/sixm/src/game_notice.rs) builds each notice th
 (VISE's recipe, see the [attribution](attribution.md)) and posts it on the game's thread under the
 natives' lock; a new one from the same resource and of the same kind takes the last one's place
 (`_CLEAR_MESSAGE_REQUEST`). In the game: all five kinds drew from the `notice` command, and a race showed
-3, 2, GO! and "The race was called off." in the game's own. The markers are the game's: the script hands the host up to 20 marks
+3, 2, GO! and "The race was called off." in the game's own. The markers are the game's: the script hands the host up to 100 marks
 (`race.marks`: the next checkpoint, every one after it, the grid spot) and
 [the host](../../mods/sixm/src/race.rs) makes and removes them. Only the next checkpoint (the finish, once
 it is next) is one of the game's race checkpoints, so only it stands as a beam; the ones after it and the
