@@ -43,6 +43,24 @@ const ICON_SHOWN_AT: usize = 0x10;
 const BLIP_POOL: usize = 0x7BC_6828;
 const BLIP_MARKER_AT: usize = 0xC8;
 const BLIP_REMOVE_AT: usize = 0x14A;
+/// A blip's own handle (as `race.rs` reads it in `blipstyle list`).
+const BLIP_HANDLE_AT: usize = 0x140;
+
+/// Blips a script asked for (`map.marks`, `race.marks`), by handle. The game
+/// gives such a blip the id of its icon's kind, so a script's bank or garage
+/// would carry the same id as the game's own banks and garages and go with
+/// them in an empty world. These are never taken off.
+static KEPT: std::sync::Mutex<BTreeSet<i32>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Keeps `handle` on the map (`on`), or forgets it once it is removed.
+pub fn keep(handle: i32, on: bool) {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        kept.insert(handle);
+    } else {
+        kept.remove(&handle);
+    }
+}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -237,6 +255,7 @@ fn hide_icons(mut session: Option<&mut HiddenIcons>) -> Option<(u32, u32)> {
             }
         });
         let pool = ((base + BLIP_POOL) as *const usize).read();
+        let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if pool != 0 {
             let items = (pool as *const usize).read();
             let size = ((pool + 8) as *const u32).read() as usize;
@@ -249,7 +268,8 @@ fn hide_icons(mut session: Option<&mut HiddenIcons>) -> Option<(u32, u32)> {
                 }
                 let item = items + size * i;
                 let id = ((item + BLIP_MARKER_AT) as *const u32).read();
-                if MARKERS.contains(&id) || ids.contains(&id) {
+                let handle = ((item + BLIP_HANDLE_AT) as *const i32).read();
+                if (MARKERS.contains(&id) || ids.contains(&id)) && !kept.contains(&handle) {
                     let remove = (item + BLIP_REMOVE_AT) as *mut u8;
                     if remove.read() == 0 {
                         remove.write(1);
