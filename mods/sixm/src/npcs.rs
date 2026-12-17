@@ -10,7 +10,7 @@
 //! impact for its owner's game, which applies it through the game's own
 //! damage path, so everyone sees the reaction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -303,37 +303,22 @@ fn is_cop_group(group: u64) -> bool {
 }
 
 /// Why the sweep leaves this police officer, or `None` when it takes them: for
-/// `copprobe`, to see what lets one through.
-fn cop_kept_because(m: &Mod, g: Guid, player: Guid, placed: &HashSet<Guid>) -> Option<&'static str> {
-    if g == player { return Some("you"); }
-    if puppets::is_puppet(g) { return Some("a player"); }
+/// `copprobe`.
+fn cop_kept_because(g: Guid, player: Guid) -> Option<&'static str> {
+    if g == player || crate::skin::is_own(g) { return Some("you"); }
+    if puppets::player_of(g).is_some() { return Some("a player"); }
     if puppets::retired(g) { return Some("going already"); }
-    if crate::skin::is_own(g) || crate::objects::is_object(g) || crate::is_ours(g) { return Some("ours or a resource's"); }
-    if is_shared(g) { return Some("shared with other players"); }
-    if placed.contains(&g) { return Some("placed by a resource"); }
-    let car = world::vehicle_of(m, g)?;
-    if world::vehicle_of(m, player) == Some(car) { return Some("in your car"); }
-    if puppets::is_puppet(car) || puppets::retired(car) || crate::objects::is_object(car) || crate::is_ours(car) || crate::parked::protected_car(car) {
-        return Some("their car is ours or kept");
-    }
-    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car)).map_or(0, |r| r.int().clamp(0, 15));
-    let others = (-1..seats).filter_map(|seat| world::ped_in_seat(m, car, seat)).any(|p| !sweepable_cop(m, p, player, placed));
-    others.then_some("someone else in their car")
+    if puppets::is_puppet(g) { return Some("another player's game runs them: it takes them"); }
+    None
 }
 
-/// Whose people the sweep may take: the game's police, nothing a player, a
-/// resource (`placed`) or sixm has, and nothing shared with other players. The
-/// game's own scripts make some of its police too (population type 8, mission
-/// entities: a patrol car on 2026-12-17), so neither of those keeps one.
-fn sweepable_cop(m: &Mod, g: Guid, player: Guid, placed: &HashSet<Guid>) -> bool {
-    g != player
-        && !puppets::is_puppet(g)
-        && !puppets::retired(g)
-        && !crate::skin::is_own(g)
-        && !crate::objects::is_object(g)
-        && !crate::is_ours(g)
-        && !is_shared(g)
-        && !placed.contains(&g)
+/// The sweep takes every police officer there is in this game but players and
+/// the copies of people another player's game runs (that game takes those, or
+/// they would come straight back). The game's own scripts make some of its
+/// police too (population type 8, mission entities: a patrol car on
+/// 2026-12-17); a resource that places one sees it go.
+fn sweepable_cop(m: &Mod, g: Guid, player: Guid) -> bool {
+    cop_kept_because(g, player).is_none()
         && m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]))
 }
 
@@ -366,42 +351,43 @@ fn sweep_cops(m: &Mod, player: Guid) {
         *last = Some(now);
     }
     let Some(all) = crate::pool::peds() else { return };
-    let Some(placed) = crate::resources::placed_people() else { return };
     let mine = world::vehicle_of(m, player);
     let here = game::coords(m, player);
     let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
     let mut gone = 0;
     for g in all {
         if gone >= COP_SWEEP_MOST { break; }
-        if !world::exists(m, g) || !sweepable_cop(m, g, player, &placed) { continue; }
-        match world::vehicle_of(m, g) {
-            None => {
-                m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
-                delete_ambient(m, g);
-                gone += 1;
-            }
-            Some(car) => {
-                let free = mine != Some(car)
-                    && !puppets::is_puppet(car)
-                    && !puppets::retired(car)
-                    && !crate::objects::is_object(car)
-                    && !crate::is_ours(car)
-                    && !crate::parked::protected_car(car);
-                let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car)).map_or(0, |r| r.int().clamp(0, 15));
-                let occupants: Vec<Option<bool>> = (-1..seats)
-                    .map(|seat| world::ped_in_seat(m, car, seat).map(|p| sweepable_cop(m, p, player, &placed)))
-                    .collect();
-                if !car_goes(free, &occupants) { continue; }
-                m.log(&format!("cops: took a police car and {} in it {:.0} m away", occupants.iter().flatten().count(), far(car)));
-                for seat in -1..seats {
-                    if let Some(p) = world::ped_in_seat(m, car, seat) {
-                        delete_ambient(m, p);
-                    }
+        if !world::exists(m, g) || !sweepable_cop(m, g, player) { continue; }
+        let Some(car) = world::vehicle_of(m, g) else {
+            m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
+            delete_ambient(m, g);
+            gone += 1;
+            continue;
+        };
+        // The car goes too when only police sit in it and it is nobody's;
+        // otherwise only the officer does.
+        let free = mine != Some(car)
+            && !puppets::is_puppet(car)
+            && !crate::objects::is_object(car)
+            && !crate::is_ours(car)
+            && !crate::parked::protected_car(car);
+        let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car)).map_or(0, |r| r.int().clamp(0, 15));
+        let occupants: Vec<Option<bool>> = (-1..seats)
+            .map(|seat| world::ped_in_seat(m, car, seat).map(|p| sweepable_cop(m, p, player)))
+            .collect();
+        if car_goes(free, &occupants) {
+            m.log(&format!("cops: took a police car and {} in it {:.0} m away", occupants.iter().flatten().count(), far(car)));
+            for seat in -1..seats {
+                if let Some(p) = world::ped_in_seat(m, car, seat) {
+                    delete_ambient(m, p);
                 }
-                delete_car(m, car);
-                gone += 1;
             }
+            delete_car(m, car);
+        } else {
+            m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
+            delete_ambient(m, g);
         }
+        gone += 1;
     }
 }
 
@@ -548,7 +534,6 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
     let player = game::player_ped(m).ok_or("no player")?;
     let here = game::coords(m, player).ok_or("no player")?;
     let all = crate::pool::peds().ok_or("this build's ped list is not known")?;
-    let placed = crate::resources::placed_people().unwrap_or_default();
     let mut near: Vec<(f32, Guid)> = all.into_iter()
         .filter(|&g| g != player)
         .filter_map(|g| game::coords(m, g).map(|at| (at.distance(here), g)))
@@ -574,7 +559,7 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         let cop = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]));
         let mission = if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { " mission" } else { "" };
         let swept = if !cop { String::new() } else {
-            match cop_kept_because(m, g, player, &placed) {
+            match cop_kept_because(g, player) {
                 Some(why) => format!(" POLICE kept: {why}"),
                 None => " POLICE going".to_owned(),
             }
