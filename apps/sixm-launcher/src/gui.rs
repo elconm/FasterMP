@@ -1,5 +1,5 @@
 //! The launcher's window: started with no options (a double click). Finds the
-//! runners, shows what SixM will do with each, and runs the same steps as the
+//! runners, shows what FasterMP will do with each, and runs the same steps as the
 //! console (`act`) on a worker thread. The look is our own 80s neon sunset,
 //! drawn with shapes: no pictures, fonts or names from any game.
 
@@ -114,13 +114,13 @@ pub fn run() -> ExitCode {
     app.scan();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SixM Launcher")
+            .with_title("FasterMP Launcher")
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
     match eframe::run_native(
-        "SixM Launcher",
+        "FasterMP Launcher",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -290,12 +290,12 @@ impl App {
                                 Some(Instant::now() + std::time::Duration::from_secs(6));
                             (
                                 true,
-                                "The game is starting. Press F8 in game for SixM.".into(),
+                                "The game is starting. Press F8 in game for FasterMP.".into(),
                             )
                         }
                         Ok(()) if what == Act::Install => (
                             true,
-                            "SixM is installed. Play from here or from your usual launcher.".into(),
+                            "FasterMP is installed. Play from here or from your usual launcher.".into(),
                         ),
                         Ok(()) => (true, "Opened.".into()),
                         Err(e) => (false, e),
@@ -387,7 +387,7 @@ impl App {
             });
         ui.add_space(10.0);
 
-        // The game and where SixM goes.
+        // The game and where FasterMP goes.
         match self.shown.clone() {
             Some(Ok(s)) => {
                 ui.horizontal(|ui| {
@@ -403,7 +403,7 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    label(ui, "SIXM", 12.0, CYAN);
+                    label(ui, "FASTERMP", 12.0, CYAN);
                     label(ui, &short(&s.folder, 50), 12.0, DIM);
                     let (text, color) = if s.installed {
                         ("installed", GREEN)
@@ -420,7 +420,7 @@ impl App {
                 if s.hidden > 0 {
                     label(
                         ui,
-                        "An older SixM copy in a later folder is ignored by this runner.",
+                        "An older FasterMP copy in a later folder is ignored by this runner.",
                         12.0,
                         DIM,
                     );
@@ -483,8 +483,8 @@ impl App {
         }
         if let Some(busy) = self.busy {
             let what = match busy {
-                Act::Play => "Getting SixM ready and starting the game",
-                Act::Install => "Installing SixM",
+                Act::Play => "Getting FasterMP ready and starting the game",
+                Act::Install => "Installing FasterMP",
                 Act::OpenMods => "Opening the mods folder",
             };
             let dots = ".".repeat(1 + (t * 3.0) as usize % 3);
@@ -902,13 +902,13 @@ fn title(p: &Painter, r: Rect) {
         (vec2(5.0, 5.0), CYAN.gamma_multiply(0.85)),
         (vec2(3.0, 3.0), CYAN.gamma_multiply(0.4)),
     ] {
-        p.text(at + d, Align2::LEFT_TOP, "SIXM", font.clone(), c);
+        p.text(at + d, Align2::LEFT_TOP, "FASTERMP", font.clone(), c);
     }
     for dx in [0.0, 1.0, 2.0] {
         p.text(
             at + vec2(dx, 0.0),
             Align2::LEFT_TOP,
-            "SIXM",
+            "FASTERMP",
             font.clone(),
             PINK,
         );

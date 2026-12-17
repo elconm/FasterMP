@@ -54,7 +54,7 @@ pub struct General<'a> {
     /// The last server is joined when the game starts.
     pub autojoin: bool,
     pub discord: Option<bool>,
-    /// SixM updates itself; the build running, and what the updater said.
+    /// FasterMP updates itself; the build running, and what the updater said.
     pub updates: bool,
     pub build: u32,
     pub update_note: &'a str,
@@ -173,7 +173,7 @@ pub enum Action {
     /// The last server joined at start, or not.
     Autojoin(bool),
     Discord(bool),
-    /// SixM updates itself, or not.
+    /// FasterMP updates itself, or not.
     Updates(bool),
     /// Look for an update now.
     CheckUpdates,

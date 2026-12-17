@@ -15,14 +15,30 @@ function icon(path,cls){
   svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');if(cls)svg.setAttribute('class',cls);
   p.setAttribute('d',path);svg.append(p);return svg;
 }
-// Listings carry no picture: a flat tile in a colour picked from the name, with its initials.
+// A flat tile in a colour picked from the name, with its initials. A server with an icon
+// (sixm-icon, by server id) shows it over them; without one, or if it won't draw, the initials.
 // Dark tiles with a lighter letter of the same hue, beside the list site's lime.
 const TILE=[['#24331a','#c0fa54'],['#183033','#7fe0d2'],['#35281a','#f5c451'],['#2a2240','#b9a7ff'],['#3a1f27','#ff9bb0'],['#1a2a3d','#8fc3ff'],['#2f2f1c','#e3e07a'],['#23272d','#d6d9de']];
-function tile(name,cls){
+const ICONS=new Map();
+function tile(name,cls,id){
   let h=0;for(const c of name||'')h=(h*31+c.charCodeAt(0))>>>0;
   const words=(name||'?').replace(/[^\p{L}\p{N} ]/gu,' ').split(/\s+/).filter(Boolean);
   const t=el('span','tile '+(cls||''),(words.length>1?words[0][0]+words[1][0]:(words[0]||'?').slice(0,2)).toUpperCase());
-  [t.style.background,t.style.color]=TILE[h%TILE.length];t.setAttribute('aria-hidden','true');return t;
+  [t.style.background,t.style.color]=TILE[h%TILE.length];t.setAttribute('aria-hidden','true');
+  if(id){t.dataset.icon=id;showIcon(t);}
+  return t;
+}
+// Icons of servers the list no longer shows are dropped: the game forgets them too.
+function keepIcons(servers){
+  const live=new Set(servers.map(s=>s?.id));
+  for(const id of ICONS.keys())if(!live.has(id))ICONS.delete(id);
+}
+function showIcon(t){
+  t.querySelector('img')?.remove();
+  const src=ICONS.get(t.dataset.icon);if(!src)return;
+  const img=document.createElement('img');img.alt='';img.decoding='async';
+  // A picture that won't draw leaves the initials.
+  img.onerror=()=>img.remove();img.src=src;t.append(img);
 }
 function ping(ms){
   if(typeof ms!=='number')return {text:'—',cls:'none'};
@@ -172,7 +188,7 @@ function row(it){
   what.append(el('strong','',it.name),el('small','',it.visit&&ui.tab==='history'?(it.description?ago(it.visit.at)+' · '+it.description:ago(it.visit.at)):s?(s.compatible?it.description:'Needs another FasterMP version'):it.description));
   const tags=el('span','row-tags');for(const t of (it.tags||[]).slice(0,2))tags.append(el('span','',t));
   const p=s?ping(s.ping):{text:'',cls:''};
-  btn.append(tile(it.name),what,tags,el('span','ping '+p.cls,p.text),el('span','players',s?s.players+' / '+s.capacity:''));
+  btn.append(tile(it.name,'',s?.id),what,tags,el('span','ping '+p.cls,p.text),el('span','players',s?s.players+' / '+s.capacity:''));
   btn.onclick=()=>{ui.selected=it.key;renderSelection();};
   btn.onfocus=()=>{
     if(document.documentElement.dataset.sixmInput!=='pad'||ui.selected===it.key)return;
@@ -185,7 +201,7 @@ function card(it){
   btn.type='button';btn.dataset.pick=it.key;
   const what=el('span','what');what.append(el('strong','',it.name),el('small','',(it.visit.direct?'Joined by address · ':'Played ')+ago(it.visit.at)));
   const p=s?ping(s.ping):{text:'',cls:''};
-  btn.append(tile(it.name),what,el('span','ping '+p.cls,p.text),el('span','players',s?s.players+' / '+s.capacity:''));
+  btn.append(tile(it.name,'',s?.id),what,el('span','ping '+p.cls,p.text),el('span','players',s?s.players+' / '+s.capacity:''));
   btn.onclick=()=>{ui.selected=it.key;renderSelection();};
   return btn;
 }
@@ -199,7 +215,7 @@ function popCard(s,rank){
   btn.type='button';btn.dataset.pick=it.key;
   const what=el('span','what');what.append(el('strong','',it.name),el('small','',s.players+' playing'+(it.tags?.length?' · '+it.tags.slice(0,2).join(' · '):'')));
   const p=ping(s.ping);
-  btn.append(el('span','rank','#'+rank),tile(it.name),what,el('span','ping '+p.cls,p.text),el('span','players',s.players+' / '+s.capacity));
+  btn.append(el('span','rank','#'+rank),tile(it.name,'',s.id),what,el('span','ping '+p.cls,p.text),el('span','players',s.players+' / '+s.capacity));
   btn.onclick=()=>{ui.selected=it.key;renderSelection();};
   btn.classList.toggle('selected',ui.selected===it.key);
   return btn;
@@ -384,10 +400,17 @@ window.addEventListener('message',({data})=>{
   }
   // The Fluxer picture comes apart from the model: it would make that too big.
   if(data?.type==='sixm-picture'){ui.picture=typeof data.picture==='string'?data.picture:'';header(ui.header);return;}
+  // A server's icon, one a message (PNG only); null: back to the initials.
+  if(data?.type==='sixm-icon'){
+    if(typeof data.id!=='string')return;
+    if(typeof data.icon==='string'&&data.icon.startsWith('data:image/png;base64,'))ICONS.set(data.id,data.icon);else ICONS.delete(data.id);
+    document.querySelectorAll('.tile[data-icon]').forEach(t=>{if(t.dataset.icon===data.id)showIcon(t);});
+    return;
+  }
   if (data?.type === 'sixm-directory-park') {
     window.SixMRebinds?.hide();
     window.SixMPad?.dismiss(false,false);
-    hide('app',true);shell.reset();actions.reset();ui.pending=false;pop.keys=[];pop.at=0;$('popular').replaceChildren();
+    hide('app',true);shell.reset();actions.reset();ui.pending=false;pop.keys=[];pop.at=0;$('popular').replaceChildren();ICONS.clear();
     ui.model=null; ui.building=null; ui.visible=[]; ui.picture=''; ui.header=null; ui.setupKey=null; ui.nameError=''; ui.selected=null; ui.tab='servers'; ui.after=null;
     document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab==='servers')));
     txt('directError','');
@@ -401,12 +424,12 @@ window.addEventListener('message',({data})=>{
   if (data?.type === 'sixm-directory-part') {
     if(!ui.building || !Array.isArray(data.servers)) return;
     ui.building.servers.push(...data.servers);
-    if(data.done){ ui.model=ui.building; ui.building=null; window.SixMRebinds?.hide(); hide('app',false); render(); afterSettings(); }
+    if(data.done){ ui.model=ui.building; ui.building=null; keepIcons(ui.model.servers); window.SixMRebinds?.hide(); hide('app',false); render(); afterSettings(); }
     return;
   }
   if(data?.type!=='sixm-directory' || !Array.isArray(data.servers))return;
   // The browser is back: Settings starts afresh next time it opens.
-  ui.model=data; window.SixMRebinds?.hide(); hide('app',false);render();afterSettings();
+  ui.model=data; keepIcons(data.servers); window.SixMRebinds?.hide(); hide('app',false);render();afterSettings();
 });
 // What was asked for from Settings, once the browser is back.
 function afterSettings(){

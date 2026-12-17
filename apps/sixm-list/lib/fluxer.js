@@ -13,7 +13,7 @@
 import { createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { signedBy } from "./listing.js";
 
-/** SixM's Fluxer application (public). */
+/** FasterMP's Fluxer application (public). */
 export const CLIENT_ID = "1581318667008737280";
 /** Fluxer's public API (`endpoints.api_public` in https://fluxer.com/.well-known/fluxer). */
 export const API = "https://fluxer.com/api";

@@ -8,7 +8,7 @@ cargo build --release -p sixm-server -p sixm -p sixm-host
 cargo test --no-fail-fast -p larp-net -p sixm-script -p sixm-server -p sixm
 ```
 
-With Cargo's default output directory, look for `target/release/sixm-server.exe`, `target/release/sixm.dll` and `target/release/sixm_host.dll`. To play with your own build, copy **both** DLLs into the runner's mods folder, as in [Getting started](../players/getting-started.md): `sixm_host.dll` is what loads SixM in runners without Larp's mod API. This does not build the launcher. For the optional launcher see [build_launcher.ps1](../../tools/build_launcher.ps1), the [package README](../../apps/sixm-launcher/README.txt) and [release checks](releasing.md).
+With Cargo's default output directory, look for `target/release/sixm-server.exe`, `target/release/sixm.dll` and `target/release/sixm_host.dll`. To play with your own build, copy **both** DLLs into the runner's mods folder, as in [Getting started](../players/getting-started.md): `sixm_host.dll` is what loads FasterMP in runners without Larp's mod API. This does not build the launcher. For the optional launcher see [build_launcher.ps1](../../tools/build_launcher.ps1), the [package README](../../apps/sixm-launcher/README.txt) and [release checks](releasing.md).
 
 **For a build to play with, use `tools/build_nui.ps1` instead:**
 
@@ -19,7 +19,7 @@ cargo build --release --locked -p sixm-host
 
 It puts the page helper and the free roam mod into `sixm.dll`, as releases have them. The plain `cargo build` above leaves both out: it's enough for the tests, but pages can't open, so F3 shows its simple text menu instead of the usual one.
 
-**Working on the F8 page without a build:** the F8 browser's files (`mods/sixm/src/directory/`) are built into `sixm.dll`. To try edits live, write the absolute path of that folder into `directory-dev.txt` in SixM's data folder. While the file is there, SixM reads the page's files from that folder and loads the page again within a second of a save, even while F8 is open. Delete the file to go back to the built-in page. Only the page's own file names are read. A new file still needs adding to `directory/assets.rs` and a build.
+**Working on the F8 page without a build:** the F8 browser's files (`mods/sixm/src/directory/`) are built into `sixm.dll`. To try edits live, write the absolute path of that folder into `directory-dev.txt` in FasterMP's data folder. While the file is there, FasterMP reads the page's files from that folder and loads the page again within a second of a save, even while F8 is open. Delete the file to go back to the built-in page. Only the page's own file names are read. A new file still needs adding to `directory/assets.rs` and a build.
 
 ## What GitHub checks
 

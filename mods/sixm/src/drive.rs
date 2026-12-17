@@ -179,7 +179,7 @@ pub fn apply_brake(m:&Mod, car:Guid, requested:Option<bool>) {
     let mut guard=BRAKES.lock().unwrap_or_else(PoisonError::into_inner);
     drive_brake(guard.get_or_insert_with(Brakes::default),car,requested,|on| handbrake(m,car,on));
 }
-/// Releases a handbrake SixM engaged on `car`, then forgets the car. If the
+/// Releases a handbrake FasterMP engaged on `car`, then forgets the car. If the
 /// native call fails the hold stays tracked and [`tick`] retries it, up to
 /// [`BRAKE_RELEASE_TRIES`] attempts in all.
 fn release_brake(b: &mut Brakes, car: Guid, write: impl FnOnce(bool) -> bool) {
@@ -272,13 +272,13 @@ fn dispatch_controls_with(
     let leave_parked = park_ok && s.flags & flags::ENGINE == 0 && s.speed <= 1.0;
     if !force {
         // Stale owner or a local driver we cannot rule out: write no inputs,
-        // and let go of any SixM still holds on the car.
+        // and let go of any FasterMP still holds on the car.
         release_component(leave_parked);
         apply_legacy_brake(None);
         return None;
     }
     if road_model && let Some(inputs) = s.driver_inputs && apply_component(inputs) {
-        // Release any legacy native handbrake SixM previously engaged on this car
+        // Release any legacy native handbrake FasterMP previously engaged on this car
         // before handing full control to the control component.
         apply_legacy_brake(None);
         return None;
@@ -302,9 +302,9 @@ fn dispatch_controls_with(
 ///
 /// Uses the vehicle's control-input component (`CI_FORCED`) on Road/Bike
 /// copies when the sender sent [`PlayerState::driver_inputs`]; falls back to
-/// SixM's `SET_VEHICLE_STEER_BIAS` + `SET_VEHICLE_HANDBRAKE` path otherwise
+/// FasterMP's `SET_VEHICLE_STEER_BIAS` + `SET_VEHICLE_HANDBRAKE` path otherwise
 /// (and always for aircraft and boats), releasing any stale `carinput` hold.
-/// Writes nothing, and releases what SixM holds, unless [`may_force`].
+/// Writes nothing, and releases what FasterMP holds, unless [`may_force`].
 pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading_dead_band: f32, fresh_owner: bool, local_driver: Option<bool>) {
     let road_model = !crate::flight::flies(m, s.vehicle) && !crate::flight::floats(m, s.vehicle);
     let force = may_force(fresh_owner, local_driver);
@@ -336,7 +336,7 @@ pub fn apply_controls(m: &Mod, veh: Guid, s: &PlayerState, guessed: f32, heading
 }
 
 /// Stops driving `car` as a remote copy: releases any legacy native handbrake
-/// SixM previously engaged before forgetting its cache entry, and if `carinput`
+/// FasterMP previously engaged before forgetting its cache entry, and if `carinput`
 /// was active on `car`, writes neutral inputs once. Both retry a failed release
 /// a bounded number of times from the game-thread tick ([`tick`],
 /// [`crate::carinput::tick`]) so stale controls do not remain latched.
@@ -846,7 +846,7 @@ mod tests {
         assert_eq!(out, None);
 
         // Stale owner, or a local driver that cannot be ruled out: no inputs, no
-        // steering, and whatever SixM holds is let go.
+        // steering, and whatever FasterMP holds is let go.
         for (fresh, driver) in [(false, Some(false)), (true, None)] {
             let mut cache = HashMap::from([(car, true)]);
             let (mut released, mut writes) = (Vec::new(), Vec::new());

@@ -102,7 +102,7 @@ fn ordered_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>) -> impl Iterat
 fn queue_notice(id: u32, slot: Slot, mine: bool, warned: &mut bool) -> Option<String> {
     if !mine || *warned || !matches!(slot, Slot::NotQueued { .. }) { return None; }
     *warned = true;
-    Some(format!("SixM: the game did not queue car #{id} for local creation."))
+    Some(format!("FasterMP: the game did not queue car #{id} for local creation."))
 }
 
 /// Whether our car's arrival is said: only after a notice that it was held
@@ -130,7 +130,7 @@ fn local_queue_warnings_follow_the_grant_not_the_command() {
     // Grant for the second car changes during the cooldown.
     assert!(queue_notice(8, refused, false, &mut b).is_none());
     assert_eq!(queue_notice(8, refused, true, &mut b).as_deref(),
-        Some("SixM: the game did not queue car #8 for local creation."));
+        Some("FasterMP: the game did not queue car #8 for local creation."));
     assert!(queue_notice(8, refused, false, &mut b).is_none());
     assert!(queue_notice(8, refused, true, &mut b).is_none());
     assert!(queue_notice(7, refused, true, &mut a).is_none());
@@ -1135,7 +1135,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.blocked_until = Some(Instant::now() + Duration::from_millis(300));
                 l.doing = "waiting for model bounds or ground";
                 if !l.waited && l.received.elapsed() >= SPAWN_NOTICE {
-                    crate::ui::notify(m, &format!("SixM: waiting for safe ground for car #{id}."), 5400);
+                    crate::ui::notify(m, &format!("FasterMP: waiting for safe ground for car #{id}."), 5400);
                     l.waited = true;
                 }
                 objects().by_id.insert(*id, l);
@@ -1157,7 +1157,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     spawn_event(m, *id, net.owner == me, 4, net.model);
                     l.spot_notice = true;
                     if net.owner == me {
-                        crate::ui::notify(m, &format!("SixM: the local spawn spot for car #{id} is occupied."), 5400);
+                        crate::ui::notify(m, &format!("FasterMP: the local spawn spot for car #{id} is occupied."), 5400);
                     }
                     l.waited = true;
                 }
@@ -1189,8 +1189,8 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 crate::stats::event(format!("ev=carspawn_why id={id} own={} slot={} turn={}", u8::from(net.owner == me),
                     slot_name(l.slot), puppets::vehicle_turn_why(key, background)));
                 if net.owner == me {
-                    crate::ui::notify(m, &if held { format!("SixM: local creation of car #{id} could not be confirmed.") }
-                        else { format!("SixM: waiting for car #{id} to appear locally.") }, 5400);
+                    crate::ui::notify(m, &if held { format!("FasterMP: local creation of car #{id} could not be confirmed.") }
+                        else { format!("FasterMP: waiting for car #{id} to appear locally.") }, 5400);
                 }
                 if held { l.unconfirmed = true; } else { l.waited = true; }
             }
@@ -1200,7 +1200,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if manual(net) && !l.bound {
             spawn_event(m, *id, net.owner == me, 1, net.model);
             if says_ready(net.owner == me, l.waited || l.unconfirmed || l.queue_notice || l.spot_notice) {
-                crate::ui::notify(m, &format!("SixM: car #{id} is ready locally."), 3000);
+                crate::ui::notify(m, &format!("FasterMP: car #{id} is ready locally."), 3000);
             }
             // flight::kind falls back to Ground on an unanswered query.
             // Require all three negatives before touching a newly bound model.

@@ -108,7 +108,7 @@ pub fn save(m: &Mod, on: bool) -> Result<String, String> {
         return Err("Discord off for now. Couldn't save. Check before restarting.".into());
     }
     if on && worker.is_none() {
-        return Err("Saved. Restart SixM to try Discord again.".into());
+        return Err("Saved. Restart FasterMP to try Discord again.".into());
     }
     Ok(if on { "Discord sharing on." } else { "Discord sharing off." }.into())
 }

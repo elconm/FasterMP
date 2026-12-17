@@ -1648,6 +1648,9 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
     crate::car_tune::release(name);
+    crate::map_objects::release(name);
+    #[cfg(windows)]
+    crate::own_models::release(Some(name));
 }
 
 /// Whether `players.me()`'s copy of the saved name must be read again: a
@@ -2001,6 +2004,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
+            // The map tick runs only while connected: the map's objects and hides go now.
+            crate::map_objects::clear(m);
+        crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
         }
         if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
@@ -2112,6 +2120,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         rt.god.also(asked.invincible);
         rt.god.tick(m);
         crate::car_tune::tick(m, rt.shared.borrow().view.as_ref(), std::time::Instant::now());
+        crate::map_objects::tick(m, std::time::Instant::now());
         rt.ped_flags.tick(m, &asked);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
@@ -2287,6 +2296,10 @@ pub fn stop_all(m: &Mod) {
         rt.ped_flags.clear(m);
         rt.god.clear_all(m);
         crate::car_tune::clear(m);
+        crate::map_objects::clear(m);
+        crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
         crate::list_menu::close(m);
         if let Some((h, _)) = rt.race_prompt.take() {
             crate::game_prompt::delete(m, h);
@@ -2313,7 +2326,7 @@ pub fn stop_all(m: &Mod) {
     });
 }
 
-/// Sixm unloading: every resource stopped, and nothing left for a next tick.
+/// FasterMP unloading: every resource stopped, and nothing left for a next tick.
 pub fn unload(m: &Mod) {
     stop_all(m);
     with_rt(|rt| {
@@ -2553,6 +2566,10 @@ impl Runtime {
                     self.stop(m, &n);
                 }
                 self.wanted.clear();
+                crate::map_objects::clear(m);
+        crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
             }
             // A welcome names every resource that runs; it comes before the
             // client's Connected, so that one changes nothing here.
@@ -2667,6 +2684,10 @@ impl Runtime {
     }
 
     fn stop(&mut self, m: &Mod, name: &str) {
+        // Its map objects and hides go at the next looks, even for a resource with only map files.
+        crate::map_objects::release(name);
+        #[cfg(windows)]
+        crate::own_models::release(Some(name));
         if name == "moderation" { self.check_intent(None); }
         let Some(r) = self.running.remove(name) else { return };
         // Not called from here on, not even by its own `resource_stopping`.
@@ -2782,7 +2803,7 @@ impl Runtime {
             vm.join(&self.calls);
             self.api(m, &vm, &b)?;
             if name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER) {
-                return Err("Reserved SixM system UI resource name".into());
+                return Err("Reserved FasterMP system UI resource name".into());
             }
             if let Some((page, assets)) = sixm_script::nui::unpack(&b.files, &b.scripts)? {
                 crate::nui::configure_from(&m.data_dir());
@@ -2877,6 +2898,16 @@ impl Runtime {
                     say(m, &format!("[{name}] {e}"), Tone::Warn);
                 }
                 say(m, &format!("resource {name} running ({} scripts)", b.scripts.len()), Tone::Dim);
+                // Maps and models: only the files the server's content list names.
+                let (maps, models) = sixm_script::content::declared(&b.files).unwrap_or_else(|e| {
+                    say(m, &format!("[{name}] maps and models not used: {e}"), Tone::Warn);
+                    Default::default()
+                });
+                crate::map_objects::load(m, &name, maps);
+                #[cfg(windows)]
+                crate::own_models::serve(m, &name, &models);
+                #[cfg(not(windows))]
+                let _ = models;
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
@@ -5747,7 +5778,7 @@ mod input_tests {
         rt.placed_peds.clear(&m);
         assert_eq!(rt.placed_peds.counts("people-stop-bus"), (0, 1));
         assert!(rt.shared.borrow().placed_peds.is_empty());
-        // Sixm unloading: nothing is left for a next turn.
+        // FasterMP unloading: nothing is left for a next turn.
         rt.placed_peds.unload(&m);
         assert_eq!(rt.placed_peds.counts("people-stop-taxi"), (0, 0));
     }

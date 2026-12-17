@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let hwnd = CreateWindowExW(
             0,
             w!("STATIC").as_ptr(),
-            w!("SixM composition smoke").as_ptr(),
+            w!("FasterMP composition smoke").as_ptr(),
             WS_POPUP,
             0,
             0,
@@ -297,7 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           }}));
         "#), &init)?;
         let checks = wait("welcomeChecks").ok_or("First-join screen did not report its checks")?;
-        assert_eq!(checks["welcomeChecks"]["title"], "Welcome to SixM");
+        assert_eq!(checks["welcomeChecks"]["title"], "Welcome to FasterMP");
         for key in [
             "directoryHidden",
             "nameRejected",
@@ -321,7 +321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           n.value='Alex Rivera'; n.dispatchEvent(new Event('input')); f.requestSubmit(); })();
         "#), &init)?;
         assert_eq!(wait("retry").ok_or("No name retry signal")?["retry"], true);
-        let route = wait("route").ok_or("Valid name did not reach SixM")?;
+        let route = wait("route").ok_or("Valid name did not reach FasterMP")?;
         assert_eq!(route["route"], "name");
         assert_eq!(route["data"]["name"], "Alex Rivera");
         surface.size(1024, 720)?;
@@ -388,7 +388,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("Composed page did not acknowledge click in the hidden test window".into());
         }
         println!(
-            "PASS: owned-window composition, real SixM directory, routed close click, hidden and detached"
+            "PASS: owned-window composition, real FasterMP directory, routed close click, hidden and detached"
         );
     }
     Ok(())

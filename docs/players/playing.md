@@ -52,14 +52,14 @@ A host can choose a different chat, for example, or no spawn menu at all.
 
 ## Your saves
 
-Free roam starts afresh every time it loads, from the save SixM brings,
+Free roam starts afresh every time it loads, from the save FasterMP brings,
 so everyone starts in the same world, and nothing the game saves in free
 roam is kept. What you keep online (where you were, your clothes, money,
 rank and cars) is kept by the server you play on. Playing online never
 changes your story: Story Mode shows your own saves as always. The
 console command `save` says which save free roam started from. `save own`
 starts it from a copy of your story instead, each time it loads, and
-`save new` goes back to the save SixM brings.
+`save new` goes back to the save FasterMP brings.
 
 ## Talk nearby
 
@@ -117,14 +117,14 @@ a preference to stop voice altogether; `voice on` restores it.
   player.
 - **F3 → Characters** offers character models. Choose **Be yourself again** or
   `/ped reset` to go back. The stock menu changes the model, not individual
-  garments. SixM reads the clothing you wear and sends changes to other
+  garments. FasterMP reads the clothing you wear and sends changes to other
   compatible clients. F9 `outfit` inspects yours; `outfit 12` inspects
   player 12's data. Neither changes your clothes.
 
 ### Barber shops and salons
 
 In Free Roam, follow the game's prompts to sit down and choose a cut.
-SixM sends hair and facial hair changes with your outfit.
+FasterMP sends hair and facial hair changes with your outfit.
 
 ## Controls
 
@@ -135,15 +135,15 @@ Z/C press the triggers and the arrows press the D-pad. Enter/Backspace
 and X/Y are A/B and X/Y, Q/E the shoulders, F/H the stick clicks and
 Esc/Tab Menu/View. A held direction takes over just that axis; release it
 or press both directions to return to the stick. With several pads the
-keys go to one only. SixM shortcuts still use the real controller.
+keys go to one only. FasterMP shortcuts still use the real controller.
 
-SixM reads Xbox-style pads, pads the runner hands over through SDL3, and
+FasterMP reads Xbox-style pads, pads the runner hands over through SDL3, and
 the DualSense, DualShock 4 and Switch Pro by themselves over USB or
 Bluetooth, for runners that keep those to themselves (LarpCity without
-SDL3.dll, to drive the adaptive triggers and light bar). SixM only reads
+SDL3.dll, to drive the adaptive triggers and light bar). FasterMP only reads
 such a pad: the runner's rumble, triggers and light bar are untouched.
 
-[Default SixM bindings](../../mods/sixm/src/keys.rs), not the game's
+[Default FasterMP bindings](../../mods/sixm/src/keys.rs), not the game's
 driving controls. On a controller, hold the indicated shoulder button
 and press the D-pad direction. A dash means no default.
 
@@ -218,13 +218,13 @@ feels heavier when slow, and kicks when the car is hit from the side.
   a strong (direct drive) wheel.
 - If the wheel pulls *away* from the centre, tick **Reverse**.
 - **Esc** and every menu stop it for a moment; it comes back when you drive on.
-- If the wheel runs to its end while SixM pulls it back, force feedback
+- If the wheel runs to its end while FasterMP pulls it back, force feedback
   switches off and setup says why. Steering keeps working. Check **Reverse**,
   then press **Try again**.
 
 Keep the wheel's off switch in reach.
 
-While wheel driving is on, SixM writes a test log on this PC: product codes,
+While wheel driving is on, FasterMP writes a test log on this PC: product codes,
 calibration, wheel and pedal values, button numbers, speed and direction. No
 names, keys, addresses or places. **Show test log** opens its folder. Nothing
 is sent. Switch driving off to untick **Record a test log**.
@@ -266,6 +266,6 @@ After reconnecting, release, press and release again to check the pedal.
 
 Browser and console keyboard shortcuts must be F1–F12, Home, End, Insert
 or Delete. Use non-typing keys for navigation, confirm, back and paging.
-SixM stores the choices locally in `bindings.json`. Individual resource
+FasterMP stores the choices locally in `bindings.json`. Individual resource
 interfaces can also have fixed shortcuts, like Backspace in the stock
 spawn menu's keyboard fallback.

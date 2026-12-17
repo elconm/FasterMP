@@ -1,6 +1,6 @@
 --!nonstrict
 -- phone_demo: apps in the game's own phone, built from the phone's own parts
--- with SixM's phone API. No web page: every word, row and icon here is the
+-- with FasterMP's phone API. No web page: every word, row and icon here is the
 -- game's UI showing what this script gives it.
 --
 -- Two tiles:
@@ -43,7 +43,7 @@ local ALBUMS = {
     { title = "Just one", photos = { "sixm-white" } },
 }
 -- The head of an album ("Gallery"), a word of the screen like any other.
-local GALLERY_TEXTS = { ["82ee0db3"] = "SixM Photos" }
+local GALLERY_TEXTS = { ["82ee0db3"] = "FasterMP Photos" }
 
 -- The words of the Settings screen this app gives its own (label hashes).
 local LABEL = {
@@ -67,7 +67,7 @@ local state = {
 }
 
 local function notice(text: string)
-    -- The game's own toast; a SixM notice where this build has none.
+    -- The game's own toast; a FasterMP notice where this build has none.
     local ok, shown = pcall(ui.game_notice, "toast", text)
     if not (ok and shown) then
         ui.notify(text, 3000)
@@ -314,7 +314,7 @@ end
 
 local function addDemo()
     if not phone.available() then
-        print("phone_demo: this SixM build does not follow the game phone")
+        print("phone_demo: this FasterMP build does not follow the game phone")
         return
     end
     local ok, id = pcall(phone.app_add, "demo", "Demo", nil, SETTINGS)

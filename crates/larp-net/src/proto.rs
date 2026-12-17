@@ -3206,7 +3206,7 @@ pub struct ConsoleAccess {
     pub cars: Access,
     /// `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`.
     pub people: Access,
-    /// SixM's own `tp` (a resource's `/tp` keeps its own rules), `spawnpoint`.
+    /// FasterMP's own `tp` (a resource's `/tp` keeps its own rules), `spawnpoint`.
     pub moves: Access,
     /// `eval`, `execute`, `nui press`.
     pub code: Access,

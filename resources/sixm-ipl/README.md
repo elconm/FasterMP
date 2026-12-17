@@ -1,7 +1,7 @@
-# SixM IPL configuration
+# FasterMP IPL configuration
 
 Copy this resource into your server's resources/sixm-ipl folder and use an
-updated SixM client in Free Roam with empty_world enabled. The server sends
+updated FasterMP client in Free Roam with empty_world enabled. The server sends
 the same config to each player, including late joiners.
 
 Every entry in config.luau defaults to `remove = true`. Set `remove = false`

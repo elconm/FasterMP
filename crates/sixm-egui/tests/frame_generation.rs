@@ -21,7 +21,7 @@ fn interface() -> sixm_egui::Frame {
             ..Default::default()
         },
         |ui| {
-            ui.heading("SixM is loaded");
+            ui.heading("FasterMP is loaded");
         },
     );
     let pixels_per_point = output.pixels_per_point;

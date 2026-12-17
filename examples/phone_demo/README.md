@@ -1,6 +1,6 @@
 # phone_demo
 
-Apps in the game's own phone, built from the phone's native parts with SixM's
+Apps in the game's own phone, built from the phone's native parts with FasterMP's
 `phone.*` API. There is no web page: every word, row and icon is the game's UI
 showing what the script gives it.
 

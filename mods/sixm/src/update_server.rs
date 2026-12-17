@@ -5,7 +5,7 @@
 //! server again once it is loaded, saying what it does at each step.
 //!
 //! A note beside `sixm.dll` names the build while the player's server runs
-//! it: the updater here, and the launcher, leave SixM on it instead of going
+//! it: the updater here, and the launcher, leave FasterMP on it instead of going
 //! back to the latest release. Joining a server that takes any build, or
 //! `update now`, ends that.
 
@@ -100,7 +100,7 @@ enum Plan {
     Off,
     /// No `sixm.dll` to replace.
     NoFile,
-    /// Older than SixM goes back to.
+    /// Older than FasterMP goes back to.
     TooOld,
     TooOften,
     /// The updater already has that build.
@@ -158,13 +158,13 @@ fn plan(want: Option<u32>, running: u32, g: Given) -> Plan {
 fn hint(plan: Plan) -> Option<&'static str> {
     Some(match plan {
         Plan::Nothing => return None,
-        Plan::Restart => "Server's SixM build is installed. Restart game.",
+        Plan::Restart => "Server's FasterMP build installed. Restart game.",
         Plan::Reloading | Plan::Busy(_) | Plan::Have | Plan::Get => {
-            "Getting the server's SixM build. Rejoins itself."
+            "Getting the server's FasterMP build; rejoins."
         }
-        Plan::Off => "Server needs another SixM build; updates are off.",
-        Plan::NoFile => "Server needs another SixM build. See the console.",
-        Plan::TooOld => "Server's SixM build is too old. Ask the host.",
+        Plan::Off => "Server needs another FasterMP build; updates off.",
+        Plan::NoFile => "Server needs another FasterMP build. See console.",
+        Plan::TooOld => "Server's FasterMP build is too old. Ask the host.",
         Plan::TooOften => "Build changed twice already. Try again later.",
     })
 }
@@ -175,29 +175,29 @@ fn words(plan: Plan, want: u32, running: u32) -> String {
     match plan {
         Plan::Nothing => String::new(),
         Plan::Restart => format!(
-            "SixM build {want} is installed for this server. Restart the game to use it, then join again."
+            "FasterMP build {want} is installed for this server. Restart the game to use it, then join again."
         ),
         Plan::Reloading => format!(
-            "{asks} Build {want} is in place already: SixM reloads now and joins the server again by itself."
+            "{asks} Build {want} is in place already: FasterMP reloads now and joins the server again by itself."
         ),
         Plan::Busy(build) if build == want => format!(
-            "SixM is getting build {want} for this server already. It joins the server again by itself when the build is in."
+            "FasterMP is getting build {want} for this server already. It joins the server again by itself when the build is in."
         ),
         Plan::Busy(build) => format!(
-            "{asks} SixM is still getting build {build} for another server: join again in a moment."
+            "{asks} FasterMP is still getting build {build} for another server: join again in a moment."
         ),
         Plan::Off => format!(
-            "{asks} SixM would change to the server's build by itself, but its updates are turned off: turn them on in SixM's settings and join again, or pick another server."
+            "{asks} FasterMP would change to the server's build by itself, but its updates are turned off: turn them on in FasterMP's settings and join again, or pick another server."
         ),
         Plan::NoFile => format!(
-            "{asks} This SixM can't change its build by itself (its file wasn't found): install build {want}, or pick another server."
+            "{asks} This FasterMP can't change its build by itself (its file wasn't found): install build {want}, or pick another server."
         ),
         Plan::TooOld => format!(
             "This server runs SixM build {want}, which SixM no longer goes back to (the oldest is build {}). Ask the host to update the server, or pick another.",
             same_build::OLDEST
         ),
         Plan::TooOften => format!(
-            "{asks} SixM changed its build {MOST_IN_A_ROW} times in a row already and won't again by itself for a few minutes: join again later, or pick another server."
+            "{asks} FasterMP changed its build {MOST_IN_A_ROW} times in a row already and won't again by itself for a few minutes: join again later, or pick another server."
         ),
         Plan::Have | Plan::Get => {
             let how = if want < running {
@@ -206,7 +206,7 @@ fn words(plan: Plan, want: u32, running: u32) -> String {
                 "updates"
             };
             format!(
-                "{asks} Getting build {want} now: SixM {how} to it and joins the server again by itself."
+                "{asks} Getting build {want} now: FasterMP {how} to it and joins the server again by itself."
             )
         }
     }
@@ -341,7 +341,7 @@ pub(super) fn tick(m: &Mod, playing: bool) {
                 return tell(
                     m,
                     &format!(
-                        "SixM couldn't get build {build} for this server: {why}. Join the server again to try once more."
+                        "FasterMP couldn't get build {build} for this server: {why}. Join the server again to try once more."
                     ),
                     14_000,
                     Tone::Warn,
@@ -358,7 +358,7 @@ pub(super) fn tick(m: &Mod, playing: bool) {
             change.told = Instant::now();
             crate::ui::notify(
                 m,
-                &format!("Getting SixM build {build} for this server: {far}"),
+                &format!("Getting FasterMP build {build} for this server: {far}"),
                 4000,
             );
         }
@@ -380,7 +380,7 @@ pub(super) fn tick(m: &Mod, playing: bool) {
             crate::ui::notify(
                 m,
                 &format!(
-                    "SixM build {build} is ready. It goes in once the game has settled, within a minute."
+                    "FasterMP build {build} is ready. It goes in once the game has settled, within a minute."
                 ),
                 6000,
             );
@@ -437,7 +437,7 @@ fn put_in(m: &Mod, change: Change) {
             tell(
                 m,
                 &format!(
-                    "SixM build {build} is in place. SixM reloads now and joins the server again."
+                    "FasterMP build {build} is in place. FasterMP reloads now and joins the server again."
                 ),
                 8000,
                 Tone::Good,
@@ -485,12 +485,12 @@ pub(super) fn start(m: &Mod) {
     {
         *lock(&ARRIVED) = Some((in_a_row, Instant::now()));
         *lock(&ANNOUNCE) = Some(format!(
-            "SixM is now build {BUILD}, the build your server runs (it was build {from}). It stays on it while you play there."
+            "FasterMP is now build {BUILD}, the build your server runs (it was build {from}). It stays on it while you play there."
         ));
     }
 }
 
-/// Joined a server. One that lets in only the build that runs keeps SixM on
+/// Joined a server. One that lets in only the build that runs keeps FasterMP on
 /// it; any other lets it follow the releases again.
 pub fn joined(m: &Mod, same: Option<u32>) {
     // In with the build that runs: nothing fetched for a server is wanted.
@@ -514,7 +514,7 @@ pub fn joined(m: &Mod, same: Option<u32>) {
     }
 }
 
-/// The build SixM stays on rather than the latest: the one the note names,
+/// The build FasterMP stays on rather than the latest: the one the note names,
 /// if it is the one that runs, or was put in place (`written`) and loads next.
 pub(super) fn held(written: Option<u32>) -> Option<u32> {
     lock(&PIN).filter(|pin| *pin == BUILD || written == Some(*pin))

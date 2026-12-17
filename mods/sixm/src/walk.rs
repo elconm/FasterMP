@@ -1333,7 +1333,7 @@ impl WalkState {
 }
 
 /// Runs one on-foot steering tick through [`Walker`] and executes the resulting plan.
-/// Sixm's floor guards, guarded `SNAP_ON_FOOT + speed` snap, jump hold, knockdown
+/// FasterMP's floor guards, guarded `SNAP_ON_FOOT + speed` snap, jump hold, knockdown
 /// recovery and aiming paths run before this; this function never snaps on its own
 /// except when `TASK_GO_STRAIGHT_TO_COORD` itself is refused for the run.
 pub(crate) fn steer(
@@ -2227,7 +2227,7 @@ mod tests {
         );
         assert!(p0.go.is_some());
 
-        // Sixm's guarded snap calls WalkState::reset -> Walker::reset_handback().
+        // FasterMP's guarded snap calls WalkState::reset -> Walker::reset_handback().
         // The very next frame (within min_frames) must issue a fresh moving order immediately.
         w.reset_handback();
         let p1 = w.plan(

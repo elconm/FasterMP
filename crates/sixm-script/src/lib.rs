@@ -34,6 +34,7 @@
 //! Values cross between scripts, sides and the host as JSON
 //! ([`serde_json::Value`]); JSON's null is Lua's nil.
 
+pub mod content;
 pub mod fivem;
 pub mod nui;
 

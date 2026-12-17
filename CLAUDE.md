@@ -1,4 +1,4 @@
-# SixM: notes for Claude Code
+# FasterMP: notes for Claude Code
 
 @AGENTS.md
 

@@ -1,4 +1,4 @@
-description = "SixM declarative NUI mod menu starter"
+description = "FasterMP declarative NUI mod menu starter"
 version = "1.0"
 client_scripts = ["menu.luau", "client.luau"]
 ui_page = "ui/index.html"

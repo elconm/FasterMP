@@ -27,7 +27,7 @@ allocation or component lifetime failed in each run.
 
 Every patch requires the named title image and exact original instruction
 bytes. Generated stubs contain only title continuations and live until process
-exit, so a SixM DLL reload cannot invalidate their code. Stubs become read/execute
+exit, so a FasterMP DLL reload cannot invalidate their code. Stubs become read/execute
 before publication and both their code and patched sites are cache-flushed.
 Installation opens peer threads before suspension, stops them, checks their
 instruction pointers using explicitly 16-byte-aligned contexts, rechecks the

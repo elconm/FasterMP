@@ -1,5 +1,5 @@
 // Trusted bootstrap, inserted by the browser host before resource code.
-// Two modes: a page alone in its own view (the reserved SixM panes) talks to
+// Two modes: a page alone in its own view (the reserved FasterMP panes) talks to
 // the host directly; a resource page is an iframe of the shared NUI stage and
 // talks to the stage document over a MessagePort the stage hands it.
 (() => {
@@ -100,7 +100,7 @@ function settle(id, data) {
 }
 let toHost;
 if (framed) {
-  // Messages from SixM wait for the page's load (as a page of its own did),
+  // Messages from FasterMP wait for the page's load (as a page of its own did),
   // then arrive as the same window message events, after the page's load handlers.
   let port = null, loaded = false;
   const outbox = [], early = [];
@@ -196,7 +196,7 @@ window.XMLHttpRequest = class XMLHttpRequest extends RawXHR {
   }
 };
 
-  // Controller actions arrive only from the focused SixM pane. This helper
+  // Controller actions arrive only from the focused FasterMP pane. This helper
   // never requests focus or sends a network callback on its own.
   const directions={up:[0,-1],down:[0,1],left:[-1,0],right:[1,0]};
   // The pad's keyboard and option list, in FasterMP's look (the F8 browser's night.css):

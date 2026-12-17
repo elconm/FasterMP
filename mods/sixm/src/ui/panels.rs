@@ -273,7 +273,7 @@ pub fn add_toast(toasts: &mut Vec<Toast>, text: &str, ms: u32) {
 
 fn strip_prefix(text: &str) -> &str {
     let trimmed = text.trim();
-    for prefix in ["sixm:", "SixM:", "SIXM:"] {
+    for prefix in ["sixm:", "SixM:", "FasterMP:", "SIXM:"] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             return rest.trim_start();
         }
@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(toasts.len(), TOASTS);
         assert_eq!(toasts.last().unwrap().text, "note 5", "the newest stays");
         assert_eq!(
-            strip_prefix("SixM: your car is ready."),
+            strip_prefix("FasterMP: your car is ready."),
             "your car is ready."
         );
     }

@@ -5,7 +5,7 @@ on("resource_started", function()
 end)
 register_command("voice", function()
     if voice ~= nil and voice.settings ~= nil then voice.settings() end
-end, {help = "open SixM voice settings; your talk key is N unless you change it", usage = "/voice",
+end, {help = "open FasterMP voice settings; your talk key is N unless you change it", usage = "/voice",
     details = {"no values: opens the voice settings; /voicerange sets how far you carry"}})
 
 -- The range map: who is around you and inside your voice range. It only
@@ -147,7 +147,7 @@ register_command("voicemap", function(_, args: {string})
         return
     end
     if mode ~= "status" and not set_shown(mode == "on" or (mode == "" and not shown)) then
-        ui.notify("The voice range map needs SixM's browser UI (F9: nui status).", 4500)
+        ui.notify("The voice range map needs FasterMP's browser UI (F9: nui status).", 4500)
         return
     end
     local key = key_hint()
@@ -161,7 +161,7 @@ end, {help = "shows who is around you and inside your voice range: /voicemap [on
 on("tick", function()
     if type(input.action_pressed) == "function" and input.action_pressed("voicemap")
         and not set_shown(not shown) then
-        ui.notify("The voice range map needs SixM's browser UI (F9: nui status).", 4500)
+        ui.notify("The voice range map needs FasterMP's browser UI (F9: nui status).", 4500)
     end
     if not shown then return end
     -- Not over the game's own map and menus.

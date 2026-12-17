@@ -1,5 +1,5 @@
 --!strict
--- FiveM scripts can't change the game in SixM yet, but a server script can
+-- FiveM scripts can't change the game in FasterMP yet, but a server script can
 -- send an event to the other resources on its server. This one does the work:
 --
 --   TriggerEvent('sixm_bridge:teleport', player, x, y, z)

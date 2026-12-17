@@ -1,4 +1,4 @@
-//! Paint the native SixM terminal in a passive browser pane.
+//! Paint the native FasterMP terminal in a passive browser pane.
 //! Typing and execution remain in console.rs. This pane has no IPC callbacks.
 use larp_mod_api::Mod;
 use serde_json::Value;

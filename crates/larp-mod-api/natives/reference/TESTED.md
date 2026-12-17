@@ -15,7 +15,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 
 | native | what we saw |
 |---|---|
-| `void PAUSE_CLOCK(bool paused, Any p1)` | Holds: the minutes read the same 4 s later. sixm stops the clock and sets it to the server's every second. |
+| `void PAUSE_CLOCK(bool paused, Any p1)` | Holds: the minutes read the same 4 s later. FasterMP stops the clock and sets it to the server's every second. |
 | `void _SET_MILLISECONDS_PER_GAME_MINUTE(int ms)` | Real handler, but does not hold in free roam: the clock went on at a game minute a real second. Stop the clock with PAUSE_CLOCK(true, 0) (that holds) and set it with SET_CLOCK_TIME instead. |
 
 ## DECORATOR
@@ -47,7 +47,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `void _SET_ENTITY_ANGULAR_VELOCITY(Entity entity, Vector3 angularVelocity)` | World axes, rad/s; z is yaw, + turns the heading up (counter-clockwise). Live 2026-12-11 on a parked car: +1 -> +0.02 rad, -3 -> -0.13 rad before tyre friction stopped it, so set it every tick. |
 | `void SET_ENTITY_HEADING(Entity entity, float radians)` | Radians in this build; a value past 2*pi is not taken. |
 | `void SET_ENTITY_MAX_HEALTH(Entity entity, int health)` | A ped's health is capped regardless: max 10000 then SET_ENTITY_HEALTH 10000 read back 200 on a puppet. |
-| `void SET_ENTITY_ROTATION(Entity entity, Vector3 rotation, int rotationOrder, bool p5)` | Radians, like GET_ENTITY_ROTATION; the vector takes two slots. sixm's world::set_rotation takes degrees and converts. |
+| `void SET_ENTITY_ROTATION(Entity entity, Vector3 rotation, int rotationOrder, bool p5)` | Radians, like GET_ENTITY_ROTATION; the vector takes two slots. FasterMP's world::set_rotation takes degrees and converts. |
 
 ## LAW
 
@@ -85,7 +85,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 
 | native | what we saw |
 |---|---|
-| `void NETWORK_RESURRECT_LOCAL_PLAYER(Vector3 pos, float heading, int p2, Any unused, Vector3 p4, bool p5)` | Works in free roam (no network needed): brings the dead local player back at pos, heading in RADIANS. Slot 4 is not read; p5 picks flags 73 (true) or 77 (false). sixm: world::resurrect. |
+| `void NETWORK_RESURRECT_LOCAL_PLAYER(Vector3 pos, float heading, int p2, Any unused, Vector3 p4, bool p5)` | Works in free roam (no network needed): brings the dead local player back at pos, heading in RADIANS. Slot 4 is not read; p5 picks flags 73 (true) or 77 (false). FasterMP: world::resurrect. |
 
 ## PED
 
@@ -95,11 +95,11 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `Any CLONE_PED(Ped ped, BOOL p1, BOOL p2, BOOL p3, Any* p4, int p5)` | Live 2026-12-08: (player, false, true, true, 0, 0) makes a copy of the player with the same look, where they stand. Asynchronous like CREATE_PED (it returns a request object, not the ped): find it with GET_CLOSEST_PED. |
 | `Any CREATE_PED(uint64_t model, Vector3 pos, float heading, bool is_network, bool p5, bool p6, Any p7, Vector3 p8, bool p9, Vector3 p10, int p11)` | Asynchronous: queues the request (title+0xC4FF40) and gives back a promise box (a GC object of the calling script: +8 its owner script id, +10h the state, 3 pending/made, 5 failed), not the ped; the ped comes a frame or so later, found with GET_CLOSEST_PED by place and model. |
 | `Any _CREATE_PED_2(uint64_t model, Vector3 pos, float heading, bool p3, bool p4, Any p5, Vector3 p6, bool p7, Vector3 p8, int p9)` |  |
-| `bool GET_CLOSEST_PED(Vector3 pos, float radius, bool p3, bool p4, Guid* out_ped, int p6, int p7, int p8, int p9)` | Whether a ped is within radius of pos; its guid (two slots) written to out_ped. sixm calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts. |
+| `bool GET_CLOSEST_PED(Vector3 pos, float radius, bool p3, bool p4, Guid* out_ped, int p6, int p7, int p8, int p9)` | Whether a ped is within radius of pos; its guid (two slots) written to out_ped. FasterMP calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts. |
 | `Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset)` | A bone TAG, looked up safely: an unknown tag gives the entity's own position (no fault). FiveM's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved under 2 cm between crouched and standing, so it is not a crouch signal. |
 | `int GET_PED_BONE_INDEX(Ped ped, int boneTag)` | -1 for an unknown tag (31086 is unknown). |
 | `int _GET_PED_BRAWLING_STYLE(Ped ped)` | Live 189: own character 0x1f1bec15; created humans differed by model. |
-| `void GET_PED_NEARBY_PEDS(Ped ped, uint64_t* out_array, int ignore_type)` | Live: sixm's npcs.rs uses it. Writes a script array's address to out_array: +8 the count (u32), +10h each entry's size (16), entries from +28h, each a ped's 16-byte guid. ignore_type is a ped type to leave out; -1 leaves none out. |
+| `void GET_PED_NEARBY_PEDS(Ped ped, uint64_t* out_array, int ignore_type)` | Live: FasterMP's npcs.rs uses it. Writes a script array's address to out_array: +8 the count (u32), +10h each entry's size (16), entries from +28h, each a ped's 16-byte guid. ignore_type is a ped type to leave out; -1 leaves none out. |
 | `Vehicle GET_VEHICLE_PED_IS_USING(Ped ped, int p1)` | Called (ped, 0): the vehicle's guid while the ped is in one (the database's GET_VEHICLE_PED_IS_IN has no hash in this build). |
 | `bool IS_PED_SHOOTING(Ped p0)` | Live 2026-12-08: true only on the frame of the shot: latch it every tick. |
 | `bool _IS_PED_WEARING_CLOTHING_ITEM(Ped ped, Hash item)` | Checked live 2026-12-08 with the item hashes of the ped's inventory. title+0x3E8BF70. Made-up name. |
@@ -131,7 +131,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `void TASK_FOLLOW_NAV_MESH_TO_COORD(Ped ped, Any* settings)` | Walks around obstacles on the navigation mesh. |
 | `void TASK_GO_STRAIGHT_TO_COORD(Ped ped, struct task)` | After the ped, one struct over the slots: +0 the target (Vector3), +10h speed (1 walk, 2 run, 3 sprint), +14h time-out ms (-1 none), +1Ch the distance to slide into place, +20h the heading to end on (radians; 40000 any). |
 | `void TASK_GO_TO_COORD_WHILE_AIMING_AT_COORD(Ped ped, Vector3 to, Vector3 aim, float speed, float near, int raise, int flags, int firingPattern, Entity toEntity)` | Tested live: raise 1 with flags 16 gives a raised two-handed pistol aim without firing (other values tried hold the gun low). |
-| `void TASK_JUMP(Ped ped)` | The ped alone (no unused bools as in other games). IS_PED_JUMPING is true right after. A go-to task given while airborne cuts the jump short: sixm's puppets hold normal steering in takeoff::AirTracker until landing (or the 1.8 s air timeout). |
+| `void TASK_JUMP(Ped ped)` | The ped alone (no unused bools as in other games). IS_PED_JUMPING is true right after. A go-to task given while airborne cuts the jump short: FasterMP's puppets hold normal steering in takeoff::AirTracker until landing (or the 1.8 s air timeout). |
 
 ## VEHICLE
 
@@ -141,7 +141,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset)` | Live 192, driver in own stopped car: with a preset of the model it changes the kit and the preset reads back, and the number of fitted items stays the same. |
 | `Any CREATE_VEHICLE(Any s0, Any s1, Any s2, Any s3, Any s4, Any s5, Any s6, Any s7, Any s8, Any s9, Any s10, Any s11, Any s12, Any s13)` | Takes a 60h-byte creation struct by value in slots 0-11 (+0 model, +8 int flag, +20h position x,y,z, +30h heading in radians, bools from +38h), then slot 12 (u64) and 13 (u32). Checks the model's type is 5 (vehicle). |
 | `void EXPLODE_VEHICLE(Vehicle vehicle, int addExplosion, bool keepDamageEntity, Entity by)` | Works; the blast hurts people near. Entity health then 0 and IS_ENTITY_DEAD true. |
-| `Vehicle GET_CLOSEST_VEHICLE(Vector3 pos, float radius, uint64_t model, int flags)` | The guid of the nearest vehicle of model (0: any) within radius, zero if none; sixm passes flags 70. |
+| `Vehicle GET_CLOSEST_VEHICLE(Vector3 pos, float radius, uint64_t model, int flags)` | The guid of the nearest vehicle of model (0: any) within radius, zero if none; FasterMP passes flags 70. |
 | `BOOL _GET_IS_VEHICLE_ENGINE_RUNNING(Vehicle vehicle)` | Live 2026-12-08: follows SET_VEHICLE_ENGINE_ON off and on. |
 | `Ped GET_PED_IN_VEHICLE_SEAT(Vehicle vehicle, int seat)` | Seat -1 is the driver's. |
 | `float GET_VEHICLE_BODY_HEALTH(Vehicle vehicle)` | 0 to 1 here. Reads back 0.2 + 0.8 of what was set. |

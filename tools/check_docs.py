@@ -76,7 +76,8 @@ def server_console():
 def api_functions():
     names = set()
     for path in ("apps/sixm-server/src/resources.rs", "apps/sixm-server/src/resources/doors.rs",
-                 "mods/sixm/src/resources.rs", "mods/sixm/src/ipl_test.rs", "crates/sixm-script/src/lib.rs"):
+                 "mods/sixm/src/resources.rs", "mods/sixm/src/ipl_test.rs", "crates/sixm-script/src/lib.rs",
+                 "apps/sixm-server/src/resources/maps.rs"):
         src = read(path).split("#[cfg(test)]", 1)[0]
         for table, fn in re.findall(r'\b(?:vm|self)\.function\(\s*"([\w]*)"\s*,\s*"(\w+)"', src):
             if not table.startswith("__"):

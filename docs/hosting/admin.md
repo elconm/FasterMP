@@ -152,7 +152,7 @@ A ban is for the player's key. On a server that requires Fluxer
 (`fluxer.required`), it is also for the Fluxer account they signed in with, so
 making a new key doesn't get them back in: the same account is refused on any
 key. On a server that doesn't require Fluxer, the account isn't checked, so
-somebody who makes a new key can join again. SixM doesn't use addresses or
+somebody who makes a new key can join again. FasterMP doesn't use addresses or
 hardware to recognise people. `unban` lifts the key and the account together.
 Bans are kept in
 `bans.json` beside the settings file. Keep it private, don't share it between
@@ -233,6 +233,30 @@ Admins can do the same from inside the game with `/time 21:30`,
 resource adds them. It comes with every new server; on an older one, copy its
 folder from a fresh `init`. The change is for everyone on the server.
 
+### Busy streets
+
+On a busy server, traffic can pile up into jams that never clear: a car
+stuck behind a crash or an abandoned car, and the queue behind it. The
+[traffic-cleanup](../../apps/sixm-server/resources/traffic-cleanup/server.luau)
+resource clears them where no one is looking. It comes with every server but
+does nothing until an admin types `/trafficclean on` (or `trafficclean on` at
+the console). That choice is kept between restarts. When it is on:
+
+- **Stuck traffic** goes after 90 s standing, or 45 s in a jam of 4 or more,
+  when no player is within 120 m. The game that runs the car takes it away,
+  and only if the car is not on that player's screen, not within 60 m of them
+  and has no player in it. Games from before this resource ignore the request.
+- **Abandoned cars** that players or scripts made go after 10 minutes empty and
+  still, with no player within 120 m.
+- **Busy servers** get less traffic: with 24 or more players in, the traffic
+  amount is lowered to 0.6 of the server's own, and put back when it drops
+  below 21.
+
+`/trafficclean` shows what it does and how much it has cleared.
+`/trafficclean set <name> <number>` changes one number, for example
+`/trafficclean set keep_near 150` or `/trafficclean set abandoned 0` (never).
+`/trafficclean reset` puts every number back.
+
 ## Radio station
 
 The `radio` resource gives the server its own 24/7 radio station, heard in
@@ -277,7 +301,7 @@ their game confirms it. Only admins can use it: the server checks, not the
 game. Admins also bypass server-side god mode anticheat. It goes off when the admin leaves, when they are no longer an admin
 (within a second of `admin remove`) and when the `god` resource stops. Stop
 `god` to turn the command off for everyone. A game too old for it says to
-update SixM.
+update FasterMP.
 
 ## Resources
 
@@ -334,7 +358,7 @@ to you without asking for consent. A name, even two words, is a visit,
 as is `/tp player #5`. Admins aren't moved by other
 admins unless the command ends in `--force` (`/tp @a @s --force`,
 `/tp #5 @s --force`), and both players must be alive in main free roam. A player on an older
-SixM isn't moved. A moved player in a car gets out and goes on foot; the car
+FasterMP isn't moved. A moved player in a car gets out and goes on foot; the car
 stays. A group goes on while the admin and the destination stay connected in
 main free roam: it lands around where the destination was when it began, even
 if they move (up to 500 m) in the meantime. A group takes up to 250 players,

@@ -11,7 +11,7 @@ local levels = {}
 local supports_grave = type(input.has_key) == "function" and input.has_key("grave")
 
 -- Who this player muted, by ID; nil where there is no voice, or the game's
--- SixM is too old to say.
+-- FasterMP is too old to say.
 local function muted_players()
     if type(voice) ~= "table" or type(voice.mutes) ~= "function" then return nil end
     local ids = voice.mutes()
@@ -79,7 +79,7 @@ end
 local function toggle()
     if open then close(); return end
     if not me() then
-        ui.notify("Join a SixM session to see its players.", 2500)
+        ui.notify("Join a FasterMP session to see its players.", 2500)
         return
     end
     if not can_open() then return end

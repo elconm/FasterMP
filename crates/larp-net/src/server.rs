@@ -238,6 +238,39 @@ pub const MAX_SAME_RESOURCE: u8 = 4;
 fn ambient(o: &NetObject) -> bool {
     o.kind == ObjectKind::Ped || o.tag & PARKED_TAG != 0
 }
+
+/// A shared object for a server resource ([`Handle::objects`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectView {
+    pub id: u32,
+    /// The player whose game runs it.
+    pub owner: u32,
+    /// Its owner's zone: only players there see it.
+    pub zone: u32,
+    pub kind: ObjectKind,
+    pub model: u64,
+    /// Where its owner last said it was.
+    pub pos: [f32; 3],
+    /// The game's own: a person (on foot or at a wheel) or a parked car,
+    /// not a car a player or a script made or took.
+    pub ambient: bool,
+    /// A parked car of the game's.
+    pub parked: bool,
+    /// A person at a car's wheel by its owner's last state: moving traffic
+    /// (its car is not an object of its own).
+    pub driving: bool,
+    /// Players seated in it by their last 2 s, its owner at the wheel too.
+    pub riders: u32,
+    /// Seconds since its owner last said where it is; None if never.
+    pub quiet: Option<f32>,
+}
+
+/// Whether a relayed NPC state has it at a car's wheel.
+fn said_driving(s: Said) -> bool {
+    use crate::proto::flags::{DRIVER, IN_VEHICLE};
+    let (_, flags, _, vehicle, seat, ..) = s;
+    vehicle != 0 && seat == -1 && flags & (DRIVER | IN_VEHICLE) == (DRIVER | IN_VEHICLE)
+}
 /// Players this close (m) share a population group. Games that support
 /// local sources can run different streets within the same group.
 pub const POPULATION_JOIN: f32 = 400.0;
@@ -393,7 +426,7 @@ struct Peer {
     /// What their last state said besides where they were.
     said: Option<Said>,
     mod_bits: u32,
-    /// The SixM build the game said it is (none: one older than that hello field).
+    /// The FasterMP build the game said it is (none: one older than that hello field).
     build: Option<u32>,
     // At most one receipt per victim. Replaced with the connection.
     shove_due: Option<(u32,u64,u32,Instant)>,
@@ -2011,6 +2044,34 @@ impl Handle {
         let h = hub(&self.hub);
         let o = h.objects.get(&object)?;
         (o.kind == ObjectKind::Vehicle).then_some(o.model)
+    }
+
+    /// Every shared object as a server resource sees it: where it is, whose
+    /// game runs it, whether it is the game's own (traffic, a parked car, a
+    /// person) and whether players sit in it. For tidying, not identity.
+    pub fn objects(&self) -> Vec<ObjectView> {
+        let h = hub(&self.hub);
+        h.objects.values().map(|o| {
+            let relay = h.object_relays.get(&o.id);
+            let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            let seated = h.peers.values().filter(|p| p.seat_parent == Some(o.id)
+                && (fresh(p.driver_at) || fresh(p.passenger_at))).count() as u32;
+            let at_wheel = owner_at_wheel(&h, o)
+                && !h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(o.id));
+            ObjectView {
+                id: o.id,
+                owner: o.owner,
+                zone: h.zone_of(o.owner),
+                kind: o.kind,
+                model: o.model,
+                pos: o.pos,
+                ambient: ambient(o),
+                parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
+                driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
+                riders: seated + u32::from(at_wheel),
+                quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
+            }
+        }).collect()
     }
 
     /// Removes a shared object, whoever's it is.

@@ -1,7 +1,7 @@
 //! Free roam's own save. The title keeps its saves as containers named
 //! `SARC0000` to `SARC0015` (the last is the autosave) and continues from the
 //! newest. In free roam it sees a single one of those, which is really
-//! [`OURS`]: each time free roam loads, it is made again from the save SixM
+//! [`OURS`]: each time free roam loads, it is made again from the save FasterMP
 //! brings, so every player starts in the same world. What a player has that
 //! lasts (money, clothes, cars, rank) is the server's to keep, not the game's.
 //! Story mode sees the player's own saves, as they are, and never ours.
@@ -54,7 +54,7 @@ const HEADER_LEN: usize = 296;
 /// settings, `free-roam.save` is taken instead.
 static BUILT_IN: &[u8] = include_bytes!("../assets/free-roam.save");
 const FILE: &str = "free-roam.save";
-/// What free roam starts from, if not the save SixM brings: `own` (the
+/// What free roam starts from, if not the save FasterMP brings: `own` (the
 /// player's story, as a copy, each time).
 const NEXT_FILE: &str = "free-roam-next.txt";
 
@@ -486,11 +486,11 @@ fn ready(m: &Mod, load: bool) -> bool {
         }
         Plan::Make => match make(this, provider, &save.unwrap_or_default()) {
             Ok(()) => {
-                log("free roam starts afresh, from the save SixM brings");
+                log("free roam starts afresh, from the save FasterMP brings");
                 there(this, provider) == Some(true)
             }
             Err(why) => {
-                log(&format!("the save SixM brings was not made: {why}"));
+                log(&format!("the save FasterMP brings was not made: {why}"));
                 there_now == Some(true)
             }
         },
@@ -746,7 +746,7 @@ pub fn command(m: &Mod, arg: Option<&str>) -> Result<String, String> {
             if file.exists() {
                 std::fs::remove_file(&file).map_err(|e| format!("not changed: {e}"))?;
             }
-            Ok("free roam starts afresh each time it loads, from the save SixM brings".into())
+            Ok("free roam starts afresh each time it loads, from the save FasterMP brings".into())
         }
         Some("own") => {
             std::fs::create_dir_all(m.data_dir()).and_then(|()| std::fs::write(&file, "own")).map_err(|e| format!("not changed: {e}"))?;

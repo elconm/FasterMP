@@ -17,7 +17,7 @@ The title has no voice path we can use (checked in the exe):
 - strings such as "AllowIngameVoiceCommunications" are privacy settings and
   telemetry names, with no code behind them we can drive.
 
-So all of it is ours, and it runs beside the title, not through it: the sixm
+So all of it is ours, and it runs beside the title, not through it: the FasterMP
 mod is a PC DLL and can open the PC's microphone and speakers itself.
 
 ## The path of a word
@@ -34,7 +34,7 @@ mic -> WASAPI capture (48 kHz mono, 20 ms frames)
     -> mix -> WASAPI render (shared mode, the default output device)
 ```
 
-### Capture and sending (sixm mod)
+### Capture and sending (FasterMP mod)
 - WASAPI shared-mode capture on its own thread, the default communications
   device; resampled to 48 kHz mono if the device runs otherwise.
 - **Push-to-talk by default** (key `N`, rebindable); voice activation as an
@@ -67,7 +67,7 @@ mic -> WASAPI capture (48 kHz mono, 20 ms frames)
 - Cost: ~70 bytes × 50 frames/s ≈ 28 kbit/s per talker per listener. Eight
   talking at once near one listener ≈ 225 kbit/s down. Fine for a home server.
 
-### Playback (sixm mod)
+### Playback (FasterMP mod)
 - One jitter buffer and Opus decoder per talker. A talker silent for 1 s has
   its decoder dropped.
 - Volume: full within 3 m, falling to nothing at the talker's range (an

@@ -1,4 +1,4 @@
-# Contributing to SixM
+# Contributing to FasterMP
 
 Thanks for helping. Please read this first: whatever is merged into `main` goes out in the next release,
 and the public servers and every player's mod update themselves from releases. So nothing goes straight to
@@ -53,7 +53,7 @@ If you aren't sure how to split something, open an issue or ask in the Fluxer fi
 
 ## Rules of the project
 
-- **No Rockstar or Xbox Live connections and no ROS bypass.** SixM's multiplayer is its own.
+- **No Rockstar or Xbox Live connections and no ROS bypass.** FasterMP's multiplayer is its own.
 - No game files, assets, keys or dumps in the repository. `*.key`, `*.pem`, `*.cert` and `.env*` are ignored
   on purpose: keep them out of commits.
 - Natives and findings go in `crates/larp-mod-api/natives/ours.json` with `tested` set only once you have
@@ -64,7 +64,7 @@ If you aren't sure how to split something, open an issue or ask in the Fluxer fi
 
 ## Credits
 
-SixM builds on other people's work, and that credit must stay.
+FasterMP builds on other people's work, and that credit must stay.
 
 - **Keep every licence notice and credit line.** Don't remove or shorten the licence beside the natives
   list (`crates/larp-mod-api/natives`, MIT), the jQuery notice in `crates/sixm-nui-host`, the `LICENSE`
@@ -74,7 +74,7 @@ SixM builds on other people's work, and that credit must stay.
   Only bring in code whose licence is compatible with GPL-3.0-or-later. If you are not sure, ask first.
 - **Your own work is credited to you** in the git history, so commit under the name you want shown. A
   `Co-Authored-By:` line is welcome when someone else helped.
-- **Forks and mods built on SixM** must keep the same: the `LICENSE`, the credits above, and a note that
+- **Forks and mods built on FasterMP** must keep the same: the `LICENSE`, the credits above, and a note that
   they are modified.
 
 ## Reporting a bug

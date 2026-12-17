@@ -534,12 +534,22 @@ enum Action {
     Set(bool),
     Release,
 }
+fn desired_lock(unlock_doors: bool, rule: Option<bool>, open_rule: Option<f32>) -> Option<bool> {
+    if let Some(lock) = rule {
+        Some(lock)
+    } else if unlock_doors || open_rule.is_some() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn plan(
     held: Option<bool>,
     layer: Option<bool>,
     higher: bool,
     current: bool,
-    desired: bool,
+    desired: Option<bool>,
 ) -> Action {
     if layer.is_some() && held != layer {
         return Action::Forget;
@@ -551,6 +561,13 @@ fn plan(
             Action::Forget
         };
     }
+    let Some(desired) = desired else {
+        return if held.is_some() && held == layer {
+            Action::Release
+        } else {
+            Action::Forget
+        };
+    };
     if layer == Some(desired) {
         return Action::Keep;
     }
@@ -583,14 +600,14 @@ enum MovementOverride {
 
 fn movement_override(
     owns_override: bool,
-    desired_locked: bool,
+    desired: Option<bool>,
     flags: u32,
     script_mask: u32,
 ) -> Option<MovementOverride> {
     if owns_override {
-        return desired_locked.then_some(MovementOverride::Release);
+        return (desired != Some(false)).then_some(MovementOverride::Release);
     }
-    (!desired_locked && flags & OPEN_BLOCK != 0 && script_mask & OPEN_BLOCK == 0)
+    (desired == Some(false) && flags & OPEN_BLOCK != 0 && script_mask & OPEN_BLOCK == 0)
         .then_some(MovementOverride::Clear)
 }
 
@@ -599,7 +616,7 @@ fn update_open_block(
     held: &mut BTreeMap<u64, u32>,
     id: u64,
     door: usize,
-    desired_locked: bool,
+    desired: Option<bool>,
     data: &[u8; 0xa8],
     mut loaded: impl FnMut() -> bool,
 ) -> bool {
@@ -612,7 +629,7 @@ fn update_open_block(
         held.remove(&id);
     }
     let script_mask = (7..=12).fold(0, |mask, layer| mask | field(0x40 + layer * 8));
-    match movement_override(owns_override, desired_locked, field(0x34), script_mask) {
+    match movement_override(owns_override, desired, field(0x34), script_mask) {
         Some(MovementOverride::Release) => {
             if open_block_override(m, id, false) {
                 held.remove(&id);
@@ -632,16 +649,27 @@ fn update_open_block(
 #[test]
 fn door_policy_clears_movement_flags_without_overriding_resource_locks() {
     use MovementOverride::*;
-    assert_eq!(movement_override(false, false, 0x01270000, 0), Some(Clear));
-    assert_eq!(movement_override(false, false, 0x01200000, 1), Some(Clear));
-    assert_eq!(movement_override(false, false, 0x01000000, 0), None);
-    assert_eq!(movement_override(false, true, OPEN_BLOCK, 0), None);
     assert_eq!(
-        movement_override(false, false, OPEN_BLOCK, OPEN_BLOCK),
+        movement_override(false, Some(false), 0x01270000, 0),
+        Some(Clear)
+    );
+    assert_eq!(
+        movement_override(false, Some(false), 0x01200000, 1),
+        Some(Clear)
+    );
+    assert_eq!(movement_override(false, Some(false), 0x01000000, 0), None);
+    assert_eq!(movement_override(false, Some(true), OPEN_BLOCK, 0), None);
+    assert_eq!(movement_override(false, None, OPEN_BLOCK, 0), None);
+    assert_eq!(
+        movement_override(false, Some(false), OPEN_BLOCK, OPEN_BLOCK),
         None
     );
-    assert_eq!(movement_override(true, false, 0, OPEN_BLOCK), None);
-    assert_eq!(movement_override(true, true, 0, OPEN_BLOCK), Some(Release));
+    assert_eq!(movement_override(true, Some(false), 0, OPEN_BLOCK), None);
+    assert_eq!(
+        movement_override(true, Some(true), 0, OPEN_BLOCK),
+        Some(Release)
+    );
+    assert_eq!(movement_override(true, None, 0, OPEN_BLOCK), Some(Release));
 }
 
 fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
@@ -698,18 +726,16 @@ fn scan(m: &Mod, state: &mut Session) -> Result<(), String> {
         let higher = (8..=12).any(|i| data[0x40 + i * 8] & 1 != 0);
         let rule = state.rules.get(&id).copied();
         let open_rule = state.open_rules.get(&id).copied();
-        // Without `unlock_doors` only the doors a resource set a rule for
-        // are changed; one the policy already holds still goes its usual way.
-        if rule.is_none()
-            && open_rule.is_none()
-            && !state.unlock
+        let desired = desired_lock(state.unlock, rule, open_rule);
+        // Without `unlock_doors` only doors with an active rule — or an
+        // override we still hold that now needs releasing — are visited.
+        if desired.is_none()
             && !state.held.contains_key(&id)
             && !state.open_block_held.contains_key(&id)
             && !state.open_applied.contains_key(&id)
         {
             continue;
         }
-        let desired = rule.unwrap_or(false);
         let mut loaded_cache = None;
         let mut loaded = || {
             *loaded_cache.get_or_insert_with(|| {
@@ -931,17 +957,41 @@ pub fn tick(m: &Mod, empty: bool, unlock: bool) {
 #[test]
 fn door_policy_transitions() {
     use Action::*;
-    assert_eq!(plan(None, None, false, true, false), Set(false));
-    assert_eq!(plan(None, None, false, false, false), Forget);
+    assert_eq!(plan(None, None, false, true, Some(false)), Set(false));
+    assert_eq!(plan(None, None, false, false, Some(false)), Forget);
     assert_eq!(
-        plan(Some(false), Some(false), false, false, true),
+        plan(Some(false), Some(false), false, false, Some(true)),
         Set(true)
     );
-    assert_eq!(plan(Some(true), Some(true), false, true, false), Set(false));
-    assert_eq!(plan(Some(false), Some(false), false, false, false), Keep);
-    assert_eq!(plan(None, Some(true), false, true, false), Forget);
-    assert_eq!(plan(Some(false), Some(false), true, true, false), Release);
-    assert_eq!(plan(Some(false), None, false, true, false), Set(false));
+    assert_eq!(
+        plan(Some(true), Some(true), false, true, Some(false)),
+        Set(false)
+    );
+    assert_eq!(
+        plan(Some(false), Some(false), false, false, Some(false)),
+        Keep
+    );
+    assert_eq!(plan(None, Some(true), false, true, Some(false)), Forget);
+    assert_eq!(
+        plan(Some(false), Some(false), true, true, Some(false)),
+        Release
+    );
+    assert_eq!(plan(Some(false), None, false, true, Some(false)), Set(false));
+    // Releasing the last rule when `unlock_doors = false` restores the game's lock state.
+    assert_eq!(plan(Some(false), Some(false), false, false, None), Release);
+    assert_eq!(plan(Some(true), Some(true), false, true, None), Release);
+    assert_eq!(plan(Some(false), None, false, true, None), Forget);
+    assert_eq!(plan(None, Some(false), false, false, None), Forget);
+}
+
+#[test]
+fn desired_lock_releases_unmanaged_doors_when_unlock_doors_is_off() {
+    assert_eq!(desired_lock(false, None, None), None);
+    assert_eq!(desired_lock(false, None, Some(0.0)), Some(false));
+    assert_eq!(desired_lock(false, Some(true), Some(1.0)), Some(true));
+    assert_eq!(desired_lock(false, Some(false), None), Some(false));
+    assert_eq!(desired_lock(true, None, None), Some(false));
+    assert_eq!(desired_lock(true, Some(true), None), Some(true));
 }
 
 #[test]

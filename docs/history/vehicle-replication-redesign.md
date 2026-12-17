@@ -1,11 +1,11 @@
 > Historical note. The [vehicle design](../vehicle-replication-system.md) supersedes this draft. The [server](../../crates/larp-net/src/server.rs) now checks player sequence numbers and seat parents.
 
-# SixM vehicle replication redesign
+# FasterMP vehicle replication redesign
 
 Status: architecture and test gates, not live behavior. Build 93 is the
 pre-redesign baseline.
 
-## What SixM does now
+## What FasterMP does now
 
 Protocol 11 player state carries a vehicle model and seat, not a vehicle
 instance ID. A remote passenger hunts for the same model within 8 m and keeps

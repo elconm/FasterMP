@@ -1,6 +1,6 @@
-# SixM mod menu starter
+# FasterMP mod menu starter
 
-Copy this folder as a SixM resource, refresh the resources on a test server,
+Copy this folder as a FasterMP resource, refresh the resources on a test server,
 and start the resource by its folder name. Join and type `/modmenu` (or
 F9 `execute modmenu`, then close F9). Esc backs out one page and closes
 the root menu. Classic/F9 and Ctrl+Shift+F8 remain available if focus is stuck.

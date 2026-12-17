@@ -1,8 +1,8 @@
-SIXM MANUAL INSTALL
+FASTERMP MANUAL INSTALL
 
 This package includes BOTH required files:
   sixm_host.dll  - standalone mod API host for Larp-derived DLL loaders
-  sixm.dll       - SixM client, with its browser helper embedded
+  sixm.dll       - FasterMP client, with its browser helper embedded
 
 Close the game. Back up existing copies. Copy BOTH DLLs directly into the
 runner's scanned mods folder (typically bin/mods, beside bin/larp.exe).
@@ -10,12 +10,12 @@ Do not copy the containing ZIP or create another nested mod folder.
 Keep one active host copy: root mods is scanned before bin/mods, so an old
 root copy can hide a newer bin copy. Preserve unrelated mods.
 
-Restart with mods enabled. Existing SixM API v4 runners initialize the
+Restart with mods enabled. Existing FasterMP API v4 runners initialize the
 client themselves; the bridge stands down when called with that API.
 Custom API runners must have LARP_MODS pointing to this same folder.
 For an automatic installation, use SixM-Windows-Launcher.zip instead.
 
-F8 opens SixM by default and F9 the console. On Neo the bundled launcher
+F8 opens FasterMP by default and F9 the console. On Neo the bundled launcher
 sets Home and F8 for new isolated profiles, as it did before. There is no separate NUI DLL to install.
 
 The host writes sixm-host.log beside itself for manual installs. Missing

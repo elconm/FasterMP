@@ -1,8 +1,8 @@
-# SixM | Character animation reverse-engineering
+# FasterMP | Character animation reverse-engineering
 
 ## Status
 
-Static audit of a copied title database using headless idalib plus SixM source. The original database was not opened. No game, build, test, Git command, or native call was run for this audit. `title+0x…` denotes an RVA from the examined title image, not a network identifier or an address to reuse across builds. Names from the native catalog identify candidates; **decompile + call site** establishes a static fact, and **runtime verified** would require a later separate test. No runtime validation is claimed.
+Static audit of a copied title database using headless idalib plus FasterMP source. The original database was not opened. No game, build, test, Git command, or native call was run for this audit. `title+0x…` denotes an RVA from the examined title image, not a network identifier or an address to reuse across builds. Names from the native catalog identify candidates; **decompile + call site** establishes a static fact, and **runtime verified** would require a later separate test. No runtime validation is claimed.
 
 ## What is established
 

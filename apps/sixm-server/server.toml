@@ -16,7 +16,7 @@ open_port = true
 # The UDP port it listens on.
 bind = "0.0.0.0:30120"
 max_players = 32
-# Everyone plays on this server's own SixM build: a game on another build,
+# Everyone plays on this server's own FasterMP build: a game on another build,
 # newer or older, changes to this one by itself and joins again. false, or
 # choosing a min_build below, lets other builds in.
 # same_build = true
@@ -98,7 +98,7 @@ trust = []         # other signers' keys (hex) whose passes are taken, besides t
 # (the keys in admins.txt) or "off". The server refuses closed share/drop itself.
 cars = "all"     # car, share, directcars, drop
 people = "all"   # spawn, clone, walker, find, walk, stop, obey, health, del
-moves = "all"    # SixM's own tp, spawnpoint
+moves = "all"    # FasterMP's own tp, spawnpoint
 code = "all"     # eval, execute, nui press
 tests = "all"    # loopback, fakelook, marker, notice
 
@@ -131,8 +131,8 @@ bold = false
 name = "my sixm server"
 description = ""
 tags = []          # e.g. ["eu", "chill"]
-# A picture for the list instead of the initials (kept by the list, not
-# drawn by the site or F8 yet): a square PNG in this
+# A picture for F8 instead of the initials (the list site doesn't
+# draw it yet): a square PNG in this
 # folder, 128x128 recommended, at most 256x256 and 16 KiB
 # (docs/hosting/server-toml.md, "Server icon").
 # icon = "icon.png"

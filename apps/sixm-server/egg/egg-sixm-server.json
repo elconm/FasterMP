@@ -1,13 +1,13 @@
 {
-    "_comment": "SixM server egg. Calagopus imports this Pterodactyl egg as-is. The YAML beside it is the Calagopus-native copy.",
+    "_comment": "FasterMP server egg. Calagopus imports this Pterodactyl egg as-is. The YAML beside it is the Calagopus-native copy.",
     "meta": {
         "version": "PTDL_v2",
         "update_url": null
     },
     "exported_at": "2026-12-15T23:55:00+00:00",
-    "name": "SixM",
+    "name": "FasterMP",
     "author": "egg@sixm.invalid",
-    "description": "SixM dedicated server (sixm-server). Players join from the game over UDP on the primary allocation. Linux is built from the sixm repository at install; GitHub Releases ship the Windows program only.",
+    "description": "FasterMP dedicated server (sixm-server). Players join from the game over UDP on the primary allocation. Linux is built from the sixm repository at install; GitHub Releases ship the Windows program only.",
     "features": [],
     "docker_images": {
         "Debian": "ghcr.io/parkervcp/yolks:debian"

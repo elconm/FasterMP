@@ -36,7 +36,7 @@ fn keep(dir: &std::path::Path, on: bool) -> std::io::Result<()> {
     let file = dir.join(ON_FILE);
     if on {
         std::fs::create_dir_all(dir)?;
-        std::fs::write(file, "Player IDs in chat turned on in SixM's settings.\n")
+        std::fs::write(file, "Player IDs in chat turned on in FasterMP's settings.\n")
     } else {
         match std::fs::remove_file(file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),

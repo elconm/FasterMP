@@ -119,7 +119,7 @@ fn spawn_reuses_framework_and_preserves_classic_and_car_routes() {
     h.vm.load("client.luau", PEDS).unwrap();
     h.tick("f3");
     assert!(h.focus.get());
-    assert_eq!(h.last()["page"], "SixM menu");
+    assert_eq!(h.last()["page"], "FasterMP menu");
     assert_eq!(h.last()["canBack"], false);
     let click = |h: &Harness, id: &str| {
         h.nui(
@@ -176,7 +176,7 @@ fn click(h: &Harness, id: &str) -> Json {
 fn menu_limits_rows_and_releases_focus_before_settings() {
     let h = menu_harness(true, json!({"settings":true,"controls":false,"other":true}));
     // Everything is in the one main list; what is not allowed is left out.
-    assert_eq!(labels(&h), ["Vehicles", "Characters", "SixM settings"]);
+    assert_eq!(labels(&h), ["Vehicles", "Characters", "FasterMP settings"]);
     assert_eq!(click(&h, "entry-3")["ok"], true);
     assert_eq!(*h.calls.borrow(), ["peds:open:1", "settings"]);
     assert!(!h.focus.get());
@@ -224,7 +224,7 @@ fn menu_ignores_expired_receipt_before_timer_dispatch() {
 #[test]
 fn empty_policy_preserves_stock_and_late_receipts_do_not_reopen() {
     let h = menu_harness(true, json!({}));
-    assert_eq!(h.last()["page"], "SixM menu");
+    assert_eq!(h.last()["page"], "FasterMP menu");
     assert_eq!(labels(&h), ["Vehicles", "Characters"]);
     h.nui("mod-menu-action", json!({"action":"close","revision":h.last()["revision"]}));
     assert!(!h.focus.get());
@@ -593,7 +593,7 @@ fn directory_sorts_filters_and_withdraws_a_focused_page() {
     assert_eq!(labels(&h).len(),1);
     h.vm.load("stop","epoch = 2").unwrap();
     h.tick("");
-    assert_eq!(h.last()["page"],"SixM menu");
+    assert_eq!(h.last()["page"],"FasterMP menu");
     assert_eq!(click(&h,"entry-3")["ok"],false);
     h.vm.load("restart","epoch = 3").unwrap();
     h.tick("");
@@ -640,7 +640,7 @@ fn rows_that_arrive_never_take_the_place_of_the_chosen_one() {
             assert_eq!(h.last()["page"], "Trips");
             h.vm.load("gone", "table.remove(list, 1); epoch_now = 3").unwrap();
             h.tick("");
-            assert_eq!(h.last()["page"], "SixM menu");
+            assert_eq!(h.last()["page"], "FasterMP menu");
             assert_eq!(h.last()["cursor"], "none");
         } else {
             h.tick("down");
@@ -654,7 +654,7 @@ fn rows_that_arrive_never_take_the_place_of_the_chosen_one() {
             h.tick("enter");
             h.tick("");
             h.tick("enter");
-            h.vm.load("main", r#"assert(title == "SixM menu", title)"#).unwrap();
+            h.vm.load("main", r#"assert(title == "FasterMP menu", title)"#).unwrap();
             h.tick("down");
             h.tick("enter");
             h.vm.load("first", r#"assert(title == "Vehicles", title)"#).unwrap();
@@ -667,7 +667,7 @@ fn rows_that_arrive_never_take_the_place_of_the_chosen_one() {
             h.vm.load("gone again", "table.remove(list, 1); epoch_now = 4").unwrap();
             h.tick("");
             h.tick("enter");
-            h.vm.load("still main", r#"assert(title == "SixM menu", title)"#).unwrap();
+            h.vm.load("still main", r#"assert(title == "FasterMP menu", title)"#).unwrap();
         }
     }
 }

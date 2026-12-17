@@ -46,23 +46,31 @@ impl Drop for Threads {
 
 /// The caller provides mapped executable bytes and the exact expected image.
 /// All allocation, thread discovery and logging happen before/after suspension.
+/// Why [`replace`] failed, and whether the new bytes were written all the same (then the code
+/// now jumps where they say, whatever the error).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Fault {
+    pub reason: &'static str,
+    pub written: bool,
+}
+
 pub(super) unsafe fn replace(
     at: *mut u8,
     expected: &[u8],
     bytes: &[u8],
-) -> Result<(), &'static str> {
+) -> Result<(), Fault> {
     unsafe {
         let mut threads = Threads(Vec::new());
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return Err("thread snapshot failed");
+            return Err(Fault { reason: "thread snapshot failed", written: false });
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = size_of::<THREADENTRY32>() as u32;
         let mut more = Thread32First(snap, &mut entry);
         if more == 0 {
             CloseHandle(snap);
-            return Err("thread enumeration failed");
+            return Err(Fault { reason: "thread enumeration failed", written: false });
         }
         let process = GetCurrentProcessId();
         let current = GetCurrentThreadId();
@@ -79,7 +87,7 @@ pub(super) unsafe fn replace(
                     // (including denied access to a live peer) remain fatal.
                     if GetLastError() != ERROR_INVALID_PARAMETER {
                         CloseHandle(snap);
-                        return Err("peer thread could not be opened");
+                        return Err(Fault { reason: "peer thread could not be opened", written: false });
                     }
                 } else {
                     threads.0.push(Thread {
@@ -98,7 +106,7 @@ pub(super) unsafe fn replace(
                 if GetExitCodeThread(t.handle, &mut exit) != 0 && exit != 259 {
                     continue;
                 }
-                return Err("peer thread could not be stopped");
+                return Err(Fault { reason: "peer thread could not be stopped", written: false });
             }
             t.held = true;
         }
@@ -113,10 +121,10 @@ pub(super) unsafe fn replace(
                 if GetExitCodeThread(t.handle, &mut exit) != 0 && exit != 259 {
                     continue;
                 }
-                return Err("peer context could not be read");
+                return Err(Fault { reason: "peer context could not be read", written: false });
             }
             if (at as usize..at as usize + bytes.len()).contains(&(context.0.Rip as usize)) {
-                return Err("peer is inside the patch site; restart to retry");
+                return Err(Fault { reason: "peer is inside the patch site; restart to retry", written: false });
             }
         }
         // Copied with a read that may fail: the image may have gone since the
@@ -125,22 +133,22 @@ pub(super) unsafe fn replace(
         for (i, part) in expected.chunks(there.len()).enumerate() {
             let there = &mut there[..part.len()];
             if !crate::pool::copy(at as usize + i * 64, there) {
-                return Err("code can't be read any more");
+                return Err(Fault { reason: "code can't be read any more", written: false });
             }
             if there != part {
-                return Err("code changed during installation");
+                return Err(Fault { reason: "code changed during installation", written: false });
             }
         }
         let mut old = 0;
         if VirtualProtect(at.cast(), bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err("code protection could not be changed");
+            return Err(Fault { reason: "code protection could not be changed", written: false });
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
         let mut unused = 0;
         let protected = VirtualProtect(at.cast(), bytes.len(), old, &mut unused);
         let flushed = FlushInstructionCache(GetCurrentProcess(), at.cast(), bytes.len());
         if protected == 0 || flushed == 0 {
-            return Err("guard installed but code protection/cache restoration failed");
+            return Err(Fault { reason: "guard installed but code protection/cache restoration failed", written: true });
         }
         Ok(())
     }
@@ -177,20 +185,20 @@ mod tests {
             assert_eq!(f(), 2);
             assert_eq!(
                 replace(p, &first, &second),
-                Err("code changed during installation")
+                Err(Fault { reason: "code changed during installation", written: false })
             );
             assert_eq!(f(), 2);
             // Longer than the buffer it is read into, and wrong at the end only.
             let long = std::slice::from_raw_parts(p, 100).to_vec();
             let mut wrong = long.clone();
             wrong[99] ^= 1;
-            assert_eq!(replace(p, &wrong, &first), Err("code changed during installation"));
+            assert_eq!(replace(p, &wrong, &first).map_err(|f| f.reason), Err("code changed during installation"));
             replace(p, &long, &first).unwrap();
             assert_eq!(f(), 1);
             // The image went between the caller's look and the patch.
             let mut old = 0;
             assert_ne!(VirtualProtect(p.cast(), 4096, PAGE_NOACCESS, &mut old), 0);
-            assert_eq!(replace(p, &first, &second), Err("code can't be read any more"));
+            assert_eq!(replace(p, &first, &second), Err(Fault { reason: "code can't be read any more", written: false }));
             assert_ne!(VirtualFree(p.cast(), 0, MEM_RELEASE), 0);
         }
     }

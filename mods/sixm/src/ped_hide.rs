@@ -18,8 +18,9 @@ const AGAIN: Duration = Duration::from_secs(1);
 
 struct Hide {
     asked: BTreeSet<String>,
-    /// Who is hidden, and when the game was last told.
-    hidden: Option<(Guid, Instant)>,
+    /// Who is hidden, and when the game was last told; none: it is to be told
+    /// again. Kept until the game took everything that shows them again.
+    hidden: Option<(Guid, Option<Instant>)>,
 }
 
 static HIDE: Mutex<Hide> = Mutex::new(Hide { asked: BTreeSet::new(), hidden: None });
@@ -42,12 +43,12 @@ impl Hide {
         let wanted = me.filter(|_| !self.asked.is_empty());
         match (self.hidden, wanted) {
             (Some((g, _)), w) if w != Some(g) => {
-                self.hidden = None;
+                self.hidden = Some((g, None));
                 Do::Show(g)
             }
-            (Some((_, told)), _) if now.saturating_duration_since(told) < AGAIN => Do::Nothing,
+            (Some((_, Some(told))), _) if now.saturating_duration_since(told) < AGAIN => Do::Nothing,
             (_, Some(g)) => {
-                self.hidden = Some((g, now));
+                self.hidden = Some((g, Some(now)));
                 Do::Hide(g)
             }
             (_, None) => Do::Nothing,
@@ -80,25 +81,36 @@ pub(crate) fn tick(m: &Mod) {
     let me = game::player_ped(m)
         .filter(|&g| game::in_any_vehicle(m, g) == Some(false) && !world::is_dead(m, g));
     let what = hide().next(me, Instant::now());
-    tell(m, what);
-}
-
-fn tell(m: &Mod, what: Do) {
-    let (ped, on) = match what {
-        Do::Nothing => return,
-        Do::Hide(g) => (g, false),
-        Do::Show(g) => (g, true),
-    };
-    // Gone, or our own body while we play another: that one stays hidden.
-    if on && (world::existence(m, ped) == Some(false) || crate::skin::is_own(ped)) {
-        return;
+    match what {
+        Do::Nothing => {}
+        Do::Hide(g) => { tell(m, g, false); }
+        // Not all of it taken: the next tick asks again.
+        Do::Show(g) => if show(m, g) { hide().hidden = None; },
     }
-    m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(on).bool(false));
-    m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(on).bool(on));
-    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(!on));
 }
 
-/// Sixm unloading: nobody stays hidden.
+/// Whether `ped` is as it should be again: seen, solid and free to move.
+fn show(m: &Mod, ped: Guid) -> bool {
+    // Gone, or our own body while we play another: that one stays hidden.
+    if world::existence(m, ped) == Some(false) || crate::skin::is_own(ped) {
+        return true;
+    }
+    // Noclip holds it still and lets it through walls: it gives it back free.
+    if crate::noclip::let_go_later(ped) {
+        return m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(true).bool(false)).is_some();
+    }
+    tell(m, ped, true)
+}
+
+/// `false` when the game did not take all of it.
+fn tell(m: &Mod, ped: Guid, on: bool) -> bool {
+    let seen = m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(on).bool(false)).is_some();
+    let solid = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(on).bool(on)).is_some();
+    let held = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(!on)).is_some();
+    seen && solid && held
+}
+
+/// FasterMP unloading, with no tick to come: nobody stays hidden.
 pub(crate) fn unload(m: &Mod) {
     let was = {
         let mut h = hide();
@@ -106,7 +118,7 @@ pub(crate) fn unload(m: &Mod) {
         h.hidden.take()
     };
     if let Some((g, _)) = was {
-        tell(m, Do::Show(g));
+        let _ = (0..3).any(|_| show(m, g));
     }
 }
 
@@ -131,7 +143,22 @@ mod tests {
         assert_eq!(h.next(Some(ME), t + AGAIN), Do::Nothing);
         h.asked.remove("faces");
         assert_eq!(h.next(Some(ME), t + AGAIN), Do::Show(ME));
+        h.hidden = None; // the game took it
         assert_eq!(h.next(Some(ME), t + AGAIN), Do::Nothing);
+    }
+
+    #[test]
+    fn shown_again_until_the_game_took_it() {
+        let (mut h, t) = (asked(&["faces"]), Instant::now());
+        assert_eq!(h.next(Some(ME), t), Do::Hide(ME));
+        // The last one who asked is gone, and the game refuses once.
+        h.asked.clear();
+        assert_eq!(h.next(Some(ME), t), Do::Show(ME));
+        assert_eq!(h.next(Some(ME), t), Do::Show(ME), "forgotten though still hidden");
+        // Asked for again before it worked: hidden at once, not in a second.
+        h.asked.insert("shop".into());
+        assert_eq!(h.next(Some(ME), t), Do::Hide(ME));
+        assert_eq!(h.next(Some(ME), t), Do::Nothing);
     }
 
     #[test]
@@ -140,8 +167,12 @@ mod tests {
         assert_eq!(h.next(None, t), Do::Nothing);
         assert_eq!(h.next(Some(ME), t), Do::Hide(ME));
         assert_eq!(h.next(None, t), Do::Show(ME));
+        h.hidden = None;
         assert_eq!(h.next(Some(ME), t), Do::Hide(ME));
+        // The one before is shown first, however often it takes.
         assert_eq!(h.next(Some(OTHER), t), Do::Show(ME));
+        assert_eq!(h.next(Some(OTHER), t), Do::Show(ME));
+        h.hidden = None;
         assert_eq!(h.next(Some(OTHER), t), Do::Hide(OTHER));
     }
 }

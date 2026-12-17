@@ -1,4 +1,4 @@
-//! Signing in with Fluxer (<https://fluxer.com>), the chat SixM's community
+//! Signing in with Fluxer (<https://fluxer.com>), the chat FasterMP's community
 //! is on.
 //!
 //! A game signs in through the player's browser: Fluxer's OAuth2 with PKCE,
@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::identity::{self, Identity};
 
-/// SixM's Fluxer application (its id is public; its secret is only in the
+/// FasterMP's Fluxer application (its id is public; its secret is only in the
 /// server list's environment).
 pub const CLIENT_ID: &str = "1581318667008737280";
 /// The public half of the server list's pass key: every server takes passes

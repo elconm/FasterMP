@@ -9,8 +9,8 @@
 | Operation | Static path and ABI |
 |---|---|
 | Read ratio | title+0x4A86410 calls title+0x4AAC040 at title+0x4A86441. RCX = address of 16-byte GUID, EDX = door index from argument block +0x10. Result is returned as a float in XMM0, copied into the zeroed native result slot. Worker resolves GUID via title+0xD35050, type-checks byte +0xFA, resolves the component from entity handle +0x9C via title+0x4F1BF10; title+0x51F88F0 takes the component's dword +0x24, qword +0x30 and the index. For a present door record r, it reads `float(*(ptr*)(r+0x08)+0x08)` and clamps. Prior shut=0/open=1 readback is recorded in `crates/larp-mod-api/natives/ours.json:443-457`. This does not prove a writable target at that offset. |
-| Open | title+0x4A92E20 → title+0x4A9DAD0 at title+0x4A92E61. Wrapped GUID in RCX, index in EDX, two booleans R8B/R9B from argument block +0x18/+0x20. SixM passes false,false. |
-| Shut | title+0x4A92E90 → title+0x4A9D9C0 at title+0x4A92EC9. Wrapped GUID, index, boolean R8B from +0x18; SixM passes false. |
+| Open | title+0x4A92E20 → title+0x4A9DAD0 at title+0x4A92E61. Wrapped GUID in RCX, index in EDX, two booleans R8B/R9B from argument block +0x18/+0x20. FasterMP passes false,false. |
+| Shut | title+0x4A92E90 → title+0x4A9D9C0 at title+0x4A92EC9. Wrapped GUID, index, boolean R8B from +0x18; FasterMP passes false. |
 | Door control | title+0x4A92C20, catalog signature (vehicle, door, int, float). Candidate for displaying intermediate positions; float meaning, physics effects and behavior when a ped owns the door require verification. |
 | Latched | title+0x4A92D40, catalog signature (vehicle, door, bool, bool, int). Not synonymous with angle or broken. |
 

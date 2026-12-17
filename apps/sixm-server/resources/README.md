@@ -1,4 +1,4 @@
-# SixM resources
+# FasterMP resources
 
 Each folder here is a resource. Start with [writing a resource](https://github.com/traidy2222/FasterMP/blob/main/docs/modding/README.md), then use the **[script and manifest reference](https://github.com/traidy2222/FasterMP/blob/main/docs/modding/reference.md)** or [eight complete examples](https://github.com/traidy2222/FasterMP/blob/main/docs/modding/recipes.md).
 

@@ -140,7 +140,7 @@ fn keep(dir: &std::path::Path, on: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         std::fs::write(
             file,
-            "Other players' names turned off in SixM's settings.\n",
+            "Other players' names turned off in FasterMP's settings.\n",
         )
     }
 }

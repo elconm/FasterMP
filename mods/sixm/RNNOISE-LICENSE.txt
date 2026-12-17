@@ -1,4 +1,4 @@
-SixM microphone suppression: third-party notices
+FasterMP microphone suppression: third-party notices
 
 ===== nnnoiseless-0.5.2 =====
 Copyright (c) 2020, Joe Neeman

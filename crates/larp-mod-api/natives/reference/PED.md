@@ -274,7 +274,7 @@
 | ABF64623D443A26C |  | slots `q q q` -> `q` |  | title+0x4bca760 |
 | 3720BA1186BBC2A9 | _GET_CARRIER_AS_HUMAN | Entity _GET_CARRIER_AS_HUMAN(Ped p0) | db | title+0x4bca7e0 |
 | 21FFB32BF647C197 | _GET_CARRIER_AS_PED | Ped _GET_CARRIER_AS_PED(Ped p0) | db | title+0x4bca850 |
-| 58807E9B3CC54789 | GET_CLOSEST_PED | bool GET_CLOSEST_PED(Vector3 pos, float radius, bool p3, bool p4, Guid* out_ped, int p6, int p7, int p8, int p9) | ours | title+0x4BCA8C0. Whether a ped is within radius of pos; its guid (two slots) written to out_ped. sixm calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts. |
+| 58807E9B3CC54789 | GET_CLOSEST_PED | bool GET_CLOSEST_PED(Vector3 pos, float radius, bool p3, bool p4, Guid* out_ped, int p6, int p7, int p8, int p9) | ours | title+0x4BCA8C0. Whether a ped is within radius of pos; its guid (two slots) written to out_ped. FasterMP calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts. |
 | B0D3D66927F932D5 | _GET_FIRST_ENTITY_PED_IS_CARRYING | Entity _GET_FIRST_ENTITY_PED_IS_CARRYING(Ped ped) | untested | Static only, title+0x4BCAD20. First enumerated carry, not necessarily a hand. |
 | BB1B5FAE4489DB07 |  | slots `i` -> `-` |  | title+0x4bcadb0 |
 | FF836F94EC5E4F9E | _GET_GROUP_FORMATION | int _GET_GROUP_FORMATION(Ped p0) | db | title+0x4bcae10 |
@@ -293,7 +293,7 @@
 | 6042CBD2AB795862 | GET_JACK_TARGET | Entity GET_JACK_TARGET(Ped p0) | db | title+0x4bcb490 |
 | 1BAF6545A8D34CFD |  | slots `q q` -> `v` |  | title+0x4bcb520 |
 | ED6802C6E75C1611 | GET_MELEE_TARGET_FOR_PED | Ped GET_MELEE_TARGET_FOR_PED(Ped p0) | db | title+0x4bcb5b0 |
-| 8173B594DC070A03 | GET_PED_NEARBY_PEDS | void GET_PED_NEARBY_PEDS(Ped ped, uint64_t* out_array, int ignore_type) | ours | title+0x4BCB640, worker title+0x4BEAD50. Live: sixm's npcs.rs uses it. Writes a script array's address to out_array: +8 the count (u32), +10h each entry's size (16), entries from +28h, each a ped's 16-byte guid. ignore_type is a ped type to leave out; -1 leaves none out. |
+| 8173B594DC070A03 | GET_PED_NEARBY_PEDS | void GET_PED_NEARBY_PEDS(Ped ped, uint64_t* out_array, int ignore_type) | ours | title+0x4BCB640, worker title+0x4BEAD50. Live: FasterMP's npcs.rs uses it. Writes a script array's address to out_array: +8 the count (u32), +10h each entry's size (16), entries from +28h, each a ped's 16-byte guid. ignore_type is a ped type to leave out; -1 leaves none out. |
 | 05DEF27D30079634 | GET_PED_NEARBY_VEHICLES | void GET_PED_NEARBY_VEHICLES(Ped p0, Any p1) | db | title+0x4bcb6a0 |
 | 356EA71DCEC88712 | _GET_NUM_FREE_SLOTS_IN_PED_POOL | Any _GET_NUM_FREE_SLOTS_IN_PED_POOL() | db | title+0x4bcb700 |
 | 9E355B979D21B90F | _GET_NUM_RESERVED_AMBIENT_PEDS_DESIRED | Any _GET_NUM_RESERVED_AMBIENT_PEDS_DESIRED() | db | title+0x4bcb750 |

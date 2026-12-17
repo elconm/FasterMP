@@ -1,4 +1,4 @@
-//! Browser helper isolated from the hot-reloadable SixM DLL.
+//! Browser helper isolated from the hot-reloadable FasterMP DLL.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(windows)]
 mod capture;
@@ -22,5 +22,5 @@ fn main() {
 }
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("The SixM NUI browser host requires Windows.");
+    eprintln!("The FasterMP NUI browser host requires Windows.");
 }

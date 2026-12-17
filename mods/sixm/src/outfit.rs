@@ -580,7 +580,7 @@ pub(crate) fn script_read(m: &Mod) -> Result<own::Look, String> {
 
 /// Takes the clothes and accessories off a ped this game made (a placed
 /// person), never its body, face or hair: what came off, or why none did.
-/// Nothing needs to go back on it: a person SixM made can be made again.
+/// Nothing needs to go back on it: a person FasterMP made can be made again.
 pub(crate) fn strip_ped(ped: Guid) -> Result<strip::Stripped, String> {
     strip::strip(ped, None)
 }

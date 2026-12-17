@@ -34,7 +34,7 @@ Validation:
 - An executable Windows x64 harness checks absent, present, absent and present
   contacts. Missing contacts zero the output without calling the sampler;
   valid contacts preserve surface, handle, point and nonzero fifth argument.
-- All 114 SixM library tests pass.
+- All 114 FasterMP library tests pass.
 
 This is a targeted fix for the recorded null argument. The evidence does not
 identify which entity originally cleared that slot, or establish protection

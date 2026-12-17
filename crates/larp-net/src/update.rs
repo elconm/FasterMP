@@ -27,7 +27,7 @@ pub const FROM: &str = "https://github.com/traidy2222/FasterMP/releases/latest/d
 /// The GitHub repository the releases are in, under each name it has had,
 /// the current one ([`FROM`]'s) first. GitHub sends a renamed repository's
 /// URLs on to its new name, so a redirect from one name can end under
-/// another: the SixM to FasterMP rename broke every downgrade, which
+/// another: the FasterMP to FasterMP rename broke every downgrade, which
 /// looked for the release's tag under the old name only. The old name can
 /// go once no player runs build 194 or older, whose `FROM` still names it.
 const REPOS: &[&str] = &["traidy2222/FasterMP", "traidy2222/sixm"];
@@ -613,7 +613,7 @@ fn signed_exactly(manifest: &[u8], signature: &str, key: &str, build: u32) -> Re
 /// signed manifest that names `build` is taken, whatever the tags say.
 pub fn exact(from: &str, key: &str, build: u32, extras: Extras) -> Result<Vec<u8>, Failure> {
     if build < crate::same_build::OLDEST {
-        return Err(error(format!("build {build} is older than SixM goes back to (build {})", crate::same_build::OLDEST)));
+        return Err(error(format!("build {build} is older than FasterMP goes back to (build {})", crate::same_build::OLDEST)));
     }
     exact_within(from, key, build, extras, Limits { text: TEXT_WITHIN, quiet: QUIET })
 }
@@ -1323,7 +1323,7 @@ mod tests {
         assert!(get(195).unwrap_err().message.contains("no release with build 195"), "older than anything kept");
         // Never further back than the floor, whoever asks.
         let floor = crate::same_build::OLDEST;
-        assert!(exact(&from, &public, floor - 1, Extras::default()).unwrap_err().message.contains("older than SixM goes back to"));
+        assert!(exact(&from, &public, floor - 1, Extras::default()).unwrap_err().message.contains("older than FasterMP goes back to"));
         // A source that is not laid out by tag has no older builds to give.
         assert!(get(200).is_ok());
         let plain = release(&key, 201, b"b201", b"b201");

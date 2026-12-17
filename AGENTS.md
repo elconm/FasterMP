@@ -1,22 +1,22 @@
-# Working on SixM: a guide for contributors and their coding agents
+# Working on FasterMP: a guide for contributors and their coding agents
 
-This file is for anyone changing SixM, people and AI coding agents alike (Claude Code, Codex, Cursor and
+This file is for anyone changing FasterMP, people and AI coding agents alike (Claude Code, Codex, Cursor and
 others read it). It says how the project works day to day, so a change arrives in a state we can merge.
 [CONTRIBUTING.md](CONTRIBUTING.md) has the project rules and the licence terms. This file follows them.
 
 **Agents:** read all of this before your first edit. When something here and a request conflict, the hard
 rules win: stop and say so in your answer or the pull request.
 
-## What SixM is
+## What FasterMP is
 
-SixM is a multiplayer mod for the title, on PC runners (stock larp, forks like VODKA or LarpCity, and others
+FasterMP is a multiplayer mod for the title, on PC runners (stock larp, forks like VODKA or LarpCity, and others
 through `sixm_host.dll`). It has its own servers, its own netcode and FiveM-style server scripting. It never
 talks to Rockstar or Xbox Live.
 
 | Where | What |
 |---|---|
 | `mods/sixm/` | The client mod (`sixm.dll`): puppets, poses, cars, menus, client scripts. |
-| `mods/sixm-host/` | `sixm_host.dll`, the bridge that loads SixM into runners other than stock larp. |
+| `mods/sixm-host/` | `sixm_host.dll`, the bridge that loads FasterMP into runners other than stock larp. |
 | `crates/larp-net/` | The network layer for client and server: protocol, relay, feeds, capability negotiation. |
 | `apps/sixm-server/` | The dedicated server, its console, resources (Luau scripts) and the test bot. |
 | `crates/sixm-script/` | The Luau scripting layer shared by server and client resources. |
@@ -28,7 +28,7 @@ talks to Rockstar or Xbox Live.
 
 Never break these, whoever asks:
 
-1. **No Rockstar or Xbox Live connections, no ROS bypass, no online-service workarounds.** SixM's
+1. **No Rockstar or Xbox Live connections, no ROS bypass, no online-service workarounds.** FasterMP's
    multiplayer is its own.
 2. **No game files, assets, dumps, keys or signing material** in commits, issues, logs or pull requests.
    `*.key`, `*.pem`, `*.cert` and `.env*` stay out of git.

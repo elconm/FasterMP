@@ -12,7 +12,7 @@ end
 local COLUMNS = 44
 local PAGE = 12
 local WEB_PAGE = 20 -- rows in the browser menu, which is slimmer
-local ROOT = "SixM menu"
+local ROOT = "FasterMP menu"
 
 -- side: short text at the end of the row; opens: it leads to another list.
 -- key: what a row of the main list is, wherever it stands.
@@ -288,7 +288,7 @@ function rebuild()
         if allowed[key] then table.insert(items, row) end
     end
     if type(players) == "function" then tool("players", {label="Players nearby", opens=true, go=roster}) end
-    tool("settings", {label="SixM settings", go=function() show(false); execute("settings") end})
+    tool("settings", {label="FasterMP settings", go=function() show(false); execute("settings") end})
     tool("controls", {label="Controls", go=function() show(false); execute("rebinds") end})
     if web then tool("scale", {label="Larger text", side=if large then "On" else "Off", go=function() large = not large; rebuild(); draw() end}) end
     root.items = items
@@ -356,7 +356,7 @@ end
 
 if type(SixMModMenu) == "table" then
     menu = SixMModMenu.new({
-        title = "SixM",
+        title = "FasterMP",
         closeKey = function() return type(input.action_key) == "function" and input.action_key("spawn") or "F3" end,
         pages = { main = page },
         onClose = function() waiting = nil; web = false; open = false; input.capture(false); ui.hide("left") end,

@@ -98,7 +98,7 @@ end)
 local answer_ms = 5000
 local reasons = {}
 for _, why in {"bare hands", "not carried", "not in free roam", "no player", "dead", "in car",
-    "the game would not take it", "update SixM"} do
+    "the game would not take it", "update FasterMP"} do
     reasons[why] = true
 end
 local taking = {} -- player id -> the take still waiting for their game
@@ -117,7 +117,7 @@ on("weapons:take", function(id, hash)
     if taking[id] then return taken(id, hash, false, "busy") end
     local entry = {hash = hash}
     taking[id] = entry
-    -- A game that never answers (an old SixM, a lost message) is not waited for.
+    -- A game that never answers (an old FasterMP, a lost message) is not waited for.
     set_timeout(answer_ms, function()
         if taking[id] == entry then
             taking[id] = nil

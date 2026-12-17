@@ -49,7 +49,7 @@ end)
 net.emit("waypoint:rights")
 
 local function request(action, target)
-    if not available() then return ui.notify("This needs free roam and the newest SixM.") end
+    if not available() then return ui.notify("This needs free roam and the newest FasterMP.") end
     if action == "travel" and not rights.travel then return ui.notify("This server has turned off /tp to your waypoint.") end
     if action == "share" and not rights.share then return ui.notify("This server has turned off /meet.") end
     if teleport.busy() then return ui.notify("You are already on your way.") end
@@ -127,7 +127,7 @@ end
 local function to_player(who)
     if not rights.player then return ui.notify("This server has turned off /tp to players.") end
     if teleport.busy() then return ui.notify("You are already on your way.") end
-    if type(teleport.player) ~= "function" then return ui.notify("This needs the newest SixM.") end
+    if type(teleport.player) ~= "function" then return ui.notify("This needs the newest FasterMP.") end
     teleport.player(who)
 end
 

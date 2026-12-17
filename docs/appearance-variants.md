@@ -18,7 +18,7 @@ A further read-only lead: the caller at `0x33AB1C8` copies a 12-byte descriptor 
 
 ## Equipped named variants (build 81)
 
-The inventory dressing descriptor actually uses the hash of "base" when no variant is supplied. The active worn-item records can expose a named variant. SixM now sends only an item hash and named-variant hash tied to the full model ID, not the record itself. The receiver requires source item membership and checks the item and variant against its local catalog before constructing the game's normal descriptor. A later active-record read verifies the result. This does not validate a full dynamic-ped preset setter, serialization for hair, or identical in-game visuals.
+The inventory dressing descriptor actually uses the hash of "base" when no variant is supplied. The active worn-item records can expose a named variant. FasterMP now sends only an item hash and named-variant hash tied to the full model ID, not the record itself. The receiver requires source item membership and checks the item and variant against its local catalog before constructing the game's normal descriptor. A later active-record read verifies the result. This does not validate a full dynamic-ped preset setter, serialization for hair, or identical in-game visuals.
 
 ## Verified dynamic item path (current title, later trace)
 

@@ -108,7 +108,7 @@ fn with<R>(f: impl FnOnce(&mut Recorded) -> R) -> R {
 }
 
 /// Whether input goes to a page: the helper captures pages, one has the
-/// focus with the keyboard or the pointer, and no SixM menu covers them.
+/// focus with the keyboard or the pointer, and no FasterMP menu covers them.
 pub fn forwards(capture: bool, focus: Option<(bool, bool)>, suspended: bool) -> bool {
     capture && !suspended && focus.is_some_and(|(keyboard, pointer)| keyboard || pointer)
 }
@@ -234,7 +234,7 @@ pub fn flush(measure: impl FnOnce() -> Placement) {
     }
 }
 
-/// Whether SixM draws the pointer: a captured page with the focus wants one.
+/// Whether FasterMP draws the pointer: a captured page with the focus wants one.
 pub fn pointer() -> bool {
     armed() && crate::nui::input_target().is_some_and(|(_, _, _, pointer)| pointer)
 }
@@ -265,7 +265,7 @@ mod tests {
         assert!(!forwards(true, Some((false, false)), false));
         assert!(
             !forwards(true, Some((true, true)), true),
-            "suspended under a SixM menu"
+            "suspended under a FasterMP menu"
         );
     }
 

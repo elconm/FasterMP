@@ -69,7 +69,7 @@ on("resource_stopping", close)
 
 ## 3. Nearby player blips
 
-SixM exposes a group toggle, not a coordinate marker or a single arbitrary blip. Only the exact folder `playerblips` gets this binding. Use the [included resource](../../apps/sixm-server/resources/playerblips) for normal play; this alternative is for a separate test resources directory **instead of** that folder. Type `/markers` twice with another player nearby.
+FasterMP exposes a group toggle, not a coordinate marker or a single arbitrary blip. Only the exact folder `playerblips` gets this binding. Use the [included resource](../../apps/sixm-server/resources/playerblips) for normal play; this alternative is for a separate test resources directory **instead of** that folder. Type `/markers` twice with another player nearby.
 
 ```toml
 client_scripts = ["client.luau"]

@@ -278,7 +278,7 @@ mod tests {
         let expected = [(0x1, "up"), (0x2, "down"), (0x4, "left"), (0x8, "right"),
                         (0x1000, "accept"), (0x2000, "back"), (0x4000, "secondary"), (0x8000, "tertiary")];
         for (raw, action) in expected {
-            // Reproduce a whole physical tap between two SixM frames.
+            // Reproduce a whole physical tap between two FasterMP frames.
             assert_eq!(n.tick_sample(Some(1), Some(empty), t, mapping, xinput_buttons(raw), 0),Some(action));
         }
         assert!(!pad_edge_matches(0,pad::A,xinput_buttons(0x4)));

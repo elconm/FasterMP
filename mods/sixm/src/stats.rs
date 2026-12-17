@@ -40,7 +40,7 @@ static OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// One thing that happened (a car put in place, freed), as numbers: at most a
 /// few a window. `ev=` lines go with the rest to the server's log.
-/// The runner this game runs on, as one word for the join line: what the SixM
+/// The runner this game runs on, as one word for the join line: what the FasterMP
 /// launcher said, else the program's own name. Nothing else about the PC.
 pub fn runner() -> &'static str {
     const KNOWN: &[&str] = &["larp", "vodka", "minixs", "darner", "jaxe", "revictory", "victory"];

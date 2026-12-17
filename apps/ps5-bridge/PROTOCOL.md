@@ -29,7 +29,7 @@ connection to the laptop, e.g. different subnets).
 
 ## M15: the server's scripts, keys, hits (types 7-11)
 
-The bridge runs the server's client scripts (Luau, SixM's sandbox) for the PS5
+The bridge runs the server's client scripts (Luau, FasterMP's sandbox) for the PS5
 player; what they show and ask comes to the PS5 as these. Strings are UTF-8.
 
 ### bridge -> PS5
@@ -55,7 +55,7 @@ type 9 CMD    : u8 kind, then
 type 10 PAD   : u32 buttons held (PS layout: up 0x10, right 0x20, down 0x40, left 0x80,
                 L1 0x400, R1 0x800, triangle 0x1000, circle 0x2000, cross 0x4000,
                 square 0x8000). Send on every change, and ~5 times a second.
-                Scripts see SixM's names: a = cross, b = circle, x = square, y = triangle,
+                Scripts see FasterMP's names: a = cross, b = circle, x = square, y = triangle,
                 lb = L1, rb = R1; chat opens with L1+Right.
 type 11 HIT   : u32 target player id, i32 damage (1-1000), u64 weapon, i32 bone,
                 u8 kind (as above), f32 at[3]: our player took this health off that
@@ -84,7 +84,7 @@ browser (the public list, or `--list URL`), what the TV shows, the scripts' log.
 
 ## M15c: no new messages
 Everything in M15c is the bridge's: the PS5 side (Leonida Duo M15b) is unchanged and speaks the same SXB1.
-- The PS5's PAD (type 10) is now read through SixM's actions (`input.action_*`, SixM `keys.rs`): every action
+- The PS5's PAD (type 10) is now read through FasterMP's actions (`input.action_*`, FasterMP `keys.rs`): every action
   has a controller combo on the PS5 (the table in `src/host.rs`, `ACTIONS`). L1 or R1 alone is a tap.
 - The server browser, the player list and the voice range map are PANELs (type 7) the bridge makes itself.
 - Hot mic on/off is said with a NOTIFY (type 8).

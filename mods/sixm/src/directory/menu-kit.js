@@ -1,4 +1,4 @@
-/* Shared browser-side menu primitives. Native SixM owns input capture. */
+/* Shared browser-side menu primitives. Native FasterMP owns input capture. */
 (() => {
   'use strict';
   const editable=target=>!!target?.closest?.('input, select, textarea, [contenteditable="true"]');
@@ -30,7 +30,7 @@
         if((busy&&!interrupt)||!/^[a-z][a-z0-9_.-]{0,95}$/.test(route))return;
         const own=++epoch;busy=true;onBusy?.(true);
         try{const result=await transport(route,body);if(own===epoch&&result?.error)onError?.(route,result.error);return own===epoch?result:undefined;}
-        catch(_){if(own===epoch)onError?.(route,'Could not contact SixM. Try again or open Classic view.');}
+        catch(_){if(own===epoch)onError?.(route,'Could not contact FasterMP. Try again or open Classic view.');}
         finally{if(own===epoch){busy=false;onBusy?.(false);}}
       },
     });

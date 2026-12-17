@@ -4,7 +4,7 @@ Car races between players. An admin defines a race once (track, car, time, weath
 it. Its start is on everyone's map; whoever goes there opens it, the chat calls the others, and the
 racers race in their own copy of the world, in the race's car, time and weather, through the game's own
 checkpoint beams, while the server announces the finish order. This note says what the game offers for
-races, what SixM uses of it, and how a race stays the same for everyone. Playing one is in
+races, what FasterMP uses of it, and how a race stays the same for everyone. Playing one is in
 [commands](../players/commands.md#races).
 
 A race's copy of the world is for its racers only. The server never passes on a hit from one copy of
@@ -17,7 +17,7 @@ the world. That covers someone left there by a restart of races, or by a return 
 
 ## What the game offers
 
-The question was whether SixM can drive the game's own race system (the checkpoints, race blips,
+The question was whether FasterMP can drive the game's own race system (the checkpoints, race blips,
 countdown and positions its missions use) instead of building races. Findings, from the native catalogue
 ([reference](../../crates/larp-mod-api/natives/reference/README.md)), the title and earlier research:
 
@@ -28,12 +28,12 @@ countdown and positions its missions use) instead of building races. Findings, f
 | GPS route | Read only: `IS_WAYPOINT_ACTIVE`, `_GET_WAYPOINT_COORDS` (used by `/tp` on its own), `GET_GPS_BLIP_ROUTE_FOUND` and `_LENGTH`. Nothing named sets a waypoint or gives a blip a route; a route flag (`0x400`) was seen in a map structure, not a native. | No |
 | 3D checkpoints | `_CREATE_MARKER` (`3EE3A8EDB00C611A`) and `_REMOVE_MARKER` (`AD5DE3C4D6CD6A2C`), named in the public [GTA VI hash database](https://github.com/NotHGM/gta6-hash-database). Kind [2] is the game's race checkpoint: the tall pink beam with its distance, plus its own map blip ("Checkpoint", or the flag of "Finish Line"). See [below](#the-games-race-checkpoints). (`DB107A3FA834D989` turned out to be `ADD_DECAL`.) | Yes |
 | Countdown, race HUD | No named scaleform or movie natives. The title holds no race strings in the clear. | No |
-| Race missions | Mission scripts are in `script.rpf`, compressed. SixM can resume the story and end a script thread, not start or drive a mission script. | No |
+| Race missions | Mission scripts are in `script.rpf`, compressed. FasterMP can resume the story and end a script thread, not start or drive a mission script. | No |
 
-So the game's race pieces that SixM can call today are the map markers and the race checkpoints. The rest is not reachable yet:
+So the game's race pieces that FasterMP can call today are the map markers and the race checkpoints. The rest is not reachable yet:
 it needs natives found in the title and checked in the game first (see
 [native mods](../modding/native-mods.md)). The design keeps each of them behind the engine, so a later
-build can swap SixM's own drawing for the game's without changing the race or the network.
+build can swap FasterMP's own drawing for the game's without changing the race or the network.
 
 ## Who owns a race
 
@@ -72,12 +72,12 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    spots are within 4 m share one. The host makes each ped itself when its player comes within 120 m
    (a script's ped, which the shared population leaves alone). Its id never comes back from
    `CREATE_PED`, so it is the one new ped of that model within 1.5 m of the spot that belongs to this
-   script and is no other part of sixm's (another player's copy, a shared person); with two that could
+   script and is no other part of FasterMP's (another player's copy, a shared person); with two that could
    be, neither is touched and that organizer is left out. The host keeps them in the order of the
    script's list, which is how the script numbers them, and drops a press from before the list
    changed. A person still on the way when their organizer is no longer wanted (or the resource
    stops) is looked out for and removed when they come, for up to 6 s. A person is only ever deleted
-   1.5 s or more after they were found, and only if no other part of sixm has them by then (another
+   1.5 s or more after they were found, and only if no other part of FasterMP has them by then (another
    player's copy can be registered a moment late): one that turns out to be is let go as the game
    had them, at any time while held, and never deleted. It frees it to settle, then freezes it,
    unhurt and deaf to the world; it goes past 160 m. The organizer is then the race's marker: its blip
@@ -91,15 +91,15 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    Where the host has the game's interactions (`race.organizer_prompt`, `race.organizer_pressed`), each
    organizer has the game's own interaction on them, "Browse races", which the game shows as on its own
    people (near them and turned to them); pressing it opens their races in the game's list menu (or
-   sixm's panel, without one), which stays open within 8 m. In a race, or defining one, they have none.
+   FasterMP's panel, without one), which stays open within 8 m. In a race, or defining one, they have none.
    Otherwise, where the host has the game's prompts and list menu (`race.prompt`, `race.focused`, `race.menu`), it
    goes as with the game's own people instead: near them, the game's prompt to focus on them (the aim
    button); focused, "Browse races" on its use button, which opens their races in the game's list menu
-   (up to 12; an organizer with more lists them all in sixm's panel), chosen with its menu buttons (or
+   (up to 12; an organizer with more lists them all in FasterMP's panel), chosen with its menu buttons (or
    the arrows, Enter and Esc; a press read both ways within 0.15 s counts once, and none while chat
-   or another of sixm's pages has the keyboard; a list that grows past 12 while open goes on in
-   sixm's panel), the chosen one's details in
-   the game's tip. The game keeps its keys. Where any of that is missing or fails, it is sixm's panel.
+   or another of FasterMP's pages has the keyboard; a list that grows past 12 while open goes on in
+   FasterMP's panel), the chosen one's details in
+   the game's tip. The game keeps its keys. Where any of that is missing or fails, it is FasterMP's panel.
    Older hosts get the prompt at the start line instead: "Press E to start it" (within 8 m). E sends `race:open`;
    the server checks the sender is within 70 m of that start or of its organizer, wherever they stand,
    by its own position (10 m and the usual 60 m of slack), that no other race is on, and opens it. It tells everyone in chat, and again 15 s
@@ -261,7 +261,7 @@ count, GO and the racer's own finish are the game's big message in the middle (`
 and others finishing, being put back and the race ending are toasts on the right. Each checkpoint passed
 (not the finish) is a short tip ("Checkpoint 2 / 5"), for the game's own sound, there being no native
 for the sound alone. A host without
-`ui.game_notice`, or a game build whose notice functions do not match, gets sixm's own notices with the
+`ui.game_notice`, or a game build whose notice functions do not match, gets FasterMP's own notices with the
 same words. [The host](../../mods/sixm/src/game_notice.rs) builds each notice the way the title does
 (VISE's recipe, see the [attribution](attribution.md)) and posts it on the game's thread under the
 natives' lock; a new one from the same resource and of the same kind takes the last one's place
@@ -320,8 +320,8 @@ the spawn message every build already reads.
 | With it | Without `race.organizer_states` | Organizers are taken to work once the host stands them; E at the start line only where it can't. |
 | With it | Without `race.ghost_only` | Ghosts as before: every shared car here, not only the race's. |
 | With it | Without `race.organizer_prompt` | The game's prompt to focus on the organizer, then "Browse races", as before. |
-| With it | Without `race.menu` or `race.prompt` | The organizer is talked to through sixm's panel: E near them, Up/Down to choose. |
-| With it | Without `ui.game_notice` | The count and the rest in sixm's own notices. |
+| With it | Without `race.menu` or `race.prompt` | The organizer is talked to through FasterMP's panel: E near them, Up/Down to choose. |
+| With it | Without `ui.game_notice` | The count and the rest in FasterMP's own notices. |
 | With it | Without `race.hud` (or not drawing with egui) | The text panel through the race: time, checkpoints, the distance to the next one, the standings. |
 
 ## What is checked, and what is not

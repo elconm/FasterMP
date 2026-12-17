@@ -13,6 +13,6 @@ on("menu_select", function(id)
     if id == "fix" then execute("fix") elseif id == "flip" then execute("flip") end
 end)
 net.on("car-tools:use", function(action)
-    if type(car_tool) ~= "function" then return ui.notify("Update SixM to use car tools.") end
+    if type(car_tool) ~= "function" then return ui.notify("Update FasterMP to use car tools.") end
     car_tool(action)
 end)

@@ -85,7 +85,7 @@ fn the_map_shows_who_is_near_turned_with_the_player_and_takes_nothing() {
     // Without the browser UI, F11 says why instead of doing nothing.
     vm.load("no_nui", "nui_ready = false; pressed = true").unwrap();
     tick(0.05);
-    assert_eq!(vm.eval("return notes[#notes]").unwrap(), json!("The voice range map needs SixM's browser UI (F9: nui status)."));
+    assert_eq!(vm.eval("return notes[#notes]").unwrap(), json!("The voice range map needs FasterMP's browser UI (F9: nui status)."));
     vm.load("nui", "nui_ready = true; pressed = false").unwrap();
     tick(0.06);
     // F11.

@@ -1,4 +1,4 @@
-//! Brackets SixM native creation requests in the local log, at the call boundary.
+//! Brackets FasterMP native creation requests in the local log, at the call boundary.
 //! No entity handles, game locations, or player identifiers enter these records.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;

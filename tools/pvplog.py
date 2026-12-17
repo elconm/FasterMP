@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reads a fight log (`pvplog on` in the SixM console; `sixm-pvp-*.txt` in
+"""Reads a fight log (`pvplog on` in the FasterMP console; `sixm-pvp-*.txt` in
 the game's logs folder) and says how running, shooting and fighting looked.
 
     python tools/pvplog.py <sixm-pvp-*.txt> [more logs of the same fight]

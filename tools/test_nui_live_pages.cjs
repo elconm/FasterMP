@@ -1,4 +1,4 @@
-// Real resource pages, unchanged, in SixM's shared NUI view: each loads, and
+// Real resource pages, unchanged, in FasterMP's shared NUI view: each loads, and
 // the browser reports no script errors, failed loads or policy violations
 // that the same page does not also have in a view of its own.
 //   node tools/test_nui_live_pages.cjs <resources folder> [resource ...]

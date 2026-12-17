@@ -1133,7 +1133,7 @@ fn nui_manifest_builds_a_ui_only_hashed_bundle() {
     let dir = std::env::temp_dir().join(format!("sixm-nui-manifest-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let unique = dir.join("first.html");
-    std::fs::write(&unique, "<p>Hello SixM</p>").unwrap();
+    std::fs::write(&unique, "<p>Hello FasterMP</p>").unwrap();
     let manifest: Manifest = toml::from_str("ui_page='first.html'\nfiles=['first.html']").unwrap();
     let bundle = client_bundle("welcome", &dir, &manifest, None, &Default::default()).unwrap();
     assert!(bundle.is_whole());
@@ -1142,7 +1142,7 @@ fn nui_manifest_builds_a_ui_only_hashed_bundle() {
         .unwrap()
         .unwrap();
     assert_eq!(page, "first.html");
-    assert_eq!(assets[&page], b"<p>Hello SixM</p>");
+    assert_eq!(assets[&page], b"<p>Hello FasterMP</p>");
     let wrong: Manifest = toml::from_str("ui_page='../first.html'").unwrap();
     assert!(client_bundle("welcome", &dir, &wrong, None, &Default::default()).is_err());
     std::fs::remove_file(unique).unwrap();
@@ -1771,7 +1771,7 @@ fn a_take_reports_the_reason_the_game_gave_and_the_ones_that_never_answer() {
 }
 
 /// The client asks its game with `weapon.remove` and says what it answered;
-/// without that function (an older SixM) it says so instead of raising.
+/// without that function (an older FasterMP) it says so instead of raising.
 #[test]
 fn the_client_removes_what_the_server_asks_and_answers() {
     let vm = Vm::new("weapons", Limits::CLIENT, |_| {}).unwrap();
@@ -1783,7 +1783,7 @@ fn the_client_removes_what_the_server_asks_and_answers() {
     vm.load("client.luau", include_str!("../../resources/weapons/client.luau")).unwrap();
     let ask = |hash: &str| assert!(vm.fire_net("weapons:remove", None, &[json!(hash)]).is_empty());
     ask("362c337e");
-    assert_eq!(vm.eval("return sent").unwrap(), json!([["weapons:removed", "362c337e", false, "update SixM"]]));
+    assert_eq!(vm.eval("return sent").unwrap(), json!([["weapons:removed", "362c337e", false, "update FasterMP"]]));
     vm.load("game", r#"
         weapon = { remove = function(hash)
             removed[#removed + 1] = hash
@@ -3250,6 +3250,89 @@ server_scripts = ['server.luau']
     }
     drop((host, server));
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// The stock traffic-cleanup resource with the server stood in for: a jam
+/// far from everyone is cleared by the games running it, a jam beside a
+/// player is not, and an abandoned car goes only once it has stood for long.
+#[test]
+fn traffic_cleanup_clears_far_jams_and_old_abandoned_cars_only() {
+    let (_, source) = crate::config::bundled_files()
+        .iter()
+        .find(|(p, _)| *p == "traffic-cleanup/server.luau")
+        .expect("the traffic-cleanup resource");
+    let vm = sixm_script::Vm::new("traffic-cleanup", sixm_script::Limits::SERVER, |_| {}).unwrap();
+    // The server, faked: the clock, the players and objects, and what was done.
+    vm.load("fake.luau", r#"
+        clock = 0
+        now = function() return clock end
+        set_interval = function(_, f) pass = f return 1 end
+        saved = {}
+        store = { get = function(k) return saved[k] end, set = function(k, v) saved[k] = v end }
+        is_admin = function() return true end
+        notice = function() end
+        print = function() end
+        people = { { id = 1, zone = 0, pos = { x = 0, y = 0, z = 0 } } }
+        players = function() return people end
+        things = {}
+        objects = function() return things end
+        asked, removed = {}, {}
+        net = { emit = function(to, name, ids) table.insert(asked, { to = to, name = name, ids = ids }) end }
+        remove_object = function(id) table.insert(removed, id) return true end
+        traffic = 0.6
+        world = { get = function() return { traffic = traffic } end,
+                  set_traffic = function(v) traffic = v return true end }
+        local function driver(id, owner, x)
+            return { id = id, owner = owner, zone = 0, kind = "ped", model = "1", pos = { x = x, y = 0, z = 0 },
+                     ambient = true, parked = false, driving = true, riders = 0, quiet = 0.1 }
+        end
+        -- A jam of five 500 m off, and one of five 50 m from the player.
+        for i = 1, 5 do table.insert(things, driver(100 + i, 2, 500 + i * 6)) end
+        for i = 1, 5 do table.insert(things, driver(200 + i, 3, 50 + i * 6)) end
+        -- A player's car left 600 m off.
+        table.insert(things, { id = 300, owner = 4, zone = 0, kind = "vehicle", model = "2", pos = { x = 600, y = 0, z = 0 },
+                               ambient = false, parked = false, driving = false, riders = 0, quiet = 0.1 })
+        -- A car someone sat in until 500 s: its empty clock starts then.
+        table.insert(things, { id = 301, owner = 4, zone = 0, kind = "vehicle", model = "2", pos = { x = 700, y = 0, z = 0 },
+                               ambient = false, parked = false, driving = false, riders = 1, quiet = 0.1 })
+    "#).unwrap();
+    vm.load("server.luau", source).unwrap();
+    let run = |at: u32| -> serde_json::Value {
+        vm.eval(&format!("clock = {at}; pass(); return {{ asked = asked, removed = removed, traffic = traffic }}")).unwrap()
+    };
+    let did = run(0);
+    assert!(did["asked"].as_array().is_none_or(|a| a.is_empty()), "off by default: {did}");
+    assert!(vm.command("trafficclean", 0, &["on".into()], "trafficclean on").unwrap().is_ok());
+    run(0);
+    // Standing 40 s: not yet a jam's 45.
+    let did = run(40);
+    assert!(did["asked"].as_array().is_none_or(|a| a.is_empty()), "too soon: {did}");
+    let did = run(50);
+    let asked = did["asked"].as_array().unwrap();
+    assert_eq!(asked.len(), 1, "only the far jam's game is asked: {did}");
+    assert_eq!(asked[0]["to"], 2);
+    assert_eq!(asked[0]["name"], "sixm:traffic_clear");
+    assert_eq!(asked[0]["ids"].as_array().unwrap().len(), 5);
+    // Not asked again straight away; the abandoned car only after ten minutes.
+    let did = run(55);
+    assert_eq!(did["asked"].as_array().unwrap().len(), 1);
+    assert!(did["removed"].as_array().is_none_or(|a| a.is_empty()));
+    vm.eval("things[#things].riders = 0").unwrap();
+    run(500);
+    let did = run(601);
+    assert_eq!(did["removed"], serde_json::json!([300]), "301 has been empty only 101 s: {did}");
+    // A busy line of 1-3 is refused: traffic could never go back.
+    assert!(vm.command("trafficclean", 0, &["set".into(), "busy_players".into(), "2".into()], "trafficclean set busy_players 2").unwrap().is_ok());
+    assert_eq!(vm.eval("return saved.settings.busy_players").unwrap(), serde_json::json!(24));
+    // Busy: traffic lowered while 24 are in, back when they go.
+    vm.eval("for i = 2, 24 do table.insert(people, { id = i, zone = 1, pos = { x = 0, y = 0, z = 0 } }) end").unwrap();
+    let did = run(610);
+    assert!((did["traffic"].as_f64().unwrap() - 0.36).abs() < 1e-6, "{did}");
+    vm.eval("for i = 1, 10 do table.remove(people) end").unwrap();
+    let did = run(615);
+    assert!((did["traffic"].as_f64().unwrap() - 0.6).abs() < 1e-6, "{did}");
+    // Kept between restarts.
+    assert_eq!(vm.eval("return saved.settings.enabled").unwrap(), serde_json::json!(true));
 }
 
 /// The shipped radio resource is off until started; started, its station is

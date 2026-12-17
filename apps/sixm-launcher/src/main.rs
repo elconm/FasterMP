@@ -413,7 +413,7 @@ fn prepare_port_profile(selected: &Plan) -> Result<(), String> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("Cannot prepare the Neo menu binding: {e}")),
         }
-        say!("Neo: Home opens SixM for new profiles; existing key bindings are preserved.");
+        say!("Neo: Home opens FasterMP for new profiles; existing key bindings are preserved.");
     }
     Ok(())
 }
@@ -454,13 +454,13 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
     let old = match read(&target, DLL_LIMIT) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("Cannot read existing SixM DLL: {e}")),
+        Err(e) => return Err(format!("Cannot read existing FasterMP DLL: {e}")),
     };
-    // The game changed SixM to the build of the server the player plays on
+    // The game changed FasterMP to the build of the server the player plays on
     // (a server can let in only its own): the latest release would only be
     // changed back at the next join. Install takes the note away first.
     if let Some(build) = old.as_ref().and_then(|_| larp_net::same_build::pinned(mods)) {
-        say!("The server you play on runs SixM build {build}: SixM is left as it is, not replaced by the latest release. Run the launcher with --install-only to put the latest release in.");
+        say!("The server you play on runs FasterMP build {build}: FasterMP is left as it is, not replaced by the latest release. Run the launcher with --install-only to put the latest release in.");
         return Ok(());
     }
     let old_hash = old.as_deref().map(sha256_hex);
@@ -468,17 +468,17 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
         .ok()
         .filter(|m| old_hash.as_ref() == Some(&m.sha256));
     let have = known.as_ref().map_or(0, |m| m.build);
-    say!("Checking the signed SixM release...");
+    say!("Checking the signed FasterMP release...");
     let extras = Extras { host_receipts: Some(mods), ..Extras::default() };
     let offer = match check_with(FROM, RELEASE_KEY, have, None, extras).map_err(|e| e.message) {
         Ok(r) => r.asset,
         Err(e) if have > 0 => {
-            say!("Update unavailable ({e}); keeping verified SixM build {have}.");
+            say!("Update unavailable ({e}); keeping verified FasterMP build {have}.");
             return Ok(());
         }
         Err(e) => {
             return Err(format!(
-                "Could not verify the SixM download: {e}. No DLL was changed."
+                "Could not verify the FasterMP download: {e}. No DLL was changed."
             ));
         }
     };
@@ -486,7 +486,7 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
         if have == 0 {
             return Err("No verified installation found.".into());
         }
-        say!("SixM build {have} is up to date.");
+        say!("FasterMP build {have} is up to date.");
         return Ok(());
     };
     if !dll.starts_with(b"MZ") {
@@ -499,15 +499,15 @@ fn update(mods: &Path, game_is_running: impl Fn() -> Result<bool, String>) -> Re
         }
         if let Some(bytes) = old {
             atomic(&mods.join("sixm.dll.before-launcher.bak"), &bytes)
-                .map_err(|e| format!("Could not back up SixM: {e}"))?;
+                .map_err(|e| format!("Could not back up FasterMP: {e}"))?;
         }
         atomic(&target, &dll)
-            .map_err(|e| format!("Could not install SixM (is LARP closed?): {e}"))?;
+            .map_err(|e| format!("Could not install FasterMP (is LARP closed?): {e}"))?;
     }
     let s = serde_json::to_vec(&Manifest { build, sha256 }).map_err(|e| e.to_string())?;
     atomic(&state, &s)
-        .map_err(|e| format!("SixM installed, but version record could not be written: {e}"))?;
-    say!("SixM build {build} verified and ready.");
+        .map_err(|e| format!("FasterMP installed, but version record could not be written: {e}"))?;
+    say!("FasterMP build {build} verified and ready.");
     Ok(())
 }
 #[cfg(windows)]
@@ -608,7 +608,7 @@ fn run() -> Result<(), String> {
         match arg.to_str() {
             Some("--verify-host-package") => {
                 portable_host::verify()?;
-                say!("Bundled SixM host verified (API v4).");
+                say!("Bundled FasterMP host verified (API v4).");
                 return Ok(());
             }
             Some("--help" | "-h" | "/?") => {
@@ -700,7 +700,7 @@ fn run() -> Result<(), String> {
         if let Err(e) = chosen.as_ref() {
             say!("{e}");
         }
-        say!("Only the SixM launcher's own settings are saved.");
+        say!("Only the FasterMP launcher's own settings are saved.");
         p.larp = Some(pick(&found)?);
         let no_game = plan(p.clone(), &a, &local, &found)
             .err()
@@ -781,7 +781,7 @@ fn forget_server_build(what: Act, mods: &Path) {
     }
 }
 
-/// Installs or updates SixM for this runner, then starts it (or opens the
+/// Installs or updates FasterMP for this runner, then starts it (or opens the
 /// mods folder).
 fn act(selected: &Plan, what: Act) -> Result<(), String> {
     let install_only = what == Act::Install;
@@ -790,7 +790,7 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
     }
     if game_running()? {
         return Err(
-            "Close the game and its runner before installing or launching SixM. No files were changed.".into(),
+            "Close the game and its runner before installing or launching FasterMP. No files were changed.".into(),
         );
     }
     portable_host::verify()?;
@@ -799,13 +799,13 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
     portable_host::install_in(&selected.host_dir, game_running)?;
     prepare_port_profile(selected)?;
     let Some(verb) = selected.family.start_verb() else {
-        say!("SixM is installed in this runner's mods folder.");
+        say!("FasterMP is installed in this runner's mods folder.");
         return Ok(());
     };
     if install_only {
         if selected.mods == selected.host_dir {
             say!(
-                "SixM is installed. You can start the game from your usual launcher too; press F8 in game for SixM."
+                "FasterMP is installed. You can start the game from your usual launcher too; press F8 in game for FasterMP."
             );
         }
         return Ok(());
@@ -835,7 +835,7 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
             .map_err(|e| format!("Could not open the game log: {e}"))?;
         writeln!(
             log,
-            "\n[SixM Launcher] Runner: {} | mods folder: {}",
+            "\n[FasterMP Launcher] Runner: {} | mods folder: {}",
             selected.family.word(),
             selected.mods.display()
         )
@@ -891,7 +891,7 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Could not start the runner: {e}"))?;
     say!(
-        "Runner started with the bundled SixM host. Startup errors: {}",
+        "Runner started with the bundled FasterMP host. Startup errors: {}",
         selected.local.join("larp/logs/sixm-host.log").display()
     );
     Ok(())
@@ -902,7 +902,7 @@ fn main() -> ExitCode {
         return gui::run();
     }
     if let Err(e) = run() {
-        eprintln!("SixM Launcher: {e}");
+        eprintln!("FasterMP Launcher: {e}");
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -1049,7 +1049,7 @@ mod tests {
         assert_eq!(larp_net::same_build::pinned(&mods), None);
     }
     #[test]
-    #[ignore = "downloads the current signed SixM release, without changing the real game"]
+    #[ignore = "downloads the current signed FasterMP release, without changing the real game"]
     fn signed_install_second_launch_is_noop_and_preserves_files() {
         let root = tempfile::tempdir().unwrap();
         let mods = root.path().join("mods");

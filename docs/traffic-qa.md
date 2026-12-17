@@ -1,4 +1,4 @@
-# SixM traffic checks without human drivers
+# FasterMP traffic checks without human drivers
 
 Run the headless transport check on a local ephemeral server:
 

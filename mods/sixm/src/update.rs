@@ -91,7 +91,7 @@ fn off(m: &Mod) -> bool {
     m.data_dir().join(OFF_FILE).exists()
 }
 
-/// Whether SixM updates itself.
+/// Whether FasterMP updates itself.
 pub fn enabled(m: &Mod) -> bool {
     !off(m)
 }
@@ -108,9 +108,9 @@ pub fn set_enabled(m: &Mod, on: bool) -> Result<String, String> {
         }
     }
     Ok(if on {
-        "SixM updates itself again.".into()
+        "FasterMP updates itself again.".into()
     } else {
-        "SixM won't update itself until this is turned back on.".into()
+        "FasterMP won't update itself until this is turned back on.".into()
     })
 }
 
@@ -121,7 +121,7 @@ fn keep_off(dir: &std::path::Path, off: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         std::fs::write(
             file,
-            "Updates turned off in SixM's settings. Delete this file, or turn them on there, to update again.\n",
+            "Updates turned off in FasterMP's settings. Delete this file, or turn them on there, to update again.\n",
         )
     } else {
         match std::fs::remove_file(file) {
@@ -306,11 +306,11 @@ pub(crate) fn hold_autojoin(m: &Mod) -> bool {
     // for sure (a check alone may find nothing, and is over in a moment).
     let downloading = megabytes();
     let why = match (&decision, stage) {
-        (Gate::Announce | Gate::Wait, Some(Stage::Checking)) => downloading.as_ref().map(|far| format!("Downloading the SixM update before joining: {far}")),
-        (Gate::Announce | Gate::Wait, Some(Stage::Ready)) => Some("Installing the SixM update before joining.".to_owned()),
+        (Gate::Announce | Gate::Wait, Some(Stage::Checking)) => downloading.as_ref().map(|far| format!("Downloading the FasterMP update before joining: {far}")),
+        (Gate::Announce | Gate::Wait, Some(Stage::Ready)) => Some("Installing the FasterMP update before joining.".to_owned()),
         (Gate::Late, Some(Stage::Checking)) if downloading.is_none() => None,
         (Gate::Late, Some(Stage::Checking | Stage::Ready)) => {
-            let note = "Joining now. The SixM update goes on meanwhile and is installed when you leave the server, or at the next start of the game.";
+            let note = "Joining now. The FasterMP update goes on meanwhile and is installed when you leave the server, or at the next start of the game.";
             m.log(&format!("update: {note}"));
             crate::ui::notify(m, note, 9000);
             None
@@ -512,7 +512,7 @@ pub fn tick(m: &Mod, playing: bool) {
         stale
     };
     if let Some(build) = unloaded {
-        let note = format!("SixM build {build} is installed. Restart the game to use it.");
+        let note = format!("FasterMP build {build} is installed. Restart the game to use it.");
         say(m, note.clone());
         crate::ui::notify(m, &note, 12000);
     }
@@ -584,7 +584,7 @@ fn install_waiting(m: &Mod) {
             s.restart_said = false;
             drop(s);
             say(m, format!("build {build} written to disk; waiting for the game to reload it"));
-            crate::ui::notify(&m, &format!("SixM build {build} installed; reloading"), 6000);
+            crate::ui::notify(&m, &format!("FasterMP build {build} installed; reloading"), 6000);
         }
         Err(e) => {
             let mut s=state();
@@ -659,15 +659,15 @@ impl InstallError {
             Self::Locate => "its file wasn't found",
             Self::Write => "Windows didn't let it save the new file",
             Self::Blocked => return format!(
-                "SixM build {build} {state}: your antivirus took the new file away. Allow the folder that holds sixm.dll in it (in Windows Security: an exclusion), then {again}"
+                "FasterMP build {build} {state}: your antivirus took the new file away. Allow the folder that holds sixm.dll in it (in Windows Security: an exclusion), then {again}"
             ),
             Self::MoveAside => "another program is using the old file",
             Self::Restored => "the new file couldn't be put in place, the old one is back",
             Self::Recovery => return format!(
-                "SixM build {build} is not installed, and the old file couldn't be put back. Close the game and reinstall SixM from its release page before you play again."
+                "FasterMP build {build} is not installed, and the old file couldn't be put back. Close the game and reinstall FasterMP from its release page before you play again."
             ),
         };
-        format!("SixM build {build} {state}: {why}. Close other programs that may use it, then {again}")
+        format!("FasterMP build {build} {state}: {why}. Close other programs that may use it, then {again}")
     }
 }
 

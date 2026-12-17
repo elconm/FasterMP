@@ -78,6 +78,8 @@ use serde::Deserialize;
 use sixm_script::{Json, Limits, Vm, to_json};
 
 mod fivem;
+mod maps;
+mod models;
 
 mod registry;
 mod places;
@@ -104,6 +106,10 @@ struct Manifest {
     client_scripts: Vec<String>,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    maps: Vec<String>,
+    #[serde(default)]
+    models: Vec<String>,
     #[serde(default)]
     ui_page: Option<String>,
     #[serde(default = "yes")]
@@ -537,16 +543,20 @@ fn read(resource: &Path, path: &str) -> Result<String, String> {
 /// Loads one declared UI asset. No symlink/junction may turn the resource into
 /// a mount of a different directory, and an oversized file is not read in full.
 fn ui_asset(resource: &Path, path: &str, remaining: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     if !sixm_script::nui::valid_path(path) {
         return Err(format!("unsupported UI asset: {path}"));
     }
+    bounded_file(resource, path, remaining, "NUI resource exceeds bundle limit")
+}
+
+fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let root = resource.canonicalize().map_err(|e| e.to_string())?;
     let real = inside(resource, path)?
         .canonicalize()
         .map_err(|e| format!("{path}: {e}"))?;
     if !real.starts_with(root) || !real.is_file() {
-        return Err("UI asset outside resource or not a file".into());
+        return Err("asset outside resource or not a file".into());
     }
     let f = std::fs::File::open(real).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -554,7 +564,7 @@ fn ui_asset(resource: &Path, path: &str, remaining: usize) -> Result<Vec<u8>, St
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > remaining {
-        return Err("NUI resource exceeds bundle limit".into());
+        return Err(limit.into());
     }
     Ok(bytes)
 }
@@ -567,7 +577,8 @@ fn client_bundle(
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
     use sixm_script::nui;
-    let mut files = BTreeMap::new();
+    let mut files = maps::load(dir, manifest)?;
+    files.extend(models::load(dir, manifest)?);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
         .any(|p| larp_net::streams::reserved(p)) {
         return Err("stream/ is reserved for binary data".into());
@@ -576,7 +587,14 @@ fn client_bundle(
         .files
         .iter()
         .chain(&manifest.client_scripts)
-        .any(|s| s.eq_ignore_ascii_case(nui::INDEX) || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX))
+        .chain(&manifest.maps)
+        .chain(&manifest.models)
+        .chain(&manifest.ui_page)
+        .any(|s| {
+            s.eq_ignore_ascii_case(nui::INDEX)
+                || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
+                || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+        })
     {
         return Err("reserved NUI metadata filename".into());
     }
@@ -610,6 +628,11 @@ fn client_bundle(
         info.convars = convars.clone();
         let info = serde_json::to_string(&info).map_err(|e| e.to_string())?;
         files.insert(sixm_script::fivem::INDEX.into(), info);
+    }
+    // The only files a player's game reads as maps or models: those the manifest declares.
+    let content = sixm_script::content::Declared { maps: manifest.maps.clone(), models: manifest.models.clone() };
+    if let Some(index) = content.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
     }
     let bundle = Bundle::new(name, manifest.client_scripts.clone(), files);
     if bundle.size() > larp_net::proto::MAX_BUNDLE {
@@ -1239,6 +1262,7 @@ impl Host {
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
             self.api(&vm, cars.1.clone(), owner)?;
+            maps::bind(&vm, &manifest, &bundle.files)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
@@ -1275,7 +1299,8 @@ impl Host {
                     vm.load(path, &read(&dir, path)?).map_err(|e| format!("{path}: {e}"))?;
                 }
             }
-            let has_client = manifest.ui_page.is_some() || !manifest.client_scripts.is_empty();
+            let has_client = manifest.ui_page.is_some() || !manifest.client_scripts.is_empty()
+                || !manifest.maps.is_empty() || !manifest.models.is_empty();
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
@@ -1556,6 +1581,11 @@ impl Host {
         let h = self.handle.clone();
         vm.function("", "car_model", move |_, object: u32| Ok(h.car_model(object).map(|m| format!("{m:016x}"))))?;
         let h = self.handle.clone();
+        vm.function("", "objects", move |lua, ()| {
+            let list: Vec<Json> = h.objects().iter().map(object_json).collect();
+            sixm_script::to_lua(lua, &Json::Array(list))
+        })?;
+        let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let h = self.handle.clone();
         vm.function("", "set_join_zone", move |_, (zone, own): (u32, Option<bool>)| Ok(h.set_join_zone(&holder, zone, own.unwrap_or(false))))?;
@@ -1797,6 +1827,23 @@ fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
         crate::store::write(&file, text).map_err(|e| mlua::Error::runtime(format!("store.json: {e}")))
     })?;
     Ok(())
+}
+
+/// A shared object for `objects()`. The model is text: a Lua number can't
+/// hold 64 bits.
+fn object_json(o: &larp_net::server::ObjectView) -> Json {
+    let [x, y, z] = o.pos;
+    let mut j = serde_json::json!({
+        "id": o.id, "owner": o.owner, "zone": o.zone,
+        "kind": if o.kind == larp_net::ObjectKind::Ped { "ped" } else { "vehicle" },
+        "model": format!("{:016x}", o.model),
+        "pos": {"x": x, "y": y, "z": z},
+        "ambient": o.ambient, "parked": o.parked, "driving": o.driving, "riders": o.riders,
+    });
+    if let Some(quiet) = o.quiet {
+        j["quiet"] = serde_json::json!(quiet);
+    }
+    j
 }
 
 /// A player as scripts see them. `car`, when known: the shared car they are

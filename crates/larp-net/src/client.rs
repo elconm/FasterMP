@@ -1006,7 +1006,7 @@ fn failed_direct_join_keeps_hard_introducer_error() {
     let to = Some("127.0.0.1:1".parse().unwrap());
     let failed = route_failure(to, Some(Error::Io("direct timeout".into())), Some(crate::socket::refused(std::io::Error::from_raw_os_error(10022))));
     assert!(matches!(failed, Error::SocketSetup(_)));
-    assert!(failed.to_string().starts_with("This system's network refused SixM's socket:"));
+    assert!(failed.to_string().starts_with("This system's network refused FasterMP's socket:"));
     assert!(matches!(route_failure(to, Some(Error::Io("direct timeout".into())), Some(Error::Io("invite timeout".into()))), Error::Io(e) if e == "direct timeout"));
 }
 

@@ -21,7 +21,7 @@ use larp_net::fluxer::{self as fx, Grant, Pass, PassData};
 const FILE: &str = "fluxer.json";
 /// How long the browser has to come back.
 const WAIT: Duration = Duration::from_secs(5 * 60);
-/// SixM's community on Fluxer: the egui server browser's "Join Us on Fluxer".
+/// FasterMP's community on Fluxer: the egui server browser's "Join Us on Fluxer".
 pub(crate) const COMMUNITY: &str = "https://fluxer.gg/vqpUIvta";
 
 #[derive(Default)]
@@ -405,9 +405,9 @@ fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String, String>> 
         ),
     };
     let page = format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>SixM: {title}</title></head>\
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FasterMP: {title}</title></head>\
 <body style=\"font-family:sans-serif;background:#16161c;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\">\
-<div><h1 style=\"color:#ff5fa2\">SixM: {title}</h1><p>{body}</p></div></body></html>"
+<div><h1 style=\"color:#ff5fa2\">FasterMP: {title}</h1><p>{body}</p></div></body></html>"
     );
     let _ = write!(
         stream,

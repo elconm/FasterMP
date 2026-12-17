@@ -282,7 +282,7 @@ static void step(LONG n) { InterlockedExchange(&motor_step, n); }
 // Separate worker and device object. Never change the input cooperative level.
 // Reject implicit springs, unknown centring, existing effects and ambiguous axes.
 typedef struct {
-    HANDLE only; // one SixM at a time, from before the spring to after it
+    HANDLE only; // one FasterMP at a time, from before the spring to after it
     Context *ctx;
     IDirectInputDevice8W *device;
     IDirectInputEffect *effect;

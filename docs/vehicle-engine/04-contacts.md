@@ -1,6 +1,6 @@
 # Contact queries, pair exclusions and damage authority
 
-**Proven:** SixM's target has an entity-wide collision toggle, a keyed per-pair exclusion list, and a generation-checked collision-event reader. They are different mechanisms. **Not proven:** an overlap-only pair mode that still reports manifolds without impulses, a pre-solve filter callback, the complete point/normal/impulse schema or an authoritative damage callback.
+**Proven:** FasterMP's target has an entity-wide collision toggle, a keyed per-pair exclusion list, and a generation-checked collision-event reader. They are different mechanisms. **Not proven:** an overlap-only pair mode that still reports manifolds without impulses, a pre-solve filter callback, the complete point/normal/impulse schema or an authoritative damage callback.
 
 Evidence: `target/re/body2/body-wrappers.txt`, `target/re/body2/body-deep.txt`, `docs/history/collision-retirement-followup.md`. Function labels are descriptive; all RVAs are for the analyzed build.
 

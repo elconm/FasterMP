@@ -47,7 +47,7 @@ net.on("god:done", function(src, want, ok)
 	asked[src] = nil
 	if ok ~= true then
 		gods[src] = nil
-		return say(src, "Your game can't do god mode: update SixM.")
+		return say(src, "Your game can't do god mode: update FasterMP.")
 	end
 	say(src, if want then "God mode is on: you can't be hurt." else "God mode is off.")
 end)

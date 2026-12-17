@@ -83,7 +83,7 @@ mod runtime {
         if session.is_some() || verify_owner(HWND(hwnd as _)).is_err() {
             return 0;
         }
-        // The Windows loader may unload and reload SixM at any frame. Never
+        // The Windows loader may unload and reload FasterMP at any frame. Never
         // retain a function pointer into it. This DLL alone remains mapped.
         let mut module = null_mut();
         if unsafe {

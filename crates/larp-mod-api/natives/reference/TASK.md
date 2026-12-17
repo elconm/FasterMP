@@ -309,7 +309,7 @@
 | F2D80404A37AEBAB | TASK_INVESTIGATE | void TASK_INVESTIGATE(Entity p0, Entity p1, Any p2, int p3) | db | title+0x44c6d90 |
 | 1787362C8E3DD9D5 |  | slots `v q` -> `-` |  | title+0x44c6e00 |
 | EC828DAB6EF7CEFC | _TASK_JUMP_2 | void _TASK_JUMP_2(Entity p0, Entity p1, Entity p2) | db | title+0x44c6e60 |
-| FB1F984EF51BF79E | TASK_JUMP | void TASK_JUMP(Ped ped) | ours | title+0x44C6EF0. The ped alone (no unused bools as in other games). IS_PED_JUMPING is true right after. A go-to task given while airborne cuts the jump short: sixm's puppets hold normal steering in takeoff::AirTracker until landing (or the 1.8 s air timeout). |
+| FB1F984EF51BF79E | TASK_JUMP | void TASK_JUMP(Ped ped) | ours | title+0x44C6EF0. The ped alone (no unused bools as in other games). IS_PED_JUMPING is true right after. A go-to task given while airborne cuts the jump short: FasterMP's puppets hold normal steering in takeoff::AirTracker until landing (or the 1.8 s air timeout). |
 | 3CE6C12574E0209C | _TASK_KNOCKED_OUT_SET_TUNING | void _TASK_KNOCKED_OUT_SET_TUNING(Entity p0, float p1) | db | title+0x44c6f50 |
 | 1E908484004ADF5C | _TASK_KNOCKED_OUT_SET_DURATION | void _TASK_KNOCKED_OUT_SET_DURATION(Entity p0, int p1) | db | title+0x44c6fb0 |
 | F5B6A5D706FBD80F | TASK_KNOCKED_OUT | void TASK_KNOCKED_OUT(Entity p0, int p1, bool p2) | db | title+0x44c7010 |

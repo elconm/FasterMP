@@ -1,6 +1,6 @@
-# SixM shared world: single authoritative population and world ledger
+# FasterMP shared world: single authoritative population and world ledger
 
-**Decision:** SixM should share one server-registered world per world instance, not make each retail client independently roll an identical city. The server owns identity, scope, time, leases and ordered world state. A selected game instance owns the engine simulation of each active population cell or entity only while leased. Other games display the same entities from that stream. The engine still loads and renders on each PC. **Same world state is attainable for the same world and tick; pixel-identical images and zero pop-in under arbitrary load, packet loss or teleport are not promises this design can make.**
+**Decision:** FasterMP should share one server-registered world per world instance, not make each retail client independently roll an identical city. The server owns identity, scope, time, leases and ordered world state. A selected game instance owns the engine simulation of each active population cell or entity only while leased. Other games display the same entities from that stream. The engine still loads and renders on each PC. **Same world state is attainable for the same world and tick; pixel-identical images and zero pop-in under arbitrary load, packet loss or teleport are not promises this design can make.**
 
 ## Index
 

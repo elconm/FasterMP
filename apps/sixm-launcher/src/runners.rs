@@ -22,7 +22,7 @@ use std::{
 pub enum Family {
     /// larp, LarpCity, larp-amd, dilih, Frontier, Nerr, GTX, Neo's bin\larp.exe.
     Larp,
-    /// The original SixM runner (our larp, with the mod API): mods only from
+    /// The original FasterMP runner (our larp, with the mod API): mods only from
     /// the folder LARP_MODS names, off when it isn't set.
     LarpApi,
     /// larp.exe builds without a mod loader (CNF Larp, Gimzzy).
@@ -41,7 +41,7 @@ impl Family {
     pub fn name(self) -> &'static str {
         match self {
             Family::Larp => "LarpCity / larp",
-            Family::LarpApi => "larp with the SixM mod API",
+            Family::LarpApi => "larp with the FasterMP mod API",
             Family::NoLoader => "a larp build without a mod loader (CNF Larp, Gimzzy)",
             Family::Vodka => "VODKA",
             Family::MiniXs => "MiniXS",
@@ -98,14 +98,14 @@ impl Family {
     pub fn note(self) -> Option<&'static str> {
         match self {
             Family::NoLoader => Some(
-                "This runner can't load mods, so SixM can't run on it. Use LarpCity, VODKA or another runner from the list in the README.",
+                "This runner can't load mods, so FasterMP can't run on it. Use LarpCity, VODKA or another runner from the list in the README.",
             ),
             Family::ReVictory => Some(
-                "ReVIctory loads mods only when VICTORY_MODS=1 is set, and its own launcher clears it: start the game from the SixM launcher.",
+                "ReVIctory loads mods only when VICTORY_MODS=1 is set, and its own launcher clears it: start the game from the FasterMP launcher.",
             ),
-            Family::Jaxe => Some("SixM is installed; start Jaxe the way you always do."),
+            Family::Jaxe => Some("FasterMP is installed; start Jaxe the way you always do."),
             Family::LarpApi => Some(
-                "This larp loads mods only from the folder LARP_MODS names: start it from the SixM launcher, which sets it.",
+                "This larp loads mods only from the folder LARP_MODS names: start it from the FasterMP launcher, which sets it.",
             ),
             _ => None,
         }
@@ -224,7 +224,7 @@ fn family_of(exe: &Path) -> Result<Family, String> {
         _ if m.larp_no_mods => Family::Larp,
         _ => {
             return Err(format!(
-                "{} isn't a runner SixM knows, and it doesn't say which mods folders it reads. Pick the runner's own program (larp.exe, vodka.exe, victory.exe...).",
+                "{} isn't a runner FasterMP knows, and it doesn't say which mods folders it reads. Pick the runner's own program (larp.exe, vodka.exe, victory.exe...).",
                 exe.display()
             ));
         }

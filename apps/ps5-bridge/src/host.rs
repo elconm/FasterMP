@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The server's client scripts, run on the laptop for the PS5 player.
 //!
-//! A SixM server sends every player its resources' client scripts (the chat
+//! A FasterMP server sends every player its resources' client scripts (the chat
 //! box, the player list, menus...). The PS5 can't run Luau, so the bridge
-//! runs them here, in SixM's own sandbox (`sixm-script`: one VM per
+//! runs them here, in FasterMP's own sandbox (`sixm-script`: one VM per
 //! resource, no files, no network, memory and time limits), with the same
-//! rules as SixM's game client (`mods/sixm/src/resources.rs`):
+//! rules as FasterMP's game client (`mods/sixm/src/resources.rs`):
 //! - at the welcome the server names its resources with their hashes; one
 //!   cached here (`resources-cache/<hash>.json`, checked against its hash)
 //!   runs from the cache, else it is fetched;
@@ -16,7 +16,7 @@
 //!   (TEXT: the companion page or the bridge's terminal).
 //!
 //! HTML pages (NUI) can't be drawn on the PS5: `SendNUIMessage` says no, and
-//! SixM's resources then use their native panels (the chat box does). The
+//! FasterMP's resources then use their native panels (the chat box does). The
 //! companion page (`companion.rs`) shows them on a phone or the laptop.
 //! FiveM-style resources are not run yet (their natives need the game).
 
@@ -91,7 +91,7 @@ struct Shared {
     /// ones held so far with nothing else pressed (M15c).
     taps: u32,
     clean: u32,
-    /// Pages the resources put in SixM's menu (`ui.page`), for the peds resource's F3 menu (M15c).
+    /// Pages the resources put in FasterMP's menu (`ui.page`), for the peds resource's F3 menu (M15c).
     menu: MenuPages,
     /// M15c: resources whose page (NUI) holds the controller, and the player list being received.
     nui_focus: BTreeSet<String>,
@@ -107,7 +107,7 @@ struct Shared {
     skin: Option<u64>,
 }
 
-/// M15c: the HTML pages the PS5 can't show, drawn as panels instead. Only SixM's own player list
+/// M15c: the HTML pages the PS5 can't show, drawn as panels instead. Only FasterMP's own player list
 /// (roster: left box) and voice range map (voice: the hud) are known; any other page says no.
 const NUI_PANELS: &[&str] = &["roster", "voice"];
 
@@ -144,7 +144,7 @@ fn voicemap_panel(map: &Json) -> Panel {
     Panel { columns: 38, rows: out }
 }
 
-/// SixM's menu pages (mods/sixm/src/resources.rs `MenuPages`, p11.197): each resource may publish
+/// FasterMP's menu pages (mods/sixm/src/resources.rs `MenuPages`, p11.197): each resource may publish
 /// one page; the stock F3 menu (the peds resource) lists them and picks a row, which goes back to
 /// its resource as the `menu_select` event.
 #[derive(Default)]
@@ -212,14 +212,14 @@ impl MenuPages {
     }
 }
 
-/// SixM's actions (mods/sixm/src/keys.rs, p11.197): id, the key name scripts use for it, and its
-/// controller combo on the PS5 (PS layout). SixM's own pad defaults, Xbox names turned into PS
-/// buttons; the actions SixM leaves without a pad button get one here, marked "PS5".
+/// FasterMP's actions (mods/sixm/src/keys.rs, p11.197): id, the key name scripts use for it, and its
+/// controller combo on the PS5 (PS layout). FasterMP's own pad defaults, Xbox names turned into PS
+/// buttons; the actions FasterMP leaves without a pad button get one here, marked "PS5".
 pub const ACTIONS: &[(&str, &str, u32)] = {
     use pad::*;
     &[
         ("menu", "f8", R1 | UP),           // the server browser
-        ("console", "f9", 0),              // SixM's console: on the PS5, commands go through chat ("/")
+        ("console", "f9", 0),              // FasterMP's console: on the PS5, commands go through chat ("/")
         ("ride", "h", R1 | RIGHT),
         ("spawn", "f3", L1 | LEFT),        // the F3 menu (peds): peds, cars, and every resource's page
         ("chat", "t", L1 | RIGHT),
@@ -310,7 +310,7 @@ impl Shared {
 }
 
 /// PS5 pad bits (the PS layout of the LDP1 packet / scePad): what the
-/// SixM names mean. Xbox A = cross, B = circle, X = square, Y = triangle.
+/// FasterMP names mean. Xbox A = cross, B = circle, X = square, Y = triangle.
 pub mod pad {
     pub const UP: u32 = 0x0010;
     pub const RIGHT: u32 = 0x0020;
@@ -409,7 +409,7 @@ pub fn ps5_words(t: &str) -> String {
     t.to_string()
 }
 
-/// A script's rows as a panel (SixM's limits: 40 rows, 32 spans, 200 chars).
+/// A script's rows as a panel (FasterMP's limits: 40 rows, 32 spans, 200 chars).
 fn panel(columns: u16, rows: Table) -> mlua::Result<Panel> {
     let mut p = Panel { columns: columns.clamp(4, 120), rows: Vec::new() };
     for row in rows.sequence_values::<Table>().take(40) {
@@ -615,7 +615,7 @@ impl Host {
         }
     }
 
-    /// The functions SixM gives client scripts, aimed at the PS5.
+    /// The functions FasterMP gives client scripts, aimed at the PS5.
     fn api(&self, vm: &Vm, b: &Bundle) -> Result<(), String> {
         let name = b.name.clone();
         vm.function("", "IsTitleOverlayOpen", |_, ()| Ok(false))?;
@@ -626,7 +626,7 @@ impl Host {
             })?;
         }
         // No HTML on the PS5: resources fall back to their native panels.
-        // M15c: SixM's player list and voice range map, drawn as panels (NUI_PANELS); other pages: no page
+        // M15c: FasterMP's player list and voice range map, drawn as panels (NUI_PANELS); other pages: no page
         if NUI_PANELS.contains(&name.as_str()) {
             vm.enable_nui_callbacks()?;
             vm.function("", "IsNuiReady", |_, ()| Ok(true))?;
@@ -729,7 +729,7 @@ impl Host {
                 && pad_bits(&b).is_some_and(|(bit, held)| s.pad_pressed & bit != 0 && s.pad_down & held == held))
         })?;
         vm.function("input", "has_key", |_, _: String| Ok(true))?;
-        // M15c: SixM's actions, on the PS5's controller (ACTIONS). A key press that came as typed text
+        // M15c: FasterMP's actions, on the PS5's controller (ACTIONS). A key press that came as typed text
         // (Enter / Escape from the PS5 keyboard) counts too. While another resource's box has the
         // typing, only presses that type nothing get through: on the PS5 that is every pad press.
         let (shared, owner) = (self.shared.clone(), name.clone());
@@ -749,7 +749,7 @@ impl Host {
             Ok(pad.unwrap_or(false) || action(&id).is_some_and(|(k, _)| k.len() > 1 && k.starts_with('f') && k[1..].bytes().all(|c| c.is_ascii_digit())))
         })?;
         vm.function("input", "action_key", |_, id: String| Ok(action(&id).map(|(_, b)| pad_label(b))))?;
-        // M15c: SixM's menu pages (resources.rs): only the peds resource (the F3 menu) lists and picks
+        // M15c: FasterMP's menu pages (resources.rs): only the peds resource (the F3 menu) lists and picks
         let (shared, owner) = (self.shared.clone(), name.clone());
         vm.function("ui", "page", move |lua, (arg, rev, id): (Value, Option<u64>, Option<String>)| {
             if owner == "peds" {
@@ -899,7 +899,7 @@ impl Host {
             e.extend(r.vm.tick());
             errs.extend(e.into_iter().map(|e| format!("[{rname}] {e}")));
         }
-        // a row picked in the F3 menu goes to the resource whose page it is (SixM: `menu_select`)
+        // a row picked in the F3 menu goes to the resource whose page it is (FasterMP: `menu_select`)
         let picked = self.shared.borrow_mut().menu.take();
         if let Some((owner, id)) = picked {
             if let Some(r) = self.running.get(&owner) {
@@ -913,7 +913,7 @@ impl Host {
         let mut s = self.shared.borrow_mut();
         s.arbitrate();
         s.pressed.clear();
-        // Text no resource took this tick is dropped, as in SixM.
+        // Text no resource took this tick is dropped, as in FasterMP.
         s.typed.clear();
         std::mem::take(&mut s.to_ps5)
     }

@@ -21,7 +21,7 @@ crash. Its exception is also the watchdog at `2215C35`.
 Windows SDK CDB recovered all thread stacks from that older dump. An engine
 worker, TID `2E9C`, is in the `1EC85FF` list walk, blocked in `4B40` on an
 entity lock at `26A8B7BA0`. That captured lock header is `00007AC000000002`:
-its owner is TID `7AC0`. The task-setting thread, TID `7AC0`, is in SixM's
+its owner is TID `7AC0`. The task-setting thread, TID `7AC0`, is in FasterMP's
 native call to TASK_GO_STRAIGHT_TO_COORD (`44C5BE0 -> 44E7260`), holding that
 entity lock and blocked in `1F7D1B0` on the registry at title+`7612D90`.
 The saved contended-header register in `4B40` names `2E9C` as that lock's owner.
@@ -35,14 +35,14 @@ This registry is distinct from the script-thread map at `98C1878`.
 
 ## Change
 
-SixM now privately wraps the host API's invoke function for TASK-namespace
+FasterMP now privately wraps the host API's invoke function for TASK-namespace
 natives. It acquires the native lock first (retaining the host's native-call
 serialization), then the task registry, before the handler can acquire entity
 locks. It releases in reverse order. This allows the engine registry walker
 to finish before a task setter holds an entity lock that the walker needs.
 Non-task natives keep their existing dispatch.
 
-The host API table is copied, not changed in place; all SixM Mod clones and
+The host API table is copied, not changed in place; all FasterMP Mod clones and
 resource scripts receive the private table. The exact image name, native
 enter/leave signatures and registry getter instruction are checked before
 enabling the wrapper. The existing native crash guards remain installed.

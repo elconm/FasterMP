@@ -31,16 +31,16 @@ impl Transport {
         tune: impl FnOnce(&std::net::UdpSocket) -> io::Result<UdpSocketState>,
     ) -> io::Result<(Self, std::net::UdpSocket)> {
         let (socket, tuned) = if force {
-            let _ = writeln!(io::stderr(), "SixM: plain UDP (SIXM_PLAIN_UDP=1)");
+            let _ = writeln!(io::stderr(), "FasterMP: plain UDP (SIXM_PLAIN_UDP=1)");
             (socket, None)
         } else {
             match tune(&socket) {
                 Ok(state) => {
-                    let _ = writeln!(io::stderr(), "SixM: tuned UDP");
+                    let _ = writeln!(io::stderr(), "FasterMP: tuned UDP");
                     (socket, Some(state))
                 }
                 Err(e) => {
-                    let _ = writeln!(io::stderr(), "SixM: plain UDP (tuning failed: {e})");
+                    let _ = writeln!(io::stderr(), "FasterMP: plain UDP (tuning failed: {e})");
                     // A failed setup may already have enabled UDP_GRO. A clone
                     // shares that option and recv_from would lose boundaries.
                     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -82,7 +82,7 @@ impl Transport {
                     if !self.plain.swap(true, Ordering::Relaxed) {
                         let _ = writeln!(
                             io::stderr(),
-                            "SixM: plain UDP send (tuned send failed: {e})"
+                            "FasterMP: plain UDP send (tuned send failed: {e})"
                         );
                     }
                 }
@@ -117,7 +117,7 @@ impl Transport {
                 && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
             {
                 *last = Some(Instant::now());
-                let _ = writeln!(io::stderr(), "SixM: UDP send dropped: {e}");
+                let _ = writeln!(io::stderr(), "FasterMP: UDP send dropped: {e}");
             }
         }
         Ok(())

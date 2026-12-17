@@ -61,7 +61,7 @@ use the image's build. A restart ends `docker attach`: attach again.
 **What stays as it was.** Everything listed below under "Keep". The
 default resources are updated as the next section says.
 
-Only a program the SixM release key signed is started, and that is checked
+Only a program the FasterMP release key signed is started, and that is checked
 again right before. It can't guard against somebody changing the file at that
 very moment, so **whoever may write into the update folder can run programs as
 your server**. That is the folder of `sixm-server`, or the one in
@@ -150,7 +150,7 @@ the server. Neither setting below fixes a protocol mismatch.
 
 For matching protocols, a server lets in only games on its own build
 (`same_build`, on unless you set `min_build`). Startup prints the rule in
-force: `builds: same_build=true: only SixM build … gets in`, or
+force: `builds: same_build=true: only FasterMP build … gets in`, or
 `builds: same_build=false min_build=… old_builds=…`.
 
 **With `same_build` on** (the default):

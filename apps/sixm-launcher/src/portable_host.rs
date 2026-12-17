@@ -13,7 +13,7 @@ pub fn verify() -> Result<(), String> {
 
 fn verify_bytes(bytes: &[u8], expected: &str) -> Result<(), String> {
     if !bytes.starts_with(b"MZ") || sha256_hex(bytes) != expected {
-        return Err("The launcher has no valid bundled SixM host. Extract the complete current SixM-Windows-Launcher.zip, or rebuild with tools/build_launcher.ps1.".into());
+        return Err("The launcher has no valid bundled FasterMP host. Extract the complete current SixM-Windows-Launcher.zip, or rebuild with tools/build_launcher.ps1.".into());
     }
     Ok(())
 }
@@ -26,7 +26,7 @@ pub fn install_in(
     verify()?;
     let dest = folder.join("sixm_host.dll");
     install_bytes(&dest, DLL, EXPECTED.trim(), game_is_running)?;
-    crate::say!("SixM host verified: {}", dest.display());
+    crate::say!("FasterMP host verified: {}", dest.display());
     Ok(dest)
 }
 
@@ -51,13 +51,13 @@ fn install_proven(
     let old = match super::read(dest, super::DLL_LIMIT) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("Cannot read the installed SixM host: {e}")),
+        Err(e) => return Err(format!("Cannot read the installed FasterMP host: {e}")),
     };
     if old.as_deref() == Some(bytes) {
         return Ok(());
     }
     if let Some(installed) = old.as_deref().filter(|b| b.starts_with(b"MZ")) {
-        let invalid = |_| "Cannot establish the helper version. Keep both files and use the latest SixM launcher to repair.".to_owned();
+        let invalid = |_| "Cannot establish the helper version. Keep both files and use the latest FasterMP launcher to repair.".to_owned();
         let previous = version(installed).map_err(invalid)?;
         let bundled = version(bytes).map_err(invalid)?;
         if previous != 0 && previous >= bundled {
@@ -66,23 +66,23 @@ fn install_proven(
             if previous > bundled
                 && dest.parent().is_some_and(|folder| verified(folder, installed, key))
             {
-                crate::say!("Keeping newer, release-verified SixM helper {previous}.");
+                crate::say!("Keeping newer, release-verified FasterMP helper {previous}.");
                 return Ok(());
             }
-            return Err("A different, equal or newer SixM helper could not be verified against this launcher. It was not replaced. Get the latest SixM launcher.".into());
+            return Err("A different, equal or newer FasterMP helper could not be verified against this launcher. It was not replaced. Get the latest FasterMP launcher.".into());
         }
     }
     if game_is_running()? {
-        return Err("LARP started during installation; the SixM host was not changed. Close the game and rerun the launcher.".into());
+        return Err("LARP started during installation; the FasterMP host was not changed. Close the game and rerun the launcher.".into());
     }
     fs::create_dir_all(dest.parent().ok_or("Missing host folder")?)
         .map_err(|e| format!("Cannot create the runner's mods folder: {e}"))?;
     if let Some(old) = old {
         super::atomic(&dest.with_extension("dll.before-launcher.bak"), &old)
-            .map_err(|e| format!("Cannot back up the SixM host: {e}"))?;
+            .map_err(|e| format!("Cannot back up the FasterMP host: {e}"))?;
     }
     super::atomic(dest, bytes).map_err(|e| {
-        format!("Cannot install the SixM host beside this runner (is the folder writable?): {e}")
+        format!("Cannot install the FasterMP host beside this runner (is the folder writable?): {e}")
     })
 }
 

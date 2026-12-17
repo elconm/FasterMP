@@ -1,7 +1,7 @@
 @echo off
 setlocal
 if not exist "%~dp0sixm-launcher.exe" (
-  echo Extract the full SixM Launcher ZIP before running this file.
+  echo Extract the full FasterMP Launcher ZIP before running this file.
   pause
   exit /b 2
 )

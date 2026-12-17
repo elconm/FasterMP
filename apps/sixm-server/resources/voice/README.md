@@ -1,6 +1,6 @@
-# SixM Voice
+# FasterMP Voice
 
-A native SixM port of pma-voice's optional-resource model, not a drop-in
+A native FasterMP port of pma-voice's optional-resource model, not a drop-in
 FiveM script or a TeamSpeak plugin. No extra client install or voice port.
 
 - On a new server, init installs voice alongside the other default resources.
@@ -22,7 +22,7 @@ Players see who is around them and inside their range with F11 (or the key
 they choose in Settings) or /voicemap: a small map in the corner that turns
 with them, lights whoever is talking, and lists the nearest. It only draws;
 it takes no focus and no input. The server tells each player their range when
-they change it, or when the map asks. It needs SixM's browser UI (WebView2). On
+they change it, or when the map asks. It needs FasterMP's browser UI (WebView2). On
 an older client it opens only with /voicemap, keeps north up and does not
 show who is talking. An existing
 server gets it only once this whole folder is copied over the old one: `init`
@@ -33,10 +33,10 @@ Players mute someone with the microphone next to their name in the player list
 alone: the one muted is not told, and it ends with the session.
 
 The server owns range, same-zone routing, rate limits, and switching the
-relay on and off. SixM's native backend owns capture, playback, and player
+relay on and off. FasterMP's native backend owns capture, playback, and player
 preferences; Luau has no raw audio access and no way to re-enable a muted
 microphone. Nothing records audio. Clients older than 129 that already
-support SixM voice keep normal push-to-talk on upgraded servers. Build 129+
+support FasterMP voice keep normal push-to-talk on upgraded servers. Build 129+
 does not open audio on a server that does not advertise this resource.
 
 This first port implements proximity modes, voice channels and a radio key; it does not
@@ -118,7 +118,7 @@ While they hold the key only the `"radio"` channel hears them. The `"listen"`
 channel never does, but the player still hears it. Without the key neither channel
 hears them. Every channel they are on by `"talk"` hears them whether or not the key
 is held, so use `"talk"` only for a channel that should always hear them (a phone
-call). Which channel is chosen, and who may change it, is the resource's rule: SixM
+call). Which channel is chosen, and who may change it, is the resource's rule: FasterMP
 keeps no "current radio".
 
 Reference: https://github.com/AvarianKnight/pma-voice

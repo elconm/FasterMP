@@ -152,7 +152,7 @@ impl Icon {
 }
 
 /// Remembers the visible records changed by an empty-world session.
-#[allow(dead_code)] // Called by SixM, which also includes this module.
+#[allow(dead_code)] // Called by FasterMP, which also includes this module.
 pub struct HiddenIcons {
     shown: BTreeMap<Icon, u16>,
 }

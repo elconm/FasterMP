@@ -13,7 +13,7 @@
 | `docs/history/traffic-replication.md:7–25,31–46` | Historical build-92 findings include parked counts masking missing moving traffic and loss of car identity on boarding. Keep the proposed capability gate, separate coverage counters, bounded enumeration and handoff; these notes are not proof every older issue remains in this checkout. |
 | `docs/vehicle-replication-system.md:21–33,37–47,51–65` | Adopt the existing composite key, fenced leases, reciprocal seats, one authority for contacts, motion rates and illustrative packet budget. Do not create a second identity path for ambient cars. |
 
-These are application-layer identities; there is no reason to seek a title RVA for a SixM lease, tombstone or subscription. Mapping a registry entry to a *currently live* native is an independent engine capability. An engine handle is only a local, replaceable binding.
+These are application-layer identities; there is no reason to seek a title RVA for a FasterMP lease, tombstone or subscription. Mapping a registry entry to a *currently live* native is an independent engine capability. An engine handle is only a local, replaceable binding.
 
 ## Canonical registry and legal operations
 

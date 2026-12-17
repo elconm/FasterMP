@@ -43,7 +43,7 @@ For an owner who already runs PostgreSQL, or wants its tools. Without `url`, not
 url="postgres://sixm:password@localhost/sixm"
 # ca="authority.pem"  # when the server's certificate is not from a public authority
 ```
-The role in `url` needs the database and the right to make roles: `CREATE ROLE sixm LOGIN CREATEROLE PASSWORD '...'` and `CREATE DATABASE sixm OWNER sixm`. Each resource gets a schema (`res_name`, or `group_name` for a group) and a role that reaches only that schema. To a server on another machine the connection is always TLS with a checked certificate, unless the address ends in `?sslmode=disable`. An address that can't be used disables the database; SixM never falls back to files. No existing data is moved.
+The role in `url` needs the database and the right to make roles: `CREATE ROLE sixm LOGIN CREATEROLE PASSWORD '...'` and `CREATE DATABASE sixm OWNER sixm`. Each resource gets a schema (`res_name`, or `group_name` for a group) and a role that reaches only that schema. To a server on another machine the connection is always TLS with a checked certificate, unless the address ends in `?sslmode=disable`. An address that can't be used disables the database; FasterMP never falls back to files. No existing data is moved.
 
 The `db` calls, their callbacks and the limits are the same, except `file_bytes`: PostgreSQL's owner sets the space. SQL is PostgreSQL's, so a resource for both asks `db.dialect` (`"sqlite"` or `"postgres"`). What differs:
 
@@ -63,9 +63,9 @@ Supported forms include integer widths, single-column AUTO_INCREMENT primary key
 
 Ordinary index prefixes are widened to full-column indexes. Set automatic update times explicitly. ALTER TABLE MODIFY and CHANGE require a deliberate rebuild and are not supported yet. ESX and QBCore still require non-database APIs.
 
-### What MySQL has and SixM does not
+### What MySQL has and FasterMP does not
 
-| MySQL feature | SixM behaviour |
+| MySQL feature | FasterMP behaviour |
 | --- | --- |
 | Native temporal values | DATETIME and TIMESTAMP use UTC text on disk. Direct columns through MySQL names give milliseconds since 1970, with fractional precision truncated to milliseconds. Invalid timestamps are errors. No timezone database. |
 | Automatic timestamp updates | ON UPDATE CURRENT_TIMESTAMP is accepted with a warning, not applied. Write SET changed = NOW() yourself. |

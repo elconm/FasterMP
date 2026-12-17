@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Voice chat for the PS5 player, on the laptop: SixM's own voice pipeline
+//! Voice chat for the PS5 player, on the laptop: FasterMP's own voice pipeline
 //! (mods/sixm/src/voice.rs: capture, noise suppression, Opus wideband with
 //! the 8 kHz fallback, per-speaker decoders and the mixer), unchanged but for
 //! where push-to-talk comes from (the PS5's controller or the companion page)

@@ -2,7 +2,7 @@
 
 An identical set of cars does not guarantee equivalent world state. A replicated door that looks open but blocks one player, or a fire that applies damage twice, is a gameplay divergence. Share their outcomes; do not try to share every particle or rigid-body fragment.
 
-## What is already in SixM
+## What is already in FasterMP
 
 - `crates/larp-net/src/proto.rs:99-131` carries hours/minutes/seconds, milliseconds per game minute, **one** weather hash and the ambient flag. There is no authoritative transition fraction or date in that structure. `crates/larp-net/src/client.rs:132-134,415,528` advances from **local receipt time**, not a synchronized effective server tick. Two clients with different delivery delays can disagree even with identical snapshots.
 - `mods/sixm/src/combat.rs:395-414,435-458` skips world writes while faded or in story mode; otherwise it sets weather when changed and pauses/sets the clock about once a second. `mods/sixm/src/world.rs:753-782` gives the actual native argument order. Weather hash **zero explicitly releases** override; `World::default()` uses zero. Therefore the default does not promise identical weather. This is separate from traffic replication.

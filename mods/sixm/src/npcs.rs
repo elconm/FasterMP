@@ -430,6 +430,47 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     }
 }
 
+/// The player belongs in `PLAYER`. A body a script gives the player (a new
+/// character's model, `skin.set`) can start in the group scripts' people start
+/// in, which the player and the street like (world::REL_GROUP_FRIEND): then
+/// nobody on the street can be hit or shot, and the enter button takes the
+/// back seat of someone's car instead of the driver's (2026-12-17). Checked
+/// once a second in free roam; only a wrong group is written, and said once.
+static GROUP_CHECKED: Mutex<Option<(Instant, Guid)>> = Mutex::new(None);
+/// When a fix was last said, and how many since.
+static GROUP_SAID: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+
+fn group_fix(have: Option<u32>) -> bool {
+    have.is_some_and(|g| g != world::REL_GROUP_PLAYER)
+}
+
+#[test]
+fn only_a_known_wrong_group_is_put_right() {
+    assert!(group_fix(Some(world::REL_GROUP_FRIEND)));
+    assert!(!group_fix(Some(world::REL_GROUP_PLAYER)));
+    assert!(!group_fix(None), "unread: left alone");
+}
+
+fn keep_player_group(m: &Mod, player: Guid) {
+    {
+        let mut last = GROUP_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|(t, _)| now.saturating_duration_since(t) < Duration::from_secs(1)) { return; }
+        *last = Some((now, player));
+    }
+    let have = world::group_of(m, player);
+    if group_fix(have) && world::set_group(m, player, world::REL_GROUP_PLAYER) {
+        let back = world::group_of(m, player);
+        let mut said = GROUP_SAID.lock().unwrap_or_else(|e| e.into_inner());
+        said.1 += 1;
+        let now = Instant::now();
+        if said.0.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
+            m.log(&format!("player: relationship group {:x} put back to PLAYER (now {}; {} fixes so far)", have.unwrap_or(0), back.map_or("?".into(), |g| format!("{g:x}")), said.1));
+            said.0 = Some(now);
+        }
+    }
+}
+
 /// Disconnect and unload get one immediate attempt, even during backoff.
 pub fn release_population(m: &Mod) {
     hold_population(m, STOCK, true);
@@ -911,6 +952,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     if !street_cops(view.world_now()) {
         sweep_cops(m, player);
     }
+    keep_player_group(m, player);
     crate::parked::note_used(m, player);
     take_ghosts(m, player, here);
     // The server groups players near enough to see each other's world; alone
@@ -1265,6 +1307,126 @@ fn traffic_group_is_driver_only(
 ) -> bool {
     let Some(count) = passenger_count.and_then(crate::world::capped_passengers) else { return false; };
     seat(-1) == Some(Some(driver)) && (0..count).all(|index| seat(index) == Some(None))
+}
+
+/// Our traffic the server's cleanup (`sixm:traffic_clear`) may take away is
+/// never within this (m) of our player ...
+const STUCK_KEEP_NEAR: f32 = 60.0;
+/// ... and at most this many cars go in [`STUCK_WINDOW`], whatever the server
+/// asks: a busy or faulty script never empties a street at once.
+const STUCK_MOST: usize = 12;
+const STUCK_WINDOW: Duration = Duration::from_secs(10);
+
+static STUCK_CLEARED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// What was read of one car before taking it away ([`clear_stuck`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct StuckReads {
+    /// Metres from our player; None unread.
+    distance: Option<f32>,
+    on_screen: Option<bool>,
+    /// Our player is in it (or that could not be read).
+    ours: bool,
+    /// Every seat read, and only the game's own people in them.
+    aboard_ok: bool,
+}
+
+/// Unread is never proof: each read must say the car can go unnoticed.
+fn stuck_may_go(r: StuckReads) -> bool {
+    !r.ours && r.aboard_ok && r.on_screen == Some(false) && r.distance.is_some_and(|d| d > STUCK_KEEP_NEAR)
+}
+
+/// How many more may go now, cars taken away at `cleared`.
+fn stuck_room(cleared: &mut Vec<Instant>, now: Instant) -> usize {
+    cleared.retain(|t| now.saturating_duration_since(*t) < STUCK_WINDOW);
+    STUCK_MOST.saturating_sub(cleared.len())
+}
+
+/// The server's traffic cleanup asks for these drivers of ours (object ids)
+/// to go with their cars: traffic stuck where no player is. Its view is
+/// positions only, so this game has the last say: never a car a player is
+/// in or near, one on our screen, or one with anyone aboard but the game's
+/// own people. The rest go as any retired car does (hidden, then deleted a
+/// few a tick), and their shared ids with them, so every copy goes too.
+/// Returns how many cars went.
+pub fn clear_stuck(m: &Mod, client: &Client, ids: &[u32]) -> usize {
+    let now = Instant::now();
+    let Some(player) = game::player_ped(m) else { return 0 };
+    let here = game::coords(m, player);
+    let mut room = stuck_room(&mut STUCK_CLEARED.lock().unwrap_or_else(|e| e.into_inner()), now);
+    let mut gone = 0;
+    for id in ids {
+        if room == 0 { break; }
+        let driver = with(|s| s.mine.get(id)
+            .filter(|x| x.driving && x.dead_since.is_none() && x.remove_requested.is_none())
+            .map(|x| x.guid));
+        let Some(driver) = driver else { continue };
+        let Some(car) = world::vehicle_of(m, driver) else { continue };
+        if world::ped_in_seat(m, car, -1) != Some(driver) { continue; }
+        // The car the driver is in now must still be the game's own traffic:
+        // a driver that moved to a car someone claims, a mission or a kept
+        // car, or one our player has used, keeps it.
+        let native = traffic_driver(m, car, player) == Some(driver)
+            && m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(driver)).is_some_and(|r| matches!(r.int(), 4 | 6))
+            && m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car)).is_some_and(|r| !r.bool())
+            && !crate::parked::protected_car(car);
+        if !native { continue; }
+        let aboard = occupants(m, car);
+        let aboard_ok = aboard.as_ref().is_some_and(|people| people.iter().all(|&p| p != player
+            && !puppets::is_puppet(p) && !crate::is_ours(p)
+            && m.call(n::IS_PED_A_PLAYER, &Args::new().guid(p)).map(|r| r.bool()) == Some(false)));
+        let reads = StuckReads {
+            distance: here.zip(game::coords(m, car)).map(|(a, b)| a.distance(b)),
+            on_screen: m.call(n::IS_ENTITY_ON_SCREEN, &Args::new().guid(car)).map(|r| r.bool()),
+            ours: !puppets::car_is_clear(m, car),
+            aboard_ok,
+        };
+        if !stuck_may_go(reads) { continue; }
+        for p in aboard.unwrap_or_default() {
+            let shared = with(|s| s.mine.iter_mut().find(|(_, x)| x.guid == p)
+                .and_then(|(oid, x)| x.ask_remove(now).then_some(*oid)));
+            if let Some(oid) = shared { client.remove_object(oid); }
+            puppets::retire(m, p);
+        }
+        puppets::retire_car(m, car);
+        STUCK_CLEARED.lock().unwrap_or_else(|e| e.into_inner()).push(now);
+        room -= 1;
+        gone += 1;
+    }
+    gone
+}
+
+/// Everyone in `car`, driver first; None if a seat or its size can't be read.
+fn occupants(m: &Mod, car: Guid) -> Option<Vec<Guid>> {
+    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
+        .and_then(|v| world::capped_passengers(v.int()))?;
+    let mut people = Vec::new();
+    for seat in -1..seats {
+        if let Some(p) = world::seat_occupant(m, car, seat)? { people.push(p); }
+    }
+    Some(people)
+}
+
+#[test]
+fn stuck_traffic_goes_only_unseen_and_far() {
+    let far = StuckReads { distance: Some(120.0), on_screen: Some(false), ours: false, aboard_ok: true };
+    assert!(stuck_may_go(far));
+    assert!(!stuck_may_go(StuckReads { distance: Some(40.0), ..far }));
+    assert!(!stuck_may_go(StuckReads { distance: None, ..far }));
+    assert!(!stuck_may_go(StuckReads { on_screen: Some(true), ..far }));
+    assert!(!stuck_may_go(StuckReads { on_screen: None, ..far }));
+    assert!(!stuck_may_go(StuckReads { ours: true, ..far }));
+    assert!(!stuck_may_go(StuckReads { aboard_ok: false, ..far }));
+}
+
+#[test]
+fn stuck_traffic_goes_a_few_at_a_time() {
+    let start = Instant::now();
+    let mut cleared = vec![start; STUCK_MOST - 2];
+    assert_eq!(stuck_room(&mut cleared, start), 2);
+    cleared.extend([start, start]);
+    assert_eq!(stuck_room(&mut cleared, start + Duration::from_secs(1)), 0);
+    assert_eq!(stuck_room(&mut cleared, start + STUCK_WINDOW), STUCK_MOST);
 }
 
 /// Retires traffic through the occupancy check before hiding or freezing it.

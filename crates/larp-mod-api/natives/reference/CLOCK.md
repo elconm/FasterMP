@@ -55,7 +55,7 @@
 | 6412EED4713A26E5 |  | slots `q` -> `q` |  | title+0x3cd39c0 |
 | FB6559CAAF4BB56B |  | slots `q` -> `q` |  | title+0x3cd3a20 |
 | DD4AA653EA2F8271 |  | slots `q` -> `q` |  | title+0x3cd3a80 |
-| 6D40C881B2E5A6F3 | PAUSE_CLOCK | void PAUSE_CLOCK(bool paused, Any p1) | ours | title+0x3CD53C0. Holds: the minutes read the same 4 s later. sixm stops the clock and sets it to the server's every second. |
+| 6D40C881B2E5A6F3 | PAUSE_CLOCK | void PAUSE_CLOCK(bool paused, Any p1) | ours | title+0x3CD53C0. Holds: the minutes read the same 4 s later. FasterMP stops the clock and sets it to the server's every second. |
 | FBAFD3343AD46B39 |  | slots `q q i` -> `-` |  | title+0x3cd5410 |
 | DB223C24C0253DD2 |  | slots `v i i` -> `-` |  | title+0x3cd5490 |
 | A9D6BE1DFD52CF6D | SET_CLOCK_DATE | void SET_CLOCK_DATE(int p0, int p1, int p2) | db | title+0x3cd68f0 |

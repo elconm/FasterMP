@@ -1,4 +1,4 @@
-# Same-window SixM NUI test branch
+# Same-window FasterMP NUI test branch
 
 The opt-in F8 backend binds a WebView2 composition visual to the existing
 same-process game HWND. It does not change LARP or draw into the game's
@@ -7,10 +7,10 @@ every non-system NUI resource and is also the startup fallback for F8.
 
 Only the built-in directory's bundled assets are served. The composition DLL
 owns its own STA and callbacks and stays loaded for the process lifetime.
-SixM transfers bounded JSON over a small versioned C ABI and cancels the
+FasterMP transfers bounded JSON over a small versioned C ABI and cancels the
 session on unload; the worker detaches its visual from the game window.
 The app only forwards foreground game-window pointer input while the directory
-is visible and relies on existing SixM gameplay input capture.
+is visible and relies on existing FasterMP gameplay input capture.
 
 ## Isolated checks
 

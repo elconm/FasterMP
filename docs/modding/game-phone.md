@@ -202,7 +202,7 @@ Stock app ids in free roam, in the order of the home grid (14 tiles on build
 ## How it works
 
 The phone's screens are the game's script UI: scripts fill data objects
-(fields and lists) and the UI draws them with fixed layouts. sixm reads the
+(fields and lists) and the UI draws them with fixed layouts. FasterMP reads the
 phone's event channel (and clears a record's type where a choice is
 captured), changes the home grid while the script fills it, keeps a
 borrowed screen's fields while one of your apps is open and gives the
@@ -212,7 +212,7 @@ scripts' own thread only.
 
 The channel, the home grid, text and picture findings for this build are
 from VISE (letilav0/VISE, MIT); the borrowed screens, list page, Gallery and
-events are sixm's own.
+events are FasterMP's own.
 
 ## Research commands
 

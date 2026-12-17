@@ -1,4 +1,4 @@
-description = "SixM NUI round-trip smoke test"
+description = "FasterMP NUI round-trip smoke test"
 version = "1.0"
 client_scripts = ["client.luau"]
 ui_page = "ui/index.html"

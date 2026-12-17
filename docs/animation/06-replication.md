@@ -1,4 +1,4 @@
-# 06 | SixM animation replication design
+# 06 | FasterMP animation replication design
 
 This is a staged design, not a callable engine integration. Only the ABI slices evidenced in [02](02-clips.md)–[05](05-scenes.md) are candidates for a runtime trial. There is currently no verified, safe engine operation to enumerate all active layers, set an arbitrary clip phase, restore the procedural graph, or construct a general two-ped scene.
 
@@ -22,7 +22,7 @@ A graph/content fingerprint describes build, model, skeleton hierarchy and bind 
 
 ## Apply on the receiving game
 
-1. Validate content, rig, entity generation and authority; bind the exact local puppet handle. Load the dictionary before starting the action. The static route is `REQUEST_ANIM_DICT(u32 selector)` → wait for `HAS_ANIM_DICT_LOADED(u32 selector)` → release with `REMOVE_ANIM_DICT(u32 selector)` after the last ref. The handlers are `title+0x4469DE0/0x4469400/0x4469C50`; that is a statically recovered contract, not a tested SixM wrapper.
+1. Validate content, rig, entity generation and authority; bind the exact local puppet handle. Load the dictionary before starting the action. The static route is `REQUEST_ANIM_DICT(u32 selector)` → wait for `HAS_ANIM_DICT_LOADED(u32 selector)` → release with `REMOVE_ANIM_DICT(u32 selector)` after the last ref. The handlers are `title+0x4469DE0/0x4469400/0x4469C50`; that is a statically recovered contract, not a tested FasterMP wrapper.
 2. Use only a per-family recipe with a tested constructor and post-conditions. Candidates: a known locomotion task plus the typed gait/signal surface in [03](03-move-network.md); direct scripted playback through `title+0x44C15B0` once the descriptor has a proven full layout; the scene transaction in [05](05-scenes.md) only after create/bind/start/phase are identified. Do not call the descriptor wrapper with a guessed struct or conflate motion-state commands with full graph serialization.
 3. Verify the result with `IS_ENTITY_PLAYING_ANIM(entity_guid, u32 selector_a, u32 selector_b, u32 mode)` and `_GET_ENTITY_ANIM_CURRENT_TIME(entity_guid, u32 selector_a, u32 selector_b)` only after identifying the selector order and time units on each supported family. The observed handler widths are established in [02](02-clips.md). Verify that a stable clip is active before making phase corrections. Where a setter isn't established, restart at an acknowledged action edge or remain on the current safe approximation; no arbitrary mid-clip memory writes.
 4. Play state at the render clock using the source tick and a monotonic jitter buffer. Interpolate scalars within one revision and circle-aware phase within one known looping clip; do not blend across task, owner, rig or scene revisions. Apply each visual event once, even after resend or late join. Hold or decay stale channels rather than simulating a gameplay action on extrapolated input.

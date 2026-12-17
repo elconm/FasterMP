@@ -1,4 +1,4 @@
-# SixM on a game panel
+# FasterMP on a game panel
 
 A Calagopus and Pterodactyl egg for [sixm-server](../HOSTING.md). It follows the Linux install in [section 10](../HOSTING.md#10-on-linux-without-docker-systemd) and the rented-server notes in [section 9](../HOSTING.md#9-on-linux-in-docker): build the Linux binary from this repository, keep `server.toml`, `admins.txt`, `resources/`, and the server key across restarts, and do not ask a router to open the port.
 

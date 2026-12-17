@@ -1,14 +1,15 @@
-# Modding SixM
+# Modding FasterMP
 
 Start here. Pick the kind of mod you want to make:
 
 | You want to | Make a | Written in | Who gets it |
 |---|---|---|---|
-| Change how a server plays: commands, rules, chat, menus, cars, saved data | **SixM resource** (this page) | Luau | everyone who joins, by itself |
+| Change how a server plays: commands, rules, chat, menus, cars, saved data | **FasterMP resource** (this page) | Luau | everyone who joins, by itself |
 | Use a script you have for FiveM | **FiveM resource**: [Porting from FiveM](fivem.md) | Lua | everyone who joins, by itself |
 | Call the game's own functions (natives): map markers, spawning, weather | **Native mod**: [Native mods](native-mods.md) | Rust, C or C++ | only who installs it by hand |
+| Show a shape of your own in place of a stock one (experimental) | **Own model**: [Own models](own-models.md) | a model file | only you, on your own PC |
 
-Scripts can't call natives. They get the functions SixM gives them, which are
+Scripts can't call natives. They get the functions FasterMP gives them, which are
 safe to run on anyone's PC. What isn't there yet needs a native mod, or a
 request: open an issue that says what your script needs.
 

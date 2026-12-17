@@ -312,6 +312,20 @@ fn patch(m: &Mod, what: &str, at: usize, expect: &[u8], len: usize, stub: &[u8])
 
 /// The same; what came of it.
 pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[u8]) -> String {
+    install_with(what, at, expect, len, stub, &mut |_, _| true)
+}
+
+/// [`install`], with `ready(stub, true)` called once the stub is in place and before the jump to it
+/// is written: `false` stops there and nothing is published. If the jump then isn't written after
+/// all, `ready(stub, false)` undoes what the first call did, and the stub's memory is freed.
+pub(crate) fn install_with(
+    what: &str,
+    at: usize,
+    expect: &[u8],
+    len: usize,
+    stub: &[u8],
+    ready: &mut dyn FnMut(usize, bool) -> bool,
+) -> String {
     let now = code(at, len);
     if now.is_empty() {
         return "the code can't be read; no guard".into();
@@ -343,7 +357,11 @@ pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[
             VirtualFree(mem,0,0x8000);
             return "could not protect the stub; no guard".into();
         }
-        // From here on the allocation lives for the process, even on error.
+        if !ready(mem as usize, true) {
+            VirtualFree(mem,0,0x8000);
+            return "refused before it was published; no guard".into();
+        }
+        // From here on the allocation lives for the process once the jump is in.
         // Already-patched entries may belong to someone else. Never follow
         // those jumps or infer their extent from the current build.
         let tag = match what {
@@ -381,14 +399,22 @@ pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[
             "missing model info" => "guard_modelinfo",
             "pause" => "guard_pause",
             "crash camera" => "guard_crashcam",
+            "own models" => "guard_models",
             _ => "guard",
         };
-        crate::crash_place::register_code(tag, mem as usize, stub.len());
-        if let Err(reason)=crate::code_patch::replace(at,&original,&over) {
-            // It may have installed before a final protection/cache failure.
-            // Keep the process-lifetime stub alive in either case.
-            return reason.into();
+        if let Err(fault)=crate::code_patch::replace(at,&original,&over) {
+            // The patcher says whether it wrote, never a read back: an unreadable site would read
+            // as "not ours" and free a stub that the jump still reaches.
+            if !fault.written {
+                ready(mem as usize, false);
+                VirtualFree(mem,0,0x8000);
+                return format!("{}; nothing published", fault.reason);
+            }
+            // Written before a final protection/cache failure: the stub stays for the process.
+            crate::crash_place::register_code(tag, mem as usize, stub.len());
+            return fault.reason.into();
         }
+        crate::crash_place::register_code(tag, mem as usize, stub.len());
     }
     "the guard is in".into()
 }

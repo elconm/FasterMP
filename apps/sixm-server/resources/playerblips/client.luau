@@ -18,7 +18,7 @@ end
 
 register_command("blips", function(_, args: {string})
     if not supported then
-        ui.notify("Player blips need a newer SixM client. Update SixM and rejoin.", 4500)
+        ui.notify("Player blips need a newer FasterMP client. Update FasterMP and rejoin.", 4500)
         return
     end
     local mode = string.lower(args[1] or "")

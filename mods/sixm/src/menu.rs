@@ -983,7 +983,7 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                     .map(|note| json!({"ok":true,"note":note})),
                 "wheel"=>classic(Category::Wheel),
                 "players"=>classic(Category::Players),
-                other=>fluxer_route(m, other).unwrap_or_else(|| Err("Not available in SixM controls.".into())),
+                other=>fluxer_route(m, other).unwrap_or_else(|| Err("Not available in FasterMP controls.".into())),
             };
             crate::nui::reply(crate::directory::OWNER,token,result);
             match route.as_str() {
@@ -1440,6 +1440,12 @@ pub fn tick(m: &Mod) {
                     m.log("menu: NUI directory ready on the game window");
                 }
                 crate::directory::picture(crate::fluxer::view().account.and_then(|_| crate::fluxer::picture()));
+                let rows: Vec<_> = servers
+                    .iter()
+                    .take(DIRECTORY_LIMIT)
+                    .map(|s| (directory_id(s), s.listing.icon.clone()))
+                    .collect();
+                crate::directory::icons(&rows, || browse::site(m));
                 hide(m);
 
                 return;

@@ -75,6 +75,6 @@ fn older_clients_are_quiet_until_the_command_is_requested() {
             .borrow()
             .last()
             .unwrap()
-            .contains("newer SixM client")
+            .contains("newer FasterMP client")
     );
 }

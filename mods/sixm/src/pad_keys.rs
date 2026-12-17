@@ -1,5 +1,5 @@
 //! Keyboard fallback after the runner has seen a pad. Only its output is
-//! mixed; the physical reader and all SixM shortcuts stay upstream.
+//! mixed; the physical reader and all FasterMP shortcuts stay upstream.
 //! No polling OS keys here: key_down is the runner's own snapshot after
 //! its settings menu, before it turns off the keyboard stand-in.
 use larp_mod_api::{Mod, pad};

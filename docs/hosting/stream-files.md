@@ -73,7 +73,7 @@ sees the first until a restart. The game says so in the console.
   section above 64 KB a whole number of 64 KB blocks, at most 128 MB.
 - Every file is pinned by SHA-256 in the catalogue the server sends over its TLS
   session and checked whole before it is used.
-- The cache is in SixM's own data folder, apart from the game's install folder
+- The cache is in FasterMP's own data folder, apart from the game's install folder
   and any source tree. Shared hash cache: 20 GB including working space;
   leave 256 MB free beyond the requested space. It never removes a file the game
   was given.
@@ -81,5 +81,5 @@ sees the first until a restart. The game says so in the console.
   verified fingerprint.
 - It uses the game's own loose-file streaming and changes none of its code, so no
   archive is rebuilt, no key is used and no signature check is changed. If VISE's
-  own `vise-vfs.asi` is in the game, SixM leaves the files to it and says so in
+  own `vise-vfs.asi` is in the game, FasterMP leaves the files to it and says so in
   `sixm-host.log`.

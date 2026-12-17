@@ -1,6 +1,6 @@
 //! Serialize task natives before they acquire a ped's task-manager lock.
 //! A saved watchdog dump shows an engine worker holding the registry while
-//! waiting for a ped manager, and SixM holding that manager while waiting for
+//! waiting for a ped manager, and FasterMP holding that manager while waiting for
 //! the registry. Keep the native lock first, then the registry, then let the
 //! handler acquire entity locks. Do not disable or feed the watchdog here.
 

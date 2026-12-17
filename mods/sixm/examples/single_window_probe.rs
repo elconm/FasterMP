@@ -1,4 +1,4 @@
-//! Exercises the SixM transport used by F7 using an isolated hidden LARP-like host window.
+//! Exercises the FasterMP transport used by F7 using an isolated hidden LARP-like host window.
 #[cfg(windows)]
 mod directory {
     pub const OWNER: &str = "sixm-system-browser";
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let helper = std::path::PathBuf::from(
         std::env::args_os()
             .nth(1)
-            .ok_or("pass the existing SixM helper executable")?,
+            .ok_or("pass the existing FasterMP helper executable")?,
     );
     let expect_composed = std::env::var("SIXM_SINGLE_WINDOW_NUI").as_deref() == Ok("1");
     let class: Vec<u16> = "larp".encode_utf16().chain(Some(0)).collect();
@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DestroyWindow(hwnd);
     }
     println!(
-        "PASS: SixM directory mount, ready, model, visibility, focus, suspend, close; composition={expect_composed}"
+        "PASS: FasterMP directory mount, ready, model, visibility, focus, suspend, close; composition={expect_composed}"
     );
     Ok(())
 }

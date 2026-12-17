@@ -21,7 +21,7 @@ end
 
 local function ready()
     if not ipl or not ipl.remove_configured or not ipl.ready() then
-        log("Requires the updated SixM client in Free Roam on an empty-world server.")
+        log("Requires the updated FasterMP client in Free Roam on an empty-world server.")
         return false
     end
     return true
@@ -58,7 +58,7 @@ local function command(_, args)
         if not number or number < 1 or number > 65536 then
             return log("Invalid nearby IPL number.")
         end
-        if not ipl.nearby_hash then return log("Update SixM to use nearby IPL numbers.") end
+        if not ipl.nearby_hash then return log("Update FasterMP to use nearby IPL numbers.") end
         local resolved = ipl.nearby_hash(number)
         if not resolved then return log("Run iplnear and choose a number from that scan.") end
         key = resolved

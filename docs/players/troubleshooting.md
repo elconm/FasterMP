@@ -1,7 +1,7 @@
-# Troubleshooting SixM
+# Troubleshooting FasterMP
 
 Start with the first thing that goes wrong. **F9** below means the
-SixM console, not chat. A fresh Neo launcher profile uses **Home** for
+FasterMP console, not chat. A fresh Neo launcher profile uses **Home** for
 the browser and **F8** for the console. **Ctrl+Shift+F8** opens the
 recovery console even if you've changed the keys.
 
@@ -14,11 +14,11 @@ recovery console even if you've changed the keys.
    take priority. Close the game before correcting copies.
 2. Check **sixm-host.log** for this launch. `host: DLL loaded` and
    `client found; waiting for the title and TLS patches` are intermediate
-   steps. Look for `host: installed` or a runner that owns SixM
+   steps. Look for `host: installed` or a runner that owns FasterMP
    initialization itself (`existing mod API v4 runner`). Neither proves
    gameplay works. In game, try F9 `update` for a running client build,
    then `menu classic` if the graphical browser won't open.
-3. `host: not installed`? Read the rest of the line. `SixM client missing`
+3. `host: not installed`? Read the rest of the line. `FasterMP client missing`
    or `SIXM_CLIENT_DLL must name an existing absolute sixm.dll path`:
    check the files and configured client path. If the title file isn't
    named, isn't readable or says `not a PE file`, check the selected game
@@ -39,7 +39,7 @@ and server-supplied details vary.
 The browser closes when you select Join, and opens again with the reason
 if the join doesn't get through. If a browser join ends, select Join again
 after checking the cause. If an
-established connection drops, SixM may be trying again already. Check
+established connection drops, FasterMP may be trying again already. Check
 `players` in the console before rejoining. Use `disconnect` to stop retries.
 The server you are in shows Disconnect in the browser instead of Join: it does the same.
 
@@ -72,7 +72,7 @@ The server you are in shows Disconnect in the browser instead of Join: it does t
 | `this server runs an older sixm (protocol …, yours …): it needs updating` | The host needs to update. |
 | `Runs protocol … (yours is …)` or `… speaks protocol …, this game …` | The lower protocol needs updating. Refresh the list after that. |
 | `Your SixM (build …) is older than build …`, sometimes without your build | This can be a warning **or** a refusal. Leave to allow an automatic update or type `update now` in F9, then restart. Verify the loaded build with `update`. |
-| `This server runs SixM build …, yours is …` | The server lets in only its own build. SixM gets that build by itself, shows the download, reloads and joins again: wait about a minute. If it says updates are turned off, turn them on in SixM's settings. If it says to restart the game, restart and join again. See [updates](../UPDATES.md#when-a-server-runs-another-build). |
+| `This server runs SixM build …, yours is …` | The server lets in only its own build. FasterMP gets that build by itself, shows the download, reloads and joins again: wait about a minute. If it says updates are turned off, turn them on in FasterMP's settings. If it says to restart the game, restart and join again. See [updates](../UPDATES.md#when-a-server-runs-another-build). |
 | `Protocol matches` | This checks only the network version, not build policy, invitations or available places. |
 | `That server runs another version of sixm` | Compare the two protocol numbers in the listing or console; the lower one needs updating. |
 | `Select Join first to review the mode switch.`, `no switch to confirm (menu enter first)` | Select the server again and review the reload prompt before confirming. |
@@ -94,7 +94,7 @@ The server you are in shows Disconnect in the browser instead of Join: it does t
 | Message | What to do |
 |---|---|
 | `no answer in 15 s` or `No reply in time` | Confirm the host and port and check your connection. This doesn't prove that a firewall blocked you. |
-| `the server didn't answer: it may be off, or a router isn't letting you through`, `timed out` or `connection lost` | The console line names the server. A server you never got into is tried 3 times, then the game stops (often the last server, joined by itself at start, is gone). Pick a server with players in the list (F8). If none of them answers, your network is the cause: let `larp.exe` or your runner through the firewall (SixM uses UDP) and turn off a VPN. Otherwise ask whether the host is online and check the UDP port (default 30120). |
+| `the server didn't answer: it may be off, or a router isn't letting you through`, `timed out` or `connection lost` | The console line names the server. A server you never got into is tried 3 times, then the game stops (often the last server, joined by itself at start, is gone). Pick a server with players in the list (F8). If none of them answers, your network is the cause: let `larp.exe` or your runner through the firewall (FasterMP uses UDP) and turn off a VPN. Otherwise ask whether the host is online and check the UDP port (default 30120). |
 | `the introducer is not on the server list`, `the introducer didn't answer`, `the introducer: …` or `our own internet address could not be learnt` | The service that helps connect by invitation couldn't complete its part. Retry later or ask for a verified direct address and fingerprint. |
 | `that server isn't running, or isn't open to others` | Check the invite and ask the host about availability and visibility. |
 | `the same player connected again` or `replaced` | Another connection took over this identity. Check for a second running instance. |
@@ -135,7 +135,7 @@ old fixed timing, start the game with the environment variable
 
 Check Windows' default input and output devices. If you have more than
 one microphone, choose the one to talk through under Settings, Voice
-chat, **Input device**. For SixM voice, check
+chat, **Input device**. For FasterMP voice, check
 `voice status` in F9. `This server isn't running the voice resource.`
 means the host must enable it. Otherwise try `voice on`, check levels and
 mutes, stand close together in the same zone, close F9 and other menus,
@@ -155,7 +155,7 @@ Enter, then Esc. Check `bind` or [reset controls](playing.md).
 ## No update
 
 - `updates are off (no-update.txt)`: if you want automatic checks again,
-  close the game and remove that marker from the SixM data folder.
+  close the game and remove that marker from the FasterMP data folder.
 - `no newer build advertised`: compare the running build with the host's
   requirement. For `next manual check in …` or `not checked: …; retry in …`,
   wait for the indicated time. Don't install a download that failed verification.
@@ -165,9 +165,9 @@ Enter, then Esc. Check `bind` or [reset controls](playing.md).
   the folder that holds `sixm.dll` in your antivirus, then `update now`.
 - `build … is installed; restart the game to use it`: restart the game.
 - `build … ready; not installed while the server you play on runs build …`:
-  that server lets in only its own build, so SixM stays on it. It updates
+  that server lets in only its own build, so FasterMP stays on it. It updates
   again when you join a server that takes any build, or with `update now`.
-- `SixM couldn't get build … for this server`: join the server again to
+- `FasterMP couldn't get build … for this server`: join the server again to
   retry. `no release with build … was found` means that release was taken
   down: ask the host to update the server.
 - `build … ready`: disconnect or explicitly request `update now`. If you
@@ -187,7 +187,7 @@ The Windows launcher sets a profile-local data root (Neo defaults to its
 own `Local`) and places `sixm-launcher.log` and `sixm-host.log` in that
 root's `larp\logs`. Check the path printed at launch.
 
-Include your loaded SixM build, host's server build if known, runner and
+Include your loaded FasterMP build, host's server build if known, runner and
 game versions, story/free roam and zone, keyboard or controller, what you
 did, what you expected and what happened instead. Include the exact error,
 time and whether it repeats. For an in-game issue, `/bug` followed by a

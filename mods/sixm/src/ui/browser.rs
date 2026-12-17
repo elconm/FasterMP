@@ -128,7 +128,7 @@ pub enum Action {
     FluxerSignOut,
     /// Play under the Fluxer username.
     FluxerName,
-    /// Open SixM's community on Fluxer in the player's web browser.
+    /// Open FasterMP's community on Fluxer in the player's web browser.
     FluxerCommunity,
     /// Go back to the F8 page from this, the classic browser.
     NewBrowser,

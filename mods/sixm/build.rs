@@ -36,9 +36,9 @@ fn main() {
     if let Some(source) = env::var_os("SIXM_HOST_DLL").map(PathBuf::from) {
         assert!(source.is_absolute(), "SIXM_HOST_DLL must be absolute");
         println!("cargo:rerun-if-changed={}", source.display());
-        let bytes = fs::read(source).expect("read the pinned SixM host");
+        let bytes = fs::read(source).expect("read the pinned FasterMP host");
         assert!(bytes.starts_with(b"MZ") && (4096..=32 * 1024 * 1024).contains(&bytes.len()));
-        fs::write(host, bytes).expect("embed SixM host");
+        fs::write(host, bytes).expect("embed FasterMP host");
     } else {
         assert!(env::var_os("CARGO_FEATURE_NUI_RELEASE").is_none(),
             "release requires SIXM_HOST_DLL pointing to the pinned host");
@@ -65,12 +65,12 @@ fn main() {
     if let Some(source) = env::var_os("SIXM_NUI_HOST_EXE").map(PathBuf::from) {
         assert!(source.is_absolute(), "SIXM_NUI_HOST_EXE must be absolute");
         println!("cargo:rerun-if-changed={}", source.display());
-        let bytes = fs::read(source).expect("read the locally built SixM NUI helper");
+        let bytes = fs::read(source).expect("read the locally built FasterMP NUI helper");
         assert!(
             bytes.starts_with(b"MZ") && bytes.len() > 4096 && bytes.len() <= 16 * 1024 * 1024,
-            "invalid SixM NUI helper image"
+            "invalid FasterMP NUI helper image"
         );
-        fs::write(embedded, bytes).expect("embed SixM NUI helper");
+        fs::write(embedded, bytes).expect("embed FasterMP NUI helper");
     } else {
         assert!(
             env::var_os("CARGO_FEATURE_NUI_RELEASE").is_none(),

@@ -157,7 +157,7 @@ fn game(pid: u32) -> Result<HWND, String> {
     let mut p: (u32, HWND) = (pid, null_mut());
     unsafe { EnumWindows(Some(find_game), &mut p as *mut _ as isize) };
     if p.1.is_null() {
-        Err("No supported SixM game window in the parent process".into())
+        Err("No supported FasterMP game window in the parent process".into())
     } else {
         Ok(p.1)
     }
@@ -245,7 +245,7 @@ const DIRECTORY_PANE: &str = "sixm-system-browser";
 fn reserved(name: &str) -> bool {
     name == CONSOLE_PANE || name == DIRECTORY_PANE
 }
-// Same stock resource names as the SixM controller keymap. Other pages
+// Same stock resource names as the FasterMP controller keymap. Other pages
 // keep their own layout and WebView2's normal monitor-relative scaling.
 // These follow the game's size with a zoom of their own: the zoom of their
 // iframe in the shared stage, or of their view without the stage.
@@ -578,7 +578,7 @@ enum Fault {
     All(String),
 }
 /// One transparent view over the game for every resource page. Its document
-/// is trusted SixM code; each page is an iframe from its own origin.
+/// is trusted FasterMP code; each page is an iframe from its own origin.
 struct Stage {
     view: WebView,
     container: Owned,
@@ -1051,7 +1051,7 @@ fn resize(p: &mut Page, game: HWND, visible: bool) {
     }
 }
 /// Who holds the input now: the focused page, while it is shown, with the
-/// devices it asked for, at its current load, while no SixM menu covers the
+/// devices it asked for, at its current load, while no FasterMP menu covers the
 /// pages and the game's window is in front.
 fn current_hold(
     focus: &str,
@@ -1247,7 +1247,7 @@ pub fn run() -> Result<(), String> {
             break;
         }
         let mut update = false;
-        // Renderer failures: the pages concerned go (SixM loads them again when
+        // Renderer failures: the pages concerned go (FasterMP loads them again when
         // they are next wanted); a lost stage is made again.
         let fault = stage
             .as_ref()

@@ -105,11 +105,11 @@ struct Args {
     bind: String,
     #[arg(long, default_value_t = 64)]
     max_players: usize,
-    /// Let in only games on this server's own SixM build; a game on another
+    /// Let in only games on this server's own FasterMP build; a game on another
     /// build changes to it by itself. On unless --min-build is given.
     #[arg(long)]
     same_build: Option<bool>,
-    /// Oldest SixM build welcome without a warning (0 disables the build check).
+    /// Oldest FasterMP build welcome without a warning (0 disables the build check).
     #[arg(long, default_value_t = larp_net::BUILD)]
     min_build: u32,
     /// What to do when the build is older or not reported.
@@ -461,7 +461,7 @@ fn main() {
     };
     let config_path = std::path::PathBuf::from(&args.config);
     if args.version {
-        println!("SixM server: build {}, protocol {}, commit {}",
+        println!("FasterMP server: build {}, protocol {}, commit {}",
             larp_net::BUILD, larp_net::proto::VERSION, env!("SIXM_SERVER_COMMIT"));
         return;
     }
@@ -1292,7 +1292,7 @@ fn serve(
         restart::started();
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
         if builds.same {
-            println!("{} builds: same_build=true: only SixM build {} gets in, a game on another build changes to it by itself", stamp(), larp_net::BUILD);
+            println!("{} builds: same_build=true: only FasterMP build {} gets in, a game on another build changes to it by itself", stamp(), larp_net::BUILD);
         } else {
             println!("{} builds: same_build=false min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         }

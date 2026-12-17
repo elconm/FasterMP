@@ -187,7 +187,7 @@ pub(crate) fn update(m: &Mod, parts: Parts) {
 /// Whether the game's own HUD shows: the one its D-pad down (or the key a
 /// keyboard runner sends as it) toggles, and that hides itself about 11 s
 /// later. `None` where it can't be read: the hook is not in on this title
-/// build, or the game has not made that HUD yet since SixM loaded.
+/// build, or the game has not made that HUD yet since FasterMP loaded.
 pub(crate) fn hud_visible() -> Option<bool> {
     story_widgets::hud_visible()
 }
@@ -285,7 +285,7 @@ mod story_widgets {
         code.extend([0x48, 0xf7, 0x02, FEEDS_ON as u8, 0, 0, 0, 0x0f, 0x84]); // test [rdx]; jz tabs
         let no_feeds = code.len();
         code.extend([0; 4]);
-        // Compare only the native widget name. SixM NUI has a separate renderer.
+        // Compare only the native widget name. FasterMP NUI has a separate renderer.
         code.extend([0x8b, 0x81, 0x34, 1, 0, 0]);
         for name in FEEDS {
             code.push(0x3d);

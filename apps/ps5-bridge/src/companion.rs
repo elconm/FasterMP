@@ -185,7 +185,7 @@ fn serve(c: TcpStream, page: &Shared, tok: &str) -> std::io::Result<()> {
 
 const PAGE: &str = r##"<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SixM PS5 companion</title>
+<title>FasterMP PS5 companion</title>
 <style>
 body{font:15px system-ui,sans-serif;background:#111;color:#ddd;margin:0;padding:10px}
 h2{font-size:14px;margin:14px 0 6px;color:#9cf;text-transform:uppercase;letter-spacing:.05em}

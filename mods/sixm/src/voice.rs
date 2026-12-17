@@ -907,7 +907,7 @@ fn save_preferences(data: &Path, p: Preferences) -> io::Result<()> {
 
 pub fn start(m: &Mod) {
     let p = load_preferences(&m.data_dir()).unwrap_or_else(|err| {
-        m.log(&format!("SixM voice: could not read preference; starting disabled: {err}"));
+        m.log(&format!("FasterMP voice: could not read preference; starting disabled: {err}"));
         Preferences { enabled:false, ..Preferences::default() }
     });
     apply(p);
@@ -1019,7 +1019,7 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
             Err(_) => {
                 ENABLED.store(false, Ordering::Release);
                 RADIO_OPEN.store(false, Ordering::Release);
-                m.log("SixM voice: no audio worker available");
+                m.log("FasterMP voice: no audio worker available");
                 return 2;
             }
         }

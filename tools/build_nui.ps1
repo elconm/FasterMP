@@ -1,4 +1,4 @@
-# Build the SixM server and the client DLL with its matching NUI host embedded.
+# Build the FasterMP server and the client DLL with its matching NUI host embedded.
 [CmdletBinding()]
 param([switch]$Offline, [switch]$DebugBuild)
 $ErrorActionPreference = 'Stop'
@@ -19,12 +19,12 @@ try {
     if ($LASTEXITCODE) { throw "Free-roam mod build failed ($LASTEXITCODE)" }
     $env:SIXM_FREEMODE_DLL = (Resolve-Path -LiteralPath (Join-Path $target "$profile/larp_freemode.dll")).Path
     & cargo @cargoArgs -p sixm -p sixm-server --features sixm/nui-release
-    if ($LASTEXITCODE) { throw "SixM build failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE) { throw "FasterMP build failed ($LASTEXITCODE)" }
     $dll = Get-Item -LiteralPath (Join-Path $target "$profile/sixm.dll")
     & python (Join-Path $root 'tools/verify_client_host.py') $dll.FullName $env:SIXM_HOST_DLL (Join-Path $root 'apps/sixm-launcher/host.sha256')
     if ($LASTEXITCODE) { throw 'Client helper verification failed.' }
     if ($dll.Length -le (Get-Item -LiteralPath $env:SIXM_NUI_HOST_EXE).Length) {
-        throw 'SixM DLL does not contain the NUI helper'
+        throw 'FasterMP DLL does not contain the NUI helper'
     }
     "NUI-enabled client: $($dll.FullName)"
 } finally {

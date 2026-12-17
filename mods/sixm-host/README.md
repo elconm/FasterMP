@@ -1,12 +1,12 @@
-# SixM host bridge for Larp ports
+# FasterMP host bridge for Larp ports
 
 This is a separate DLL for Neo's existing mod loader. It does not modify or
-recompile Neo. Its runtime supplies the full SixM mod API v4, invokes
+recompile Neo. Its runtime supplies the full FasterMP mod API v4, invokes
 `larp_mod_main`, schedules script ticks and native calls, polls host input,
-and supports typed text and native fallback panels. SixM's own embedded NUI
+and supports typed text and native fallback panels. FasterMP's own embedded NUI
 helper continues to render the browser menus.
 
-The standard SixM launcher now bundles this host for Larp-derived Windows
+The standard FasterMP launcher now bundles this host for Larp-derived Windows
 ports with native DLL loading. It sets `SIXM_CLIENT_DLL` to the installed
 client's absolute path and `SIXM_HOST_LOG` to its startup log. Manual installs
 can keep both DLLs together. A complete existing mod API v4 host takes
@@ -16,9 +16,9 @@ worker after inspecting exports. Unsupported title hashes are rejected
 before title hooks are installed. Ports with a different image/TLS loader
 or no DLL loader need additional integration; arbitrary ports are not verified.
 
-Neo Test 5's loader calls `LoadLibraryW`; it does not implement SixM's API.
-Loading `sixm.dll` alone therefore does not initialize SixM. Install the bridge
-in the top-level mods folder and SixM in its nested folder:
+Neo Test 5's loader calls `LoadLibraryW`; it does not implement FasterMP's API.
+Loading `sixm.dll` alone therefore does not initialize FasterMP. Install the bridge
+in the top-level mods folder and FasterMP in its nested folder:
 
 ```text
 LarpNeo/
@@ -54,11 +54,11 @@ cargo build --offline --release -p sixm-host
 Run `tools/Install-NeoBridge.ps1` with `-NeoRoot`, `-SixmDll`, and `-LarpProfile`
 (the existing regular launcher's JSON profile). It copies save data only when
 Neo has none, sets up a separate mod configuration and cache, and adds
-`Play SixM Neo.cmd`. It does not replace the regular launcher's profile.
+`Play FasterMP Neo.cmd`. It does not replace the regular launcher's profile.
 
-The isolated Neo profile uses **Home** for the SixM browser, **F8** for the
+The isolated Neo profile uses **Home** for the FasterMP browser, **F8** for the
 console and **F3** for the spawn menu. Neo keeps F7 for first-person view.
-The original title, executable and existing SixM warm cache stay unchanged.
+The original title, executable and existing FasterMP warm cache stay unchanged.
 Neo's first shader cache build can be lengthy; regular Larp shader/image caches
 are not reused because Neo Test 5 explicitly uses different keys and formats.
 
@@ -68,7 +68,7 @@ accepts host commands, for example `test1 mod sixm nui status`, on the game
 thread once the bridge is ready. Do not claim working NUI from a successful
 build alone: verify the browser menu in a real Neo session.
 
-`host: installed` now requires SixM's entry point to have registered script
+`host: installed` now requires FasterMP's entry point to have registered script
 ticks. Unsupported titles, native discovery failures, script-hook failures and
 client initialization failures propagate to `host: not installed` instead of
 producing a misleading success message.

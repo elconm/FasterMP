@@ -359,7 +359,7 @@
 | 9FBD092A5F0B2ED2 |  | slots `v i` -> `-` |  | title+0x3c14b60 |
 | 1490BD4CB4A1F498 |  | slots `q q q ? q q i i i` -> `-` |  | title+0x3c14bc0 |
 | AC03F3022BA44764 | _SET_ENTITY_ROTATION_PARALLEL_TO_LINE | void _SET_ENTITY_ROTATION_PARALLEL_TO_LINE(Entity p0, Vector3 p1, Vector3 p2, bool p3) | db | title+0x3c14c80 |
-| 0121BBE16337CEB2 | SET_ENTITY_ROTATION | void SET_ENTITY_ROTATION(Entity entity, Vector3 rotation, int rotationOrder, bool p5) | ours | title+0x3C14D00. Radians, like GET_ENTITY_ROTATION; the vector takes two slots. sixm's world::set_rotation takes degrees and converts. |
+| 0121BBE16337CEB2 | SET_ENTITY_ROTATION | void SET_ENTITY_ROTATION(Entity entity, Vector3 rotation, int rotationOrder, bool p5) | ours | title+0x3C14D00. Radians, like GET_ENTITY_ROTATION; the vector takes two slots. FasterMP's world::set_rotation takes degrees and converts. |
 | 09FD360B8BF34B0C | SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION | void SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION(Entity p0, bool p1) | db | title+0x3c14d70 |
 | 3301ED661ADF9363 |  | slots `v i` -> `-` |  | title+0x3c14dd0 |
 | 734164F8B4BC9453 | _SET_ENTITY_THREAT_TIER | void _SET_ENTITY_THREAT_TIER(Entity p0, int p1, int p2) | db | title+0x3c14e30 |

@@ -280,7 +280,7 @@ window.addEventListener('message',({data})=>{
                         &mut input,
                         &json!({
                             "op":"msg", "name":"nui_demo", "data":{
-                                "payload":"hello from SixM","width":client.right,"height":client.bottom
+                                "payload":"hello from FasterMP","width":client.right,"height":client.bottom
                             }
                         }),
                         wire::MAX_FRAME,
@@ -288,7 +288,7 @@ window.addEventListener('message',({data})=>{
                     .unwrap();
                 }
                 (Some("call"), Some("echo")) => {
-                    assert_eq!(event["data"]["payload"], "hello from SixM");
+                    assert_eq!(event["data"]["payload"], "hello from FasterMP");
                     assert_eq!(event["data"]["hit"], true);
                     echo = true;
                     wire::write_frame(&mut input, &json!({

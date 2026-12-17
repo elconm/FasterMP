@@ -20,5 +20,5 @@ fn main() {
         // Unit tests and development builds do not require a binary checkout.
         Vec::new()
     };
-    fs::write(output, bytes).expect("stage embedded SixM host");
+    fs::write(output, bytes).expect("stage embedded FasterMP host");
 }

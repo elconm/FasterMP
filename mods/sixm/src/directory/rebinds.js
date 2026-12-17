@@ -160,7 +160,7 @@ async function assign(row,field,value){
   if(reply){showTalk();text(reply.note||'Saved.');}
 }
 function takeRows(reply){for(const now of reply.rows||[]){const r=draft.find(x=>x.id===now.id);if(r){r.key=now.key;r.pad=now.pad;r.wheel=now.wheel;}}}
-// Waits for a press on a wheel or joystick for `row`: SixM hears it, binds
+// Waits for a press on a wheel or joystick for `row`: FasterMP hears it, binds
 // and saves it, and is asked every so often whether it has.
 async function wheelListen(row){
   listen(null);
@@ -197,7 +197,7 @@ async function request(route,data={}){
     if(same!==epoch||!model)return false;
     if(!reply?.ok){text(reply?.error||'Could not apply changes.');return false;}
     return reply;
-  }catch(_){if(same===epoch)text('Could not reach SixM. Try again.');return false;}
+  }catch(_){if(same===epoch)text('Could not reach FasterMP. Try again.');return false;}
   finally{if(same===epoch){pending=false;buttons();}}
 }
 $('bindReset').onclick=async()=>{

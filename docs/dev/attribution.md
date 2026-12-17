@@ -1,6 +1,6 @@
 # Third-party notices
 
-SixM's workspace specifies GPL-3.0-or-later. Read the [project licence](../../LICENSE).
+FasterMP's workspace specifies GPL-3.0-or-later. Read the [project licence](../../LICENSE).
 
 - The wanted level and police targeting calls were checked against the local LAW
   catalog and [Kerosene's wanted level research](https://kerosene.gg/research/player/wanted-level/).
@@ -16,8 +16,8 @@ SixM's workspace specifies GPL-3.0-or-later. Read the [project licence](../../LI
 - The empty-world cash, bank, stamina and focus layouts follow [KeepMyHUD v1.0.1](https://github.com/neocromicon/KeepMyHUD/releases/tag/v1.0.1) by neocromicon, under the [MIT licence](../../mods/sixm/KEEPMYHUD-LICENSE).
 - Taking a character's clothes off by category for `skin.outfit` with `replace` ([outfit strip module](../../mods/sixm/src/outfit_strip.rs)) follows [Kerosene](https://github.com/ACDevkit/Kerosene)'s MetaPed research (`src/metaped.cpp`), by ACDevkit and the Kerosene contributors, under the [MIT licence](../../mods/sixm/KEROSENE-LICENSE): the game's removal-by-category routine, its first bytes and flags, VODKA's detour over its entry, where a piece's category is kept, and which categories are clothes and which are the body.
 - Browser UI ships jQuery 3.6.0 with its MIT notice in the [bundled source](../../crates/sixm-nui-host/src/jquery-3.6.0.min.js).
-- Some of SixM is ported from [GotTwoApples](https://github.com/TideOPL/GotTwoApples) by TideOPL (GPL-3.0-or-later): among it the Docker files, the server list's limits, how the interface finds the presents and the command queue of a game already running, the brightness it draws at on HDR back buffers, and keeping key messages from the game's window procedure while SixM holds the input. Such code names its source in its file's header, including the [Dockerfile](../../apps/sixm-server/docker/Dockerfile), [overlay crate](../../crates/sixm-egui) and [game input module](../../mods/sixm/src/game_input.rs). Preserve those notices when distributing changes.
-- The [overlay crate](../../crates/sixm-egui) uses egui; its dependency and font licences are separate from SixM's licence.
+- Some of FasterMP is ported from [GotTwoApples](https://github.com/TideOPL/GotTwoApples) by TideOPL (GPL-3.0-or-later): among it the Docker files, the server list's limits, how the interface finds the presents and the command queue of a game already running, the brightness it draws at on HDR back buffers, and keeping key messages from the game's window procedure while FasterMP holds the input. Such code names its source in its file's header, including the [Dockerfile](../../apps/sixm-server/docker/Dockerfile), [overlay crate](../../crates/sixm-egui) and [game input module](../../mods/sixm/src/game_input.rs). Preserve those notices when distributing changes.
+- The [overlay crate](../../crates/sixm-egui) uses egui; its dependency and font licences are separate from FasterMP's licence.
 
 ### Embedded server storage
 rusqlite 0.43.0 and libsqlite3-sys 0.40.0 (MIT); SQLite 3.54.1 (public domain).

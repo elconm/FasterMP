@@ -27,5 +27,5 @@ register_command("nuidemo", function()
     SetNuiFocusKeepInput(false)
     SetNuiFocus(true, true)
     opened = true
-    SendNUIMessage({ action = "open", status = "Connected to the SixM resource." })
-end, { help = "Open or close the SixM browser UI demo." })
+    SendNUIMessage({ action = "open", status = "Connected to the FasterMP resource." })
+end, { help = "Open or close the FasterMP browser UI demo." })

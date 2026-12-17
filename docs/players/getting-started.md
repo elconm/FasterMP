@@ -1,7 +1,7 @@
-# Join your first SixM server
+# Join your first FasterMP server
 
 You need a PC running Windows, or Linux through Proton, an installed game
-and a compatible Larp runner with native DLL mods enabled. SixM includes
+and a compatible Larp runner with native DLL mods enabled. FasterMP includes
 neither the game nor Larp.
 A runner that can load a DLL may still lack the features needed to play.
 Check the [install notes](../../mods/sixm/INSTALL.txt) for runner limits.
@@ -32,9 +32,9 @@ Close the game and runner. Use the release download from the
 ## Get in
 
 1. Once in game, press **F8** if the server browser hasn't opened.
-   **F9** is the SixM console. New launcher profiles on Neo use **Home**
+   **F9** is the FasterMP console. New launcher profiles on Neo use **Home**
    for the browser and **F8** for the console. Existing bindings can differ.
-   To confirm SixM is running, open its console and enter `update`. You
+   To confirm FasterMP is running, open its console and enter `update`. You
    should get a build number and status. Close the console.
 2. If asked, choose a character name. Use 3–16 English letters or digits;
    single spaces, underscores and hyphens are fine inside. Start and end
@@ -43,9 +43,9 @@ Close the game and runner. Use the release download from the
 3. Pick the same server **and mode** as your friends. Choose **Join**
    or select a row and press Enter. If asked to switch modes, finish or
    save anything important before confirming: switching reloads your last
-   save. Follow the prompt; restart if SixM says it couldn't switch.
+   save. Follow the prompt; restart if FasterMP says it couldn't switch.
 4. Wait for the connection message. Press **T**, type `/players` and
-   press Enter. No chat? Try `players` in the SixM console. The two lists
+   press Enter. No chat? Try `players` in the FasterMP console. The two lists
    can differ: the console shows the players your client can see.
 
 **The browser.** F8 opens on the server you played last, under
@@ -58,7 +58,7 @@ reads **Join with Fluxer**. **Switch to Classic view**, at the bottom of
 Settings › General, opens the browser from before. It stays your choice
 until you pick **New browser** in it.
 
-**Got an invite instead?** In the SixM console enter `connect` followed by
+**Got an invite instead?** In the FasterMP console enter `connect` followed by
 a space and the code. For a private address, ask the host for both address
 and certificate fingerprint. In **Direct connect**, enter a host and port
 (format: `example.com:30120`) and that fingerprint. Or use `join` followed
@@ -73,8 +73,8 @@ the address, or use its address in your home network instead.
 
 ## Joining from a launcher
 
-A launcher can ask SixM to choose one public listing on the next start.
-Only do this after the player selects Join. In SixM's mod data folder,
+A launcher can ask FasterMP to choose one public listing on the next start.
+Only do this after the player selects Join. In FasterMP's mod data folder,
 write `launch-join.txt` atomically before starting the game. Set
 `SIXM_LAUNCH_JOIN=1` for that game process only. Leave it unset for normal
 starts. Older builds ignore the request.
@@ -85,11 +85,11 @@ Copy the address and certificate fingerprint from the same directory entry.
 Use `free` for a name ending in ` (free roam)`, `story` for ` (story mode)`,
 and `any` only for an entry without either suffix. Suffixes ignore ASCII case. It is not a wildcard.
 
-SixM consumes the file at load. A reload into an existing connection takes
+FasterMP consumes the file at load. A reload into an existing connection takes
 priority. A missing, invalid or expired request (over 15 minutes old)
 doesn't fall back to another remembered server on initial load. After a valid
 request is consumed, later reloads in the same process without a new request
-honor the usual autojoin setting. A new player confirms a name in SixM before
+honor the usual autojoin setting. A new player confirms a name in FasterMP before
 joining the selected row. The normal startup browser
 must be enabled. It checks a fresh list for exactly one match and uses the
 usual Join action. The game may still ask for a mode switch, name or sign-in.
@@ -106,7 +106,7 @@ Check `/players` in chat and `story` in the console. Use `story off` for free
 roam or `story on` for story, then check the connection again. Changing
 zones is not a way to change game mode.
 
-SixM normally tries the last server again at startup. `autojoin off`
+FasterMP normally tries the last server again at startup. `autojoin off`
 disables that; `disconnect` leaves and forgets the server. Both are
 console commands.
 
@@ -116,7 +116,7 @@ The `p11` on the ZIP means network protocol 11. Both ends must agree.
 The **build** is a separate number; a host can warn about or refuse an
 older build even on the same protocol.
 
-SixM checks for a newer signed client at load and periodically. Automatic
+FasterMP checks for a newer signed client at load and periodically. Automatic
 installation waits while connected. Leave the server, then use `update` to
 read the status. `update check` requests a check; `update now` explicitly
 asks to apply a verified update, even during play. Allow the runner to

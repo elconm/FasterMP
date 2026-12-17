@@ -2,7 +2,7 @@
 
 # Vehicle paint sync investigation
 
-SixM's current movement packet carries the vehicle model, not its cosmetic state.
+FasterMP's current movement packet carries the vehicle model, not its cosmetic state.
 A fresh copy can therefore use its own factory paint. This does not involve ped
 outfits.
 
@@ -31,7 +31,7 @@ paint item, but an empty slot reports no item, not the colour on the body.
 
 On the same title binary, +0x035E16B0 is an interior branch, not a callable
 function. It is gated by flags read from the caller's descriptor, reads shared
-context rather than taking a SixM vehicle GUID, looks up catalog slot/trait
+context rather than taking a FasterMP vehicle GUID, looks up catalog slot/trait
 data, and writes another record. This path does not demonstrate a general
 rendered-paint getter. Do not invoke the branch or use the catalog fallback as
 the factory colour.

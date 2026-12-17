@@ -49,6 +49,19 @@ pub fn release(owner: &str) {
     }
 }
 
+/// `g` is free again as far as another part of sixm is concerned (`ped.hide`
+/// let go of it). Whether noclip has it: then it stays as noclip wants it, and
+/// goes back free, not as it was when noclip took it.
+pub(crate) fn let_go_later(g: Guid) -> bool {
+    free_after(&mut STATE.lock().unwrap_or_else(PoisonError::into_inner).held, g)
+}
+
+fn free_after(held: &mut Option<Held>, g: Guid) -> bool {
+    let Some(h) = held.as_mut().filter(|h| h.body == g) else { return false };
+    (h.frozen, h.collision) = (false, true);
+    true
+}
+
 /// The mod is going, with no tick to come: the body is put back now.
 pub fn stop(m: &Mod) {
     let mut s = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -171,6 +184,18 @@ mod tests {
     use larp_mod_api::Guid;
 
     use super::{Want, axes, on, pick, release, set};
+
+    #[test]
+    fn a_body_let_go_meanwhile_is_put_back_free() {
+        let (me, car) = (Guid { low: 1, high: 1 }, Guid { low: 2, high: 1 });
+        // Taken while it was hidden: held still, nothing runs into it.
+        let mut held = Some(super::Held { body: me, frozen: true, collision: false });
+        assert!(!super::free_after(&mut held, car), "another body is not noclip's");
+        assert!(held.is_some_and(|h| h.frozen && !h.collision));
+        assert!(super::free_after(&mut held, me));
+        assert!(held.is_some_and(|h| !h.frozen && h.collision));
+        assert!(!super::free_after(&mut None, me));
+    }
 
     #[test]
     fn noclip_holds_only_what_it_is_sure_of() {

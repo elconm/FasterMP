@@ -9,7 +9,7 @@
 //!
 //! Every RVA below is gated by [`crate::pool::title`] and a 16-byte entry-code
 //! check via [`crate::pool::matches_code`] against the 1.0.2.1 title image. On
-//! any other build [`available`] returns `false` and SixM falls back cleanly to
+//! any other build [`available`] returns `false` and FasterMP falls back cleanly to
 //! its legacy `SET_VEHICLE_STEER_BIAS` / `SET_VEHICLE_HANDBRAKE` path.
 //!
 //! - **High confidence** (statically verified on 1.0.2.1 and live-tested in
@@ -27,10 +27,10 @@
 //!   (`class_byte <= 6`) must classify as [`VehicleClass::Road`] or
 //!   [`VehicleClass::Bike`]. Aircraft, boats, bicycles, trains and unreadable
 //!   entities never receive `carinput` writes or the 60-frame enable fallback.
-//! - **Medium confidence (check in game on SixM copies):** physics response on
-//!   a copy whose engine/driver state is managed by SixM's `steer_vehicle` loop
+//! - **Medium confidence (check in game on FasterMP copies):** physics response on
+//!   a copy whose engine/driver state is managed by FasterMP's `steer_vehicle` loop
 //!   (confirmed live in GotTwoApples; verify wheels, steering wheel, revs,
-//!   brake/reverse lights, bike lean, and release behavior in SixM).
+//!   brake/reverse lights, bike lean, and release behavior in FasterMP).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};

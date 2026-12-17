@@ -28,7 +28,7 @@ local function step(key)
     if not pending then ui.notify(result) end
 end
 net.on("weapons:apply", function(key)
-    if type(weapon_step) ~= "function" then ui.notify("Update SixM to use equipment.") return end
+    if type(weapon_step) ~= "function" then ui.notify("Update FasterMP to use equipment.") return end
     if pending then
         ui.notify("Still waiting for your last choice. Try again when it finishes.")
         return
@@ -39,7 +39,7 @@ on("tick", function() if pending then step(nil) end end)
 -- The server takes a weapon back. weapon.remove only touches this player.
 net.on("weapons:remove", function(hash)
     if type(hash) ~= "string" or #hash > 8 or not hash:match("^%x+$") then return end
-    local ok, why = false, "update SixM"
+    local ok, why = false, "update FasterMP"
     if type(weapon) == "table" and type(weapon.remove) == "function" then
         local called, result, reason = pcall(weapon.remove, hash)
         if called then ok, why = result == true, reason else why = "the game would not take it" end

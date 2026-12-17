@@ -2,7 +2,7 @@
 
 A native mod is a DLL that runs inside the game. It can call the game's own
 functions, called **natives**: make cars, mark the map, change the weather,
-read anything about a person or a car. SixM itself is one.
+read anything about a person or a car. FasterMP itself is one.
 
 **Read this first.**
 - A server can't send one. Each player puts the DLL in their own mods folder.
@@ -11,7 +11,7 @@ read anything about a person or a car. SixM itself is one.
   you trust, and show your source when you share yours.
 - A wrong native argument can crash the game. That is normal while you try
   things: start it again.
-- SixM doesn't know what your mod makes. A car you create is in your game only;
+- FasterMP doesn't know what your mod makes. A car you create is in your game only;
   for one that everyone sees, use `spawn_car` in a resource.
 
 ## Build the example
@@ -32,9 +32,9 @@ Copy `target/release/example_native_mod.dll` into your Larp mods folder, beside
 
 **Runners without a native-mod loader of their own** (VODKA, for one) start only
 `sixm.dll` from the mods folder. Put your mod in a folder called `sixm-mods` beside
-`sixm.dll` instead (`mods\sixm-mods\example_native_mod.dll`): SixM loads every DLL
+`sixm.dll` instead (`mods\sixm-mods\example_native_mod.dll`): FasterMP loads every DLL
 there after itself, and reloads one when you copy a new build over it. A mod in
-`sixm-mods` is loaded by SixM under any runner, so keep each mod in one place only.
+`sixm-mods` is loaded by FasterMP under any runner, so keep each mod in one place only.
 
 **You don't have to restart the game after a change.** Build again, copy the
 DLL over the old one, and Larp loads the new one within a second or so.
@@ -89,7 +89,7 @@ This build of the game has 6,817. Where to look:
 |---|---|
 | [**TESTED.md**](../../crates/larp-mod-api/natives/reference/TESTED.md) | the ones we have used in the game, with what they really do. Start here |
 | [The reference](../../crates/larp-mod-api/natives/reference/README.md) | all of them, by kind. `ours`: we looked at it. `db`: the community's name and arguments, not checked here. `stub`: does nothing in this build |
-| [`world.rs`](../../mods/sixm/src/world.rs) | how SixM calls the harder ones |
+| [`world.rs`](../../mods/sixm/src/world.rs) | how FasterMP calls the harder ones |
 
 There are three ways to call one:
 

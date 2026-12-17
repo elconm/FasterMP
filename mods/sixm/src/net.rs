@@ -39,16 +39,16 @@ fn refusal_text(reason: &str) -> &str {
         "Character name registry unavailable. Try again later." => "Name service down. Tell the host and try later.",
         r if r.starts_with("Banned: ") => "Banned. Check the console and contact the host.",
         r if r.starts_with("your sixm is older than this server's (protocol ") =>
-            "Old client. Update SixM and restart the game.",
+            "Old client. Update FasterMP and restart the game.",
         r if r.starts_with("this server runs an older sixm (protocol ") =>
-            "Old server. Ask the host to update SixM.",
+            "Old server. Ask the host to update FasterMP.",
         r if (r.starts_with("Your SixM (build ") && r.contains(" is older than build "))
             || r.starts_with("Your SixM is older than build ") =>
-            "Build check failed. Update SixM and restart.",
+            "Build check failed. Update FasterMP and restart.",
         r if r.starts_with("protocol: refusing ") =>
             "Join data too large. Tell the host the sizes.",
         r if larp_net::same_build::wanted(r).is_some() =>
-            "Server runs another SixM build. See the console.",
+            "Server on another FasterMP build. See console.",
         _ => reason,
     }
 }
@@ -93,8 +93,8 @@ fn join_help_fits_the_browser_and_preserves_name_setup() {
         ("Your SixM (build 1) is older than build 2.", "Update"),
         ("Your SixM is older than build 2.", "Update"),
         ("protocol: refusing welcome: 10 bytes (limit 9)", "sizes"),
-        (larp_net::same_build::refusal(193, Some(195)).as_str(), "another SixM build"),
-        (larp_net::same_build::refusal(195, None).as_str(), "another SixM build"),
+        (larp_net::same_build::refusal(193, Some(195)).as_str(), "another FasterMP build"),
+        (larp_net::same_build::refusal(195, None).as_str(), "another FasterMP build"),
     ] {
         let hint = refusal_text(reason);
         assert!(hint.len() <= 50 && hint.contains(action), "{hint}");
@@ -158,7 +158,7 @@ impl JoinProgress {
             return None;
         }
         *next = reached;
-        Some(format!("SixM: {label} for {} seconds so far", seconds[reached - 1]))
+        Some(format!("FasterMP: {label} for {} seconds so far", seconds[reached - 1]))
     }
 }
 
@@ -174,13 +174,13 @@ fn join_feedback_uses_elapsed_events_only() {
     // A direct switch while the first toast is visible starts a new clock.
     progress = Admission(at(7), false, 0);
     assert_eq!(progress.milestone(at(9)), None);
-    assert_eq!(toast, "SixM: Tried to join for 5 seconds so far");
-    assert_eq!(progress.milestone(at(42)).unwrap(), "SixM: Tried to join for 29 seconds so far");
+    assert_eq!(toast, "FasterMP: Tried to join for 5 seconds so far");
+    assert_eq!(progress.milestone(at(42)).unwrap(), "FasterMP: Tried to join for 29 seconds so far");
     assert_eq!(progress.milestone(at(43)), None);
     progress = Backoff(at(44), 0);
     assert_eq!(progress.milestone(at(54)), None);
-    assert_eq!(progress.milestone(at(55)).unwrap(), "SixM: Waited to reconnect for 11 seconds so far");
-    assert_eq!(progress.milestone(at(67)).unwrap(), "SixM: Waited to reconnect for 23 seconds so far");
+    assert_eq!(progress.milestone(at(55)).unwrap(), "FasterMP: Waited to reconnect for 11 seconds so far");
+    assert_eq!(progress.milestone(at(67)).unwrap(), "FasterMP: Waited to reconnect for 23 seconds so far");
     progress = Admission(at(74), true, 0);
     let retry = progress.milestone(at(79)).unwrap();
     // Admission, refusal and cancel all end feedback, even before expiry.
@@ -192,7 +192,7 @@ fn join_feedback_uses_elapsed_events_only() {
     }
     progress.cancel();
     assert_eq!(progress.milestone(at(80)), None);
-    assert_eq!(retry, "SixM: Tried to reconnect for 5 seconds so far");
+    assert_eq!(retry, "FasterMP: Tried to reconnect for 5 seconds so far");
     assert_eq!(progress.milestone(at(200)), None);
 }
 
@@ -283,7 +283,7 @@ fn a_server_never_reached_is_given_up_after_three_tries() {
 fn give_up_text(addr: &str) -> String {
     format!("{addr} didn't answer {GIVE_UP_AFTER} tries in a row, so the game stopped trying. \
              Pick a server with players in the server list (F8). If none of them answers either, \
-             let the game (larp.exe or your runner) through your firewall: SixM uses UDP.")
+             let the game (larp.exe or your runner) through your firewall: FasterMP uses UDP.")
 }
 
 #[test]
@@ -1344,6 +1344,16 @@ pub fn tick(m: &Mod) {
                 crate::npcs::set_traffic(on);
                 m.log(&format!("npcs: traffic sharing {}", if on { "on" } else { "off" }));
             }
+            // The traffic-cleanup resource: drivers of ours stuck where no
+            // player is. Only our own, a few at a time (npcs::clear_stuck).
+            if let Event::Script { name, args } = &e
+                && name == "sixm:traffic_clear"
+            {
+                let ids: Vec<u32> = args.first().and_then(|v| v.as_array()).into_iter().flatten()
+                    .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).take(32).collect();
+                let gone = crate::npcs::clear_stuck(m, client, &ids);
+                m.log(&format!("npcs: traffic cleanup asked for {} stuck, {gone} taken away", ids.len()));
+            }
             // The server says whether the player is on a radio channel: only then does the Radio key do anything.
             if let Event::Script { name, args } = &e
                 && name == "sixm:voice:radio"
@@ -1403,7 +1413,7 @@ pub fn tick(m: &Mod) {
             }
             match &e {
                 Event::Refused(reason) => {
-                    // A server that lets in only its own build: SixM changes
+                    // A server that lets in only its own build: FasterMP changes
                     // to it and says so itself.
                     let server = n.server.as_ref().map(|addr| match &n.pin {
                         Some(pin) => format!("{addr} {pin}"),
@@ -1414,7 +1424,7 @@ pub fn tick(m: &Mod) {
                     } else {
                         let hint = refusal_text(reason);
                         crate::menu::refused(hint);
-                        crate::ui::notify(&m, &format!("SixM: refused: {hint}"), 5000);
+                        crate::ui::notify(&m, &format!("FasterMP: refused: {hint}"), 5000);
                     }
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Warn);
                 }
@@ -1498,13 +1508,13 @@ pub fn tick(m: &Mod) {
             let text = give_up_text(&addr);
             console::line_from(m, "net", &text, larp_mod_api::Tone::Warn);
             m.log(&format!("net: stopped trying {addr}: never got in after {GIVE_UP_AFTER} tries"));
-            crate::ui::notify(&m, &format!("SixM: {addr} didn't answer. Pick a server in the list (F8)."), 8000);
+            crate::ui::notify(&m, &format!("FasterMP: {addr} didn't answer. Pick a server in the list (F8)."), 8000);
         } else if hopeless || n.server.is_none() {
             n.progress.cancel();
             n.server = None;
-            crate::ui::notify(&m, &format!("SixM: {}", drop_text(&why)), 5000);
+            crate::ui::notify(&m, &format!("FasterMP: {}", drop_text(&why)), 5000);
         } else {
-            crate::ui::notify(&m, &format!("SixM: {} Check players in the console before rejoining.", drop_text(&why)), 5000);
+            crate::ui::notify(&m, &format!("FasterMP: {} Check players in the console before rejoining.", drop_text(&why)), 5000);
             let now = Instant::now();
             n.progress = JoinProgress::Backoff(now, 0);
             n.retry = Some((now + wait, wait));

@@ -1,6 +1,6 @@
-# What SixM shares
+# What FasterMP shares
 
-**Before joining**, you can open the SixM console (normally F9), type
+**Before joining**, you can open the FasterMP console (normally F9), type
 `reports off` and press Enter. Type `reports` to verify the setting.
 Ordinary crash reporting starts **on**. Additional fatal metadata starts
 **off**. A report can go to the **next server you join**, even if the
@@ -42,7 +42,7 @@ Outside gameplay, browsing can query a list service and your local network.
 Joining can use an introduction service. Update checks contact a release
 service. `autojoin off` disables startup rejoining, not those services.
 `disconnect` leaves and clears the last server, not all local history.
-A `no-update.txt` marker in the [SixM data folder](troubleshooting.md#reporting)
+A `no-update.txt` marker in the [FasterMP data folder](troubleshooting.md#reporting)
 disables the in-game updater, not the separate launcher.
 
 ## Ordinary reports
@@ -56,12 +56,12 @@ With reports enabled, these are separate paths, not one file upload:
   reports off.
 - [Crash receipt](../../mods/sixm/src/crash.rs): the newest eligible local
   `crash-*.txt` summary, at most three days old, supplies a numeric run
-  date/time and terminal exception code or `unknown`. SixM records a
+  date/time and terminal exception code or `unknown`. FasterMP records a
   matching acknowledgement. It doesn't send the raw run log as a receipt.
 - [Crash location](../../mods/sixm/src/crash_place.rs): build, exception
   number, age, module labels and relative code locations, including up to
   16 calls. It can include access type, a small near-zero value or a
-  marker for a larger one, and whether SixM was working. Recognised labels
+  marker for a larger one, and whether FasterMP was working. Recognised labels
   can reveal a driver, overlay, recorder or mod involved in the crash.
   Unrecognised modules don't send their filenames. Turning reports off
   clears the pending `crash-place.txt` record.
@@ -112,7 +112,7 @@ spawn completed. See [log locations and safe reporting](troubleshooting.md#repor
 
 ## Discord
 
-If Discord's desktop app is open, your profile shows that you play SixM: “In the menus”, “Story mode” or
+If Discord's desktop app is open, your profile shows that you play FasterMP: “In the menus”, “Story mode” or
 “Playing online”, and for how long. Never which server, who is there or any address.
 
 It's on unless you turn it off: **Settings > General > Show FasterMP on Discord**, or `mod sixm discord off`.

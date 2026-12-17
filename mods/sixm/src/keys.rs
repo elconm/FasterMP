@@ -1,4 +1,4 @@
-//! Player-owned SixM bindings. The server never receives or writes them.
+//! Player-owned FasterMP bindings. The server never receives or writes them.
 use std::{
     fs,
     path::Path,
@@ -183,7 +183,7 @@ static ASKED: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// several ticks, so the runner's reads between two ticks see it.
 const LIVE_MS: u64 = 250;
 
-/// Backtick, as SixM means it: the key under Esc, left of 1. Its code here is
+/// Backtick, as FasterMP means it: the key under Esc, left of 1. Its code here is
 /// the US layout's (0xC0); other layouts give that key another code (a UK one
 /// 0xDF, and 0xC0 to its `'@` key by Enter), so it is looked up by its place.
 pub(crate) const BACKTICK: u32 = 0xC0;
@@ -198,7 +198,7 @@ pub(crate) fn on_layout(k: u32) -> u32 {
 fn placed(k: u32, under: Option<u32>) -> u32 {
     if k == BACKTICK { under.unwrap_or(k) } else { k }
 }
-/// A key code read from the keyboard, as SixM names keys: the key under Esc
+/// A key code read from the keyboard, as FasterMP names keys: the key under Esc
 /// is Backtick on any layout. None for a layout's own code 0xC0 when that
 /// is another key (a UK `'@`): it can't be bound, Backtick means the other.
 pub(crate) fn from_layout(k: u32) -> Option<u32> {
@@ -856,9 +856,9 @@ fn parse_rows(body: &Value) -> Result<Profile, String> {
         let a = r["id"]
             .as_str()
             .and_then(index)
-            .ok_or("Unknown SixM action.")? as usize;
+            .ok_or("Unknown FasterMP action.")? as usize;
         if std::mem::replace(&mut seen[a], true) {
-            return Err("Duplicate SixM action.".into());
+            return Err("Duplicate FasterMP action.".into());
         }
         let read = |field: &str| {
             r[field]
@@ -918,7 +918,7 @@ fn assign_on(p: &Profile, a: Action, pad: bool, to: u32, under: Option<u32>) -> 
 /// One change from the settings page, saved at once. The answer has every
 /// binding as it is now, and what to tell the player.
 pub fn set_one(m: &Mod, body: &Value) -> Result<Value, String> {
-    let a = body["id"].as_str().and_then(index).ok_or("Unknown SixM action.")?;
+    let a = body["id"].as_str().and_then(index).ok_or("Unknown FasterMP action.")?;
     let pad = match body["field"].as_str() {
         Some("key") => false,
         Some("pad") => true,
@@ -984,7 +984,7 @@ static WHEEL_FOR: Mutex<Option<Action>> = Mutex::new(None);
 
 /// Waits for the next press on a wheel or joystick, for the action `id`.
 pub fn wheel_listen(id: &str) -> Result<(), String> {
-    let a = index(id).ok_or("Unknown SixM action.")?;
+    let a = index(id).ok_or("Unknown FasterMP action.")?;
     *WHEEL_FOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
     buttons::listen();
     Ok(())
@@ -1091,7 +1091,7 @@ pub fn reset(m: &Mod) -> Result<(), String> {
 pub fn command(m: &Mod, action: Option<&str>, key: Option<&str>) -> Result<String, String> {
     let mut p = all(m);
     if let Some(action) = action {
-        let a = index(action).ok_or("Unknown SixM action. Open /rebinds for the full list.")?;
+        let a = index(action).ok_or("Unknown FasterMP action. Open /rebinds for the full list.")?;
         p[a as usize].key = code(key.ok_or("bind <action> <key>")?).ok_or("Unknown key.")?;
         save(m, p)?;
     }

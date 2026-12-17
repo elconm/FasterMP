@@ -356,7 +356,7 @@ impl Direct {
 impl Backend for Direct {
     type Token = u64;
     fn read(&mut self) -> Option<Vec<Result<(u64, Device), String>>> {
-        // SixM's swapchain window, not an arbitrary window with the same PID.
+        // FasterMP's swapchain window, not an arbitrary window with the same PID.
         let window = sixm_egui::status().window;
         if !foreground(window) {
             self.live.clear();

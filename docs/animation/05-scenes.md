@@ -53,7 +53,7 @@ The type-2 and type-4 routes, `title+0x3C2C0F0` and `title+0x3C2C1B0`, have diff
 
 ## Gap 4: participant binding, origin and mid-scene restore
 
-**Decision for SixM:** there is a concrete actor-entry, keyed subobject lookup, and task registration path. There is *not* yet a verified scene-wide seek or origin setter. The registration below is stronger than a guessed role field but weaker than a demonstrated ordered role map. Do not reissue scene entry every snapshot: the path allocates a task and submits it again.
+**Decision for FasterMP:** there is a concrete actor-entry, keyed subobject lookup, and task registration path. There is *not* yet a verified scene-wide seek or origin setter. The registration below is stronger than a guessed role field but weaker than a demonstrated ordered role map. Do not reissue scene entry every snapshot: the path allocates a task and submits it again.
 
 ### From a script actor to a scene entry
 

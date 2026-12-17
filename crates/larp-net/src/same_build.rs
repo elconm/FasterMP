@@ -16,12 +16,12 @@ pub const OLDEST: u32 = 193;
 
 /// Beside `sixm.dll`: the build of the server the player plays on, while
 /// that server lets in only its own. The game's updater and the launcher
-/// leave SixM on that build while this says so.
+/// leave FasterMP on that build while this says so.
 pub const PIN_FILE: &str = "sixm-server-build.txt";
 /// A note not renewed for this long is of a server no longer played on.
 pub const PIN_LASTS: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
-/// The build SixM stays on, by the note in `mods`.
+/// The build FasterMP stays on, by the note in `mods`.
 pub fn pinned(mods: &Path) -> Option<u32> {
     let file = mods.join(PIN_FILE);
     // A clock set back makes the note look new: it then lasts a while longer.
@@ -42,12 +42,12 @@ pub fn pinned(mods: &Path) -> Option<u32> {
         .filter(|build| *build > 0)
 }
 
-/// Writes or renews the note: SixM stays on `build`.
+/// Writes or renews the note: FasterMP stays on `build`.
 pub fn pin(mods: &Path, build: u32) -> std::io::Result<()> {
     std::fs::write(mods.join(PIN_FILE), format!("{build}\n"))
 }
 
-/// Takes the note away: SixM follows the releases again.
+/// Takes the note away: FasterMP follows the releases again.
 pub fn unpin(mods: &Path) {
     let _ = std::fs::remove_file(mods.join(PIN_FILE));
 }
@@ -60,7 +60,7 @@ const BEGINS: &str = "This server runs SixM build ";
 pub fn refusal(server: u32, yours: Option<u32>) -> String {
     let yours = yours.map_or_else(|| "an older one".to_owned(), |b| format!("build {b}"));
     format!(
-        "{BEGINS}{server}, yours is {yours}. Everyone here plays on the server's build: a current SixM changes to it by itself and joins again. If yours doesn't, press F9, type `update now`, then restart the game."
+        "{BEGINS}{server}, yours is {yours}. Everyone here plays on the server's build: a current FasterMP changes to it by itself and joins again. If yours doesn't, press F9, type `update now`, then restart the game."
     )
 }
 

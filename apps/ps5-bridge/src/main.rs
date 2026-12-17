@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! sixm-ps5-bridge: joins a SixM server for a PS5 player, using SixM's own
+//! sixm-ps5-bridge: joins a FasterMP server for a PS5 player, using FasterMP's own
 //! `larp-net` client unchanged, and relays player states to and from the PS5
 //! over the LAN (protocol SXB1, see PROTOCOL.md).
 //!
@@ -330,7 +330,7 @@ fn main() {
     // the server browser
     let mut servers: Vec<larp_net::list::Listed> = Vec::new();
     let mut servers_note = String::from("not fetched yet");
-    // M15c: the server browser on the TV (SixM's menu action, R1 + Up)
+    // M15c: the server browser on the TV (FasterMP's menu action, R1 + Up)
     let mut browser = Browser::default();
     let mut feed_last: Option<host::Panel> = None;
     let mut hot_mic = false;
@@ -601,7 +601,7 @@ fn main() {
             let was_open = browser.open;
             if let Some(i) = browser.pad(edges, pad_held, host.texting(), &servers, &server) { inbox.push(i); }
             if browser.open || was_open { edges = 0; }
-            // hot mic (SixM's action, R1 + Left on the PS5): talk without holding the touchpad, until pressed again
+            // hot mic (FasterMP's action, R1 + Left on the PS5): talk without holding the touchpad, until pressed again
             if host::pad_action(edges, pad_held, 0, host::action("hotmic").map_or(0, |a| a.1)) && !host.texting() {
                 hot_mic = !hot_mic;
                 log!("hot mic {}", if hot_mic { "on" } else { "off" });
@@ -778,7 +778,7 @@ pub unsafe extern "C" fn getentropy(buf: *mut libc::c_void, len: usize) -> libc:
     if unsafe { getrandom(buf, len, 0) } == len as isize { 0 } else { -1 }
 }
 
-/// M15c: the server browser on the TV, SixM's way (its menu action, R1 + Up): the public list as a
+/// M15c: the server browser on the TV, FasterMP's way (its menu action, R1 + Up): the public list as a
 /// panel on the left box, picked with the controller. Up/Down choose, L1/R1 page, Cross joins,
 /// Square fetches the list again, Circle or R1 + Up closes.
 #[derive(Default)]

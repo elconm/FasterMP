@@ -1,0 +1,5 @@
+# Keeps a busy server's streets moving. Off until an admin types
+# /trafficclean on (kept between restarts); /trafficclean shows what it does.
+description = "Clears stuck traffic and abandoned cars, and thins traffic when busy"
+version = "1.0"
+server_scripts = ["server.luau"]

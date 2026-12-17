@@ -232,7 +232,7 @@ pub fn said() -> String {
 }
 
 /// Ask active stock shop controllers to exit when an empty-world session starts.
-#[allow(dead_code)] // SixM uses this alongside the shared Free Roam sweep.
+#[allow(dead_code)] // FasterMP uses this alongside the shared Free Roam sweep.
 pub(super) fn end_world_shops(m: &Mod) -> Vec<u32> {
     end_scripts(m, Some(&[WORLD_SHOPS]))
 }

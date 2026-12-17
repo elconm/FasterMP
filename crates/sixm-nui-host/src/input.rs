@@ -333,7 +333,7 @@ impl Hold {
 }
 
 /// Who holds the input now: the page `focus` with the devices it asked
-/// for, where `holder` says the helper has it, while `active` (no SixM menu
+/// for, where `holder` says the helper has it, while `active` (no FasterMP menu
 /// covers the pages and the game's window is in front). Nobody otherwise.
 pub fn hold(
     focus: &str,
@@ -2611,7 +2611,7 @@ mod tests {
         assert_eq!(
             hold("chat", own, true, true, false),
             None,
-            "under a SixM menu or behind another window"
+            "under a FasterMP menu or behind another window"
         );
         assert_eq!(hold("", own, true, true, true), None);
         assert_eq!(hold("chat", own, false, false, true), None);

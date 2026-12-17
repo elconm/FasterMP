@@ -125,7 +125,7 @@ fn an_older_game_or_no_answer_is_not_taken_for_god_mode() {
     );
     assert_eq!(
         answer(&vm, 1, true, false),
-        json!(["Your game can't do god mode: update SixM."])
+        json!(["Your game can't do god mode: update FasterMP."])
     );
     assert_eq!(answer(&vm, 1, true, true), empty(), "answered already");
     // It was never on: the next /god asks for it again.

@@ -46,7 +46,7 @@ if (!(Test-Path -LiteralPath $keys)) { [IO.File]::WriteAllText($keys,"menu=HOME`
 $neoProfile = [ordered]@{game=$profile.game;local=$local;data=$data;cache=(Join-Path $root 'cache');mods=$client}
 [IO.File]::WriteAllText((Join-Path $root 'sixm-neo-profile.json'),($neoProfile | ConvertTo-Json))
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Play-SixM-Neo.ps1') -Destination $root -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Play SixM Neo.cmd') -Destination $root -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Play FasterMP Neo.cmd') -Destination $root -Force
 $sourceCommit = 'source available beside the development package'
 $sourceRoot = Join-Path $PSScriptRoot '../../..'
 if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) { $sourceCommit = & git -C $sourceRoot rev-parse HEAD }
@@ -58,4 +58,4 @@ $record = [ordered]@{
     runtime_validation='pending'; menu_key='Home'
 }
 [IO.File]::WriteAllText((Join-Path $root 'sixm-neo-install.json'),($record | ConvertTo-Json))
-Write-Output "Installed the bridge in $mods. Neo's executable is unchanged. Use 'Play SixM Neo.cmd'."
+Write-Output "Installed the bridge in $mods. Neo's executable is unchanged. Use 'Play FasterMP Neo.cmd'."

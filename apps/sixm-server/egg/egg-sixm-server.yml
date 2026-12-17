@@ -1,8 +1,8 @@
-# Calagopus-native SixM egg. Same install, startup, variables, and denylist
+# Calagopus-native FasterMP egg. Same install, startup, variables, and denylist
 # as egg-sixm-server.json. No YAML aliases.
-name: "SixM"
+name: "FasterMP"
 author: "egg@sixm.invalid"
-description: "SixM dedicated server (sixm-server). Players join from the game over UDP on the primary allocation. Linux is built from the sixm repository at install; GitHub Releases ship the Windows program only."
+description: "FasterMP dedicated server (sixm-server). Players join from the game over UDP on the primary allocation. Linux is built from the sixm repository at install; GitHub Releases ship the Windows program only."
 features: []
 docker_images:
   Debian: "ghcr.io/parkervcp/yolks:debian"

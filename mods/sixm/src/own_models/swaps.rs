@@ -1,0 +1,627 @@
+#![forbid(unsafe_code)]
+use super::{fit, format::*, hook::{Find, Found}};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+type R<T> = Result<T, &'static str>;
+fn word(b: &[u8], at: usize) -> R<u32> {
+    Ok(u32::from_le_bytes(
+        b.get(at..at + 4).ok_or("short block")?.try_into().unwrap(),
+    ))
+}
+pub(super) fn layout(b: &[u8]) -> R<(usize, [u8; 5])> {
+    if b.len() < 128 || word(b, 0)? != (128 << 7 | 0x42) {
+        return Err("expected packed positions");
+    }
+    let mut formats = [0; 5];
+    let mut first = b.len();
+    let mut offsets = [0; 5];
+    for i in 0..8 {
+        let w = word(b, i * 4)?;
+        if w == 0 {
+            continue;
+        }
+        if i >= 5 {
+            return Err("extra stream");
+        }
+        formats[i] = (w & 127) as u8;
+        offsets[i] = (w >> 7) as usize;
+        if i > 0 {
+            first = first.min(offsets[i]);
+        }
+    }
+    if !matches!(
+        formats,
+        [0x42, 0x26, 0x21, 0, 0] | [0x42, 0x26, 0x21, 0x28 | 0x42, 0x28 | 0x42]
+    ) || first <= 128
+        || !(first - 128).is_multiple_of(8)
+    {
+        return Err("unknown packed layout");
+    }
+    let n = (first - 128) / 8;
+    if !(3..=MAX_CORNERS).contains(&n) {
+        return Err("corner count");
+    }
+    let mut end = 128;
+    for i in [0, 2, 1, 3, 4] {
+        if formats[i] == 0 {
+            continue;
+        }
+        if offsets[i] != end {
+            return Err("unexpected stream order or padding");
+        }
+        end += n * if formats[i] == 0x42 { 8 } else { 4 };
+    }
+    if end > b.len() {
+        return Err("truncated streams");
+    }
+    Ok((n, formats))
+}
+/// The box of a packed block's first `n` corners, in the part's own space: what a model's
+/// `low`/`high` in targets.json may be. Read-only, cheap enough for the loading callback.
+pub(super) fn bounds(b: &[u8], n: usize) -> Option<([f32; 3], [f32; 3])> {
+    if n == 0 || b.len() < 128 + n * 8 {
+        return None;
+    }
+    let f = |j: usize| word(b, 96 + 4 * j).ok().map(|x| f32::from_bits(x) as f64);
+    let mut q = [[u64::MAX, 0]; 3];
+    for i in 0..n {
+        let u = u64::from_le_bytes(b[128 + i * 8..136 + i * 8].try_into().ok()?);
+        let code = [u >> 48, ((u >> 32) & 0xffff) << 8 | (u & 255), (u >> 8) & 0xff_ffff];
+        for (r, c) in q.iter_mut().zip(code) {
+            r[0] = r[0].min(c);
+            r[1] = r[1].max(c);
+        }
+    }
+    let (mut low, mut high) = ([0f32; 3], [0f32; 3]);
+    for a in 0..3 {
+        let (lo, step) = (f(2 - a)?, f(6 - a)?);
+        if !lo.is_finite() || !step.is_finite() {
+            return None;
+        }
+        low[a] = (lo + step * q[a][0] as f64) as f32;
+        high[a] = (lo + step * q[a][1] as f64) as f32;
+    }
+    Some((low, high))
+}
+fn pack([x, y, z]: [u64; 3]) -> u64 {
+    x << 48 | (y >> 8) << 32 | z << 8 | (y & 255)
+}
+fn oct([x, y, z]: [f32; 3]) -> u32 {
+    let len = x.abs() + y.abs() + z.abs();
+    let (x, y) = (x / len, y / len);
+    let (x, y) = if z < 0. {
+        ((1. - y.abs()).copysign(x), (1. - x.abs()).copysign(y))
+    } else {
+        (x, y)
+    };
+    let enc = |v: f32| ((1. + v) * 512.).round().clamp(0., 1023.) as u32;
+    enc(x) | (enc(y) << 10)
+}
+/// Only the identity remap profile. Keep each cluster's original count,
+/// references, bounds metadata and order. Never move a face across clusters.
+fn triangles(b: &mut [u8], n: usize, p: &Part) -> R<()> {
+    let (_, t) = header(b, n)?;
+    fit::budget(
+        p,
+        fit::Slots {
+            target: p.target,
+            corners: n,
+            triangles: t,
+        },
+    )?;
+    faces(b, n, &p.triangles)
+}
+/// Every face of the stock layout collapsed to a point: nothing drawn, nothing stretched. For a
+/// part whose corners were already ours when its faces turned out not to fit.
+fn collapsed(b: &mut [u8], n: usize) -> R<()> {
+    faces(b, n, &[])
+}
+fn header(b: &[u8], n: usize) -> R<(usize, usize)> {
+    let k = (word(b, 0)? ^ 0x80000000) as usize;
+    let t = word(b, 4)? as usize;
+    if !(1..=2048).contains(&k) || t > MAX_TRIANGLES || word(b, 8)? as usize != n {
+        return Err("unknown triangle header or pair mismatch");
+    }
+    Ok((k, t))
+}
+/// Writes `list` over the stock faces, row by row (rows past its end: collapsed).
+fn faces(b: &mut [u8], n: usize, list: &[[u32; 3]]) -> R<()> {
+    let (k, t) = header(b, n)?;
+    let start = 12 + 16 * k;
+    let map = start + 4 * t;
+    if map + 2 * n > b.len() {
+        return Err("short remap");
+    }
+    for i in 0..n {
+        if b[map + 2 * i..map + 2 * i + 2] != (i as u16).to_le_bytes() {
+            return Err("expected identity remap");
+        }
+    }
+    let (mut vi, mut ti) = (0usize, 0usize);
+    for j in 0..k {
+        let at = 12 + j * 16;
+        let a = word(b, at)? as usize;
+        let (nv, nt) = ((a & 127) + 1, ((a >> 7) & 127) + 1);
+        if a & 0xc000 != 0
+            || !(3..=126).contains(&nv)
+            || nt > 76
+            || vi + nv > n
+            || ti + nt > t
+            || ti > 65535
+            || word(b, at + 4)? as usize != (vi | ti << 16)
+        {
+            return Err("unsupported cluster counts");
+        }
+        for row in ti..ti + nt {
+            let index = start + 4 * row;
+            let prev = word(b, index)?;
+            if prev >> 21 != j as u32
+                || [0, 7, 14]
+                    .iter()
+                    .any(|&s| ((prev >> s) & 127u32) as usize >= nv)
+            {
+                return Err("bad stock face");
+            }
+            let mut out = (j as u32) << 21;
+            if let Some(face) = list.get(row) {
+                for (&v, shift) in face.iter().zip([0, 7, 14]) {
+                    let v = v as usize;
+                    if !(vi..vi + nv).contains(&v) {
+                        return Err("face crosses stock cluster");
+                    }
+                    out |= ((v - vi) as u32) << shift;
+                }
+            }
+            b[index..index + 4].copy_from_slice(&out.to_le_bytes());
+        }
+        vi += nv;
+        ti += nt;
+    }
+    if (vi, ti) != (n, t) {
+        return Err("incomplete cluster coverage");
+    }
+    Ok(())
+}
+fn points(b: &mut [u8], p: &Part, s: Stock, n: usize) -> R<()> {
+    let normal = (word(b, 8)? >> 7) as usize;
+    for i in 0..n {
+        let c = p.corners.get(i).unwrap_or(&p.corners[0]);
+        let mut code = [0; 3];
+        for a in 0..3 {
+            let f = |j: usize| word(b, 96 + 4 * j).map(|x| f32::from_bits(x) as f64);
+            let (lo, step) = (f(2 - a)?, f(6 - a)?);
+            if !lo.is_finite() || !step.is_finite() || step < 0. {
+                return Err("bad transform");
+            }
+            let v = c.position[a] as f64;
+            let q = if step == 0. {
+                if v != lo {
+                    return Err("flat axis");
+                }
+                0.
+            } else {
+                ((v - lo) / step).round()
+            };
+            let max = if a == 0 { 65535. } else { 16777215. };
+            let back = lo + step * q;
+            if !(0.0..=max).contains(&q) || back < s.low[a] as f64 || back > s.high[a] as f64 {
+                return Err("outside encoded box");
+            }
+            code[a] = q as u64;
+        }
+        let pos = 128 + i * 8;
+        b[pos..pos + 8].copy_from_slice(&pack(code).to_le_bytes());
+        let at = normal + 4 * i;
+        let v = word(b, at)? & !0xfffff | oct(c.normal);
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(())
+}
+struct Entry {
+    before: Vec<u8>,
+    after: Vec<u8>,
+    offered: AtomicUsize,
+}
+/// Corner halves written and not yet followed by their triangle half, per pair: a triangle half
+/// is only ever written over corners of ours. Loads of one part on several threads each count.
+#[derive(Default)]
+struct Armed(Vec<AtomicUsize>);
+impl Armed {
+    fn add(&mut self) {
+        self.0.push(AtomicUsize::new(0));
+    }
+    fn corners_written(&self, pair: usize) {
+        self.0[pair].fetch_add(1, Relaxed);
+    }
+    /// One corner half of `pair` written before: used up.
+    fn take(&self, pair: usize) -> bool {
+        self.0[pair].fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+    }
+}
+#[derive(Default)]
+pub(super) struct Swaps(Vec<Entry>, std::sync::atomic::AtomicBool, Armed);
+impl Swaps {
+    pub(super) fn disable(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn add(&mut self, p: &Part, s: Stock, v: Vec<u8>, t: Vec<u8>) -> R<()> {
+        if p.target != s.target {
+            return Err("target changed");
+        }
+        let (n, _) = layout(&v)?;
+        let mut new_v = v.clone();
+        let mut new_t = t.clone();
+        triangles(&mut new_t, n, p)?;
+        points(&mut new_v, p, s, n)?;
+        for (before, after) in [(v, new_v), (t, new_t)] {
+            self.0.push(Entry {
+                before,
+                after,
+                offered: AtomicUsize::new(0),
+            });
+        }
+        self.2.add();
+        Ok(())
+    }
+    pub(super) fn status(&self) -> String {
+        self.0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                format!(
+                    "pair {i} offered points={} triangles={}",
+                    p[0].offered.load(Relaxed),
+                    p[1].offered.load(Relaxed)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+impl Find for Swaps {
+    fn wants(&self, len: usize) -> bool {
+        self.0.iter().any(|x| x.before.len() == len)
+    }
+    fn find(&self, b: &[u8], writable: bool) -> Found<'_> {
+        // Capture already verified SHA-256. Compare every byte on each reload.
+        if self.1.load(std::sync::atomic::Ordering::Acquire) {
+            return Found::No;
+        }
+        let Some((i, e)) = self.0.iter().enumerate().find(|(_, e)| e.before.as_slice() == b) else {
+            return Found::No;
+        };
+        if !writable {
+            return Found::Refused;
+        }
+        let (pair, corners) = (i / 2, i % 2 == 0);
+        if corners {
+            self.2.corners_written(pair);
+        } else if !self.2.take(pair) {
+            // Its corners weren't ours this load: stock faces on stock corners.
+            return Found::No;
+        }
+        e.offered.fetch_add(1, Relaxed);
+        Found::Write(&e.after)
+    }
+}
+/// One half (corners or triangles) of a listed stock part, fitted the first time the game loads it.
+struct Half {
+    key: super::format::Fingerprint,
+    pair: usize,
+    corners: bool,
+    part: Part,
+    stock: Stock,
+    after: std::sync::OnceLock<Vec<u8>>,
+    offered: AtomicUsize,
+}
+/// Swaps that need no capture: a block of a listed length is hashed, and on a match our shape is
+/// fitted into a copy of it there and then. The corner half comes first and gives the triangle
+/// half its corner count; a triangle half seen before its corners stays stock that time.
+#[derive(Default)]
+pub(super) struct Lazy {
+    halves: Vec<Half>,
+    corners: Vec<AtomicUsize>,
+    armed: Armed,
+    /// Pairs whose faces didn't fit the stock layout: stock from then on.
+    failed: Vec<std::sync::atomic::AtomicBool>,
+    off: std::sync::atomic::AtomicBool,
+}
+impl Lazy {
+    pub(super) fn add(&mut self, p: &Part, s: Stock) -> R<()> {
+        if p.target != s.target {
+            return Err("target changed");
+        }
+        let pair = self.corners.len();
+        self.corners.push(AtomicUsize::new(0));
+        self.failed.push(false.into());
+        self.armed.add();
+        for (key, corners) in [(s.target.vertices, true), (s.target.indices, false)] {
+            self.halves.push(Half {
+                key,
+                pair,
+                corners,
+                part: p.clone(),
+                stock: s,
+                after: std::sync::OnceLock::new(),
+                offered: AtomicUsize::new(0),
+            });
+        }
+        Ok(())
+    }
+    pub(super) fn disable(&self) {
+        self.off.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn status(&self) -> String {
+        self.halves
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                format!(
+                    "pair {i} offered points={} triangles={}{}",
+                    h[0].offered.load(Relaxed),
+                    h[1].offered.load(Relaxed),
+                    if self.failed[i].load(Relaxed) { " (faces don't fit the stock part: left stock)" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+    fn fit(&self, h: &Half, b: &[u8]) -> Option<Vec<u8>> {
+        let mut out = b.to_vec();
+        if h.corners {
+            let (n, _) = layout(b).ok()?;
+            points(&mut out, &h.part, h.stock, n).ok()?;
+            self.corners[h.pair].store(n, Relaxed);
+        } else {
+            let n = self.corners[h.pair].load(Relaxed);
+            if n == 0 {
+                return None;
+            }
+            if triangles(&mut out, n, &h.part).is_err() {
+                // The corners already moved: rather nothing than stock faces stretched over them.
+                // Stock from the next load on.
+                self.failed[h.pair].store(true, Relaxed);
+                let mut none = b.to_vec();
+                collapsed(&mut none, n).ok()?;
+                return Some(none);
+            }
+        }
+        Some(out)
+    }
+}
+impl Find for Lazy {
+    fn wants(&self, len: usize) -> bool {
+        self.halves.iter().any(|h| h.key.len as usize == len)
+    }
+    fn find(&self, b: &[u8], writable: bool) -> Found<'_> {
+        if self.off.load(std::sync::atomic::Ordering::Acquire) {
+            return Found::No;
+        }
+        let sha = super::watch::digest(b);
+        let Some(h) = self.halves.iter().find(|h| h.key.len as usize == b.len() && h.key.sha256 == sha) else {
+            return Found::No;
+        };
+        if self.failed[h.pair].load(Relaxed) {
+            return Found::No;
+        }
+        // Nothing fitted or counted for a block that won't be written.
+        if !writable {
+            return Found::Refused;
+        }
+        // A triangle half only over corners of ours written before it.
+        if !h.corners && !self.armed.take(h.pair) {
+            return Found::No;
+        }
+        let after = match h.after.get() {
+            Some(a) => a,
+            None => {
+                // Collapsed faces of a failed pair are kept here too, but only this load gets
+                // them: the check above sends every later one back stock.
+                let Some(fitted) = self.fit(h, b) else { return Found::No };
+                h.after.get_or_init(|| fitted)
+            }
+        };
+        if h.corners {
+            self.armed.corners_written(h.pair);
+        }
+        h.offered.fetch_add(1, Relaxed);
+        Found::Write(after)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// What the hook would write, the block being writable.
+    fn w<'a>(f: Found<'a>) -> Option<&'a [u8]> {
+        match f {
+            Found::Write(b) => Some(b),
+            _ => None,
+        }
+    }
+    #[test]
+    fn vector() {
+        assert_eq!(
+            pack([0x1234, 0x56789a, 0xabcdef]).to_le_bytes(),
+            [0x9a, 0xef, 0xcd, 0xab, 0x78, 0x56, 0x34, 0x12]
+        );
+        assert_eq!(oct([0., 0., 1.]), 0x80200);
+        assert_eq!(oct([1., 0., 0.]), 0x803ff);
+    }
+    #[test]
+    fn bounds_read_the_packed_corners() {
+        let mut b = vec![0u8; 128 + 2 * 8];
+        for (j, v) in [0.0f32, -0.5, -1.0, 0., 0.001, 0.002, 0.004].iter().enumerate() {
+            b[96 + 4 * j..100 + 4 * j].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        b[128..136].copy_from_slice(&pack([10, 20, 30]).to_le_bytes());
+        b[136..144].copy_from_slice(&pack([500, 1000, 2000]).to_le_bytes());
+        let (lo, hi) = bounds(&b, 2).unwrap();
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        assert!(near(lo, [-1.0 + 0.04, -0.5 + 0.04, 0.03]), "{lo:?}");
+        assert!(near(hi, [-1.0 + 2.0, -0.5 + 2.0, 2.0]), "{hi:?}");
+        assert!(bounds(&b, 3).is_none(), "more corners than the block holds");
+    }
+    #[test]
+    fn reload() {
+        let s = Swaps(
+            vec![Entry {
+                before: vec![1],
+                after: vec![3],
+                offered: AtomicUsize::new(0),
+            }],
+            false.into(),
+            Armed(vec![AtomicUsize::new(0)]),
+        );
+        assert!(w(s.find(&[2], true)).is_none());
+        for _ in 0..2 {
+            assert_eq!(w(s.find(&[1], true)), Some(&[3u8][..]))
+        }
+    }
+
+    fn pair() -> (Vec<u8>, Vec<u8>, Part, Stock) {
+        let mut v = vec![0u8; 128 + 24 * 4];
+        let put =
+            |b: &mut [u8], at: usize, val: u32| b[at..at + 4].copy_from_slice(&val.to_le_bytes());
+        for (i, (off, f)) in [
+            (128, 0x42),
+            (176, 0x26),
+            (160, 0x21),
+            (192, 0x28),
+            (208, 0x28),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&mut v, 4 * i, off << 7 | f)
+        }
+        for i in 4..7 {
+            put(&mut v, 96 + i * 4, 1f32.to_bits())
+        }
+        v[192..].fill(77);
+        let mut t = vec![0; 44];
+        for (at, x) in [(0, 0x80000001), (4, 2), (8, 4), (12, 3 | 128)] {
+            put(&mut t, at, x)
+        }
+        for i in 0..4 {
+            t[36 + i * 2] = i as u8
+        }
+        let target = Target {
+            lod: 0,
+            part: 0,
+            vertices: Fingerprint {
+                sha256: [1; 32],
+                len: 224,
+            },
+            indices: Fingerprint {
+                sha256: [2; 32],
+                len: 44,
+            },
+        };
+        let stock = Stock {
+            target,
+            low: [0.; 3],
+            high: [1.; 3],
+        };
+        let p = Part {
+            target,
+            corners: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
+                .map(|position| Corner {
+                    position,
+                    normal: [0., 0., 1.],
+                    rgba: [0; 4],
+                })
+                .to_vec(),
+            triangles: vec![[0, 1, 2]],
+        };
+        (v, t, p, stock)
+    }
+
+    #[test]
+    fn complete_pair() {
+        let (v, t, p, stock) = pair();
+        let mut s = Swaps::default();
+        assert!(s.add(&p, stock, v.clone(), t[..38].to_vec()).is_err());
+        assert!(!s.wants(v.len()));
+        s.add(&p, stock, v.clone(), t.clone()).unwrap();
+        assert!(w(s.find(&t, true)).is_none(), "triangles before their corners stay stock");
+        assert_eq!(&w(s.find(&v, true)).unwrap()[192..], &v[192..]);
+        let b = w(s.find(&t, true)).unwrap();
+        assert_eq!(word(b, 28), Ok(128 | 2 << 14));
+        assert_eq!(word(b, 32), Ok(0));
+        assert_eq!(word(w(s.find(&v, true)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        assert!(w(s.find(&t, true)).is_some());
+        s.disable();
+        assert!(w(s.find(&t, true)).is_none());
+    }
+
+    #[test]
+    fn lazy_fits_on_first_sight() {
+        let (v, t, p, mut stock) = pair();
+        let key = |b: &[u8]| Fingerprint { sha256: crate::own_models::watch::digest(b), len: b.len() as u32 };
+        stock.target.vertices = key(&v);
+        stock.target.indices = key(&t);
+        let mut p = p;
+        p.target = stock.target;
+        let mut s = Lazy::default();
+        s.add(&p, stock).unwrap();
+        assert!(s.wants(v.len()) && s.wants(t.len()) && !s.wants(7));
+        assert!(w(s.find(&t, true)).is_none(), "triangles before their corners stay stock");
+        assert_eq!(word(w(s.find(&v, true)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        let b = w(s.find(&t, true)).unwrap();
+        assert_eq!(word(b, 28), Ok(128 | 2 << 14));
+        let mut other = v.clone();
+        other[200] ^= 1;
+        assert!(w(s.find(&other, true)).is_none(), "same length, other bytes");
+        assert!(s.status().contains("points=1 triangles=1"));
+        s.disable();
+        assert!(w(s.find(&v, true)).is_none());
+    }
+
+    #[test]
+    fn faces_that_dont_fit_collapse_once_then_stock() {
+        let (v, mut t, p, mut stock) = pair();
+        // Stock faces that draw something, so collapsing shows.
+        t[28..32].copy_from_slice(&(1u32 | 2 << 7 | 3 << 14).to_le_bytes());
+        let key = |b: &[u8]| Fingerprint { sha256: crate::own_models::watch::digest(b), len: b.len() as u32 };
+        stock.target.vertices = key(&v);
+        stock.target.indices = key(&t);
+        let mut p = p;
+        p.target = stock.target;
+        p.triangles = vec![[0, 1, 5]]; // corner 5 is outside the stock cluster
+        let mut s = Lazy::default();
+        s.add(&p, stock).unwrap();
+        assert!(w(s.find(&v, true)).is_some(), "corners fit");
+        let b = w(s.find(&t, true)).expect("faces collapsed, not stock over moved corners");
+        assert_eq!((word(b, 28), word(b, 32)), (Ok(0), Ok(0)));
+        assert!(w(s.find(&v, true)).is_none() && w(s.find(&t, true)).is_none(), "stock from then on");
+        assert!(s.status().contains("left stock"));
+    }
+
+    #[test]
+    fn a_refused_half_never_leaves_the_other_alone() {
+        let (v, t, p, mut stock) = pair();
+        let key = |b: &[u8]| Fingerprint { sha256: crate::own_models::watch::digest(b), len: b.len() as u32 };
+        stock.target.vertices = key(&v);
+        stock.target.indices = key(&t);
+        let mut p = p;
+        p.target = stock.target;
+        let mut s = Lazy::default();
+        s.add(&p, stock).unwrap();
+        // Corners can't be written this load: refused, and its triangles stay stock.
+        assert!(matches!(s.find(&v, false), Found::Refused));
+        assert!(w(s.find(&t, true)).is_none());
+        // Next load both go; one triangle half per corner half written.
+        assert!(w(s.find(&v, true)).is_some());
+        assert!(w(s.find(&t, true)).is_some());
+        assert!(w(s.find(&t, true)).is_none(), "no corners of ours under these");
+        // Two loads at once on two threads: both pairs complete.
+        assert!(w(s.find(&v, true)).is_some() && w(s.find(&v, true)).is_some());
+        assert!(w(s.find(&t, true)).is_some() && w(s.find(&t, true)).is_some());
+        assert!(s.status().contains("points=3 triangles=3"), "{}", s.status());
+    }
+}

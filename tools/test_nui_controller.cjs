@@ -31,12 +31,12 @@ function check(entry,body,label){
 }
 try{
 check('apps/sixm-server/resources/peds/ui/index.html',`
-const page={action:'sixm-mod-menu:show',page:'SixM menu',cursor:'entry-1',
+const page={action:'sixm-mod-menu:show',page:'FasterMP menu',cursor:'entry-1',
   rows:[{id:'entry-1',label:'Vehicles',kind:'button'},{id:'entry-2',label:'Characters',kind:'button'}]};
 post({...page,revision:1});
 pad('down');
 assert(document.activeElement.dataset.id==='entry-2','Pad selects the second action');
-post({...page,revision:2,rows:[...page.rows,{id:'entry-3',label:'SixM settings',kind:'button'}]});
+post({...page,revision:2,rows:[...page.rows,{id:'entry-3',label:'FasterMP settings',kind:'button'}]});
 assert(document.activeElement.dataset.id==='entry-2','Delayed policy must not change focus');
 assert(document.activeElement.matches('button.row')&&!document.querySelector('.row button'),'The whole row is the button');
 pad('accept');

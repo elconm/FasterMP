@@ -1,6 +1,6 @@
-# SixM browser UI (NUI)
+# FasterMP browser UI (NUI)
 
-Windows SixM clients built with the NUI helper can display transparent HTML, CSS
+Windows FasterMP clients built with the NUI helper can display transparent HTML, CSS
 and JavaScript pages above the LARP game window, without changing the LARP binary.
 The isolated helper uses the Microsoft Edge WebView2 Runtime. If it isn't
 available, the game can keep running without browser panels; use F9 `nui status`
@@ -62,9 +62,9 @@ callback isn't authority to change a server state. Validate on the server too.
 `SetNuiFocus(keyboard, cursor)` gives an interactive page the active focus.
 Call `SetNuiFocus(false, false)` to release it. A page can still render a HUD
 without requesting focus; use a transparent page background and hide your modal
-in response to a close message. `SetNuiFocusKeepInput(true)` disables SixM's
+in response to a close message. `SetNuiFocusKeepInput(true)` disables FasterMP's
 explicit game-input block. It doesn't duplicate ordinary Windows keyboard input
-from the browser into the game. An F9 console or native SixM menu takes priority
+from the browser into the game. An F9 console or native FasterMP menu takes priority
 whenever it is open. F9 `nui release` clears resource focus. If the browser has the keyboard,
 use Ctrl+Shift+F8 to give it back. Stopping the
 resource or disconnecting removes the pane.
@@ -101,7 +101,7 @@ persistent when:
   menu around `SetNuiFocus` don't count.
 
 A page that was unloaded loads fresh: whatever it only had in memory is gone.
-SixM tells the resource: the Luau event `nui_ready` fires when its page has
+FasterMP tells the resource: the Luau event `nui_ready` fires when its page has
 loaded, with `true` when an earlier copy was unloaded, and `nui_unloaded`
 fires when it is unloaded, so a resource can send its state again:
 
@@ -155,7 +155,7 @@ console and the server browser always keep their own views.
 
 On a separate test server, copy `examples/nui_demo` into its resources folder.
 Refresh and start `nui_demo` in the server console if needed. Join with a
-NUI-enabled SixM client in windowed/borderless mode. Run `/nuidemo` in chat
+NUI-enabled FasterMP client in windowed/borderless mode. Run `/nuidemo` in chat
 (or F9 `execute nuidemo` then close F9). Type a short phrase and click **Send**;
 the output should echo it from Luau. Press Esc or click × and confirm the game
 gets its controls back. Repeat after restarting the resource, resizing the
@@ -193,7 +193,7 @@ game's window; the mod draws them with egui under its own interface, the
 stage below the others. A view is captured up to 30 times a second while it
 changes or the player works it, and less often, down to twice a second, while
 it stays the same. What a page draws in answer to input therefore shows a
-little later than on Windows (about 50 to 90 ms at 2560x1440); SixM's own
+little later than on Windows (about 50 to 90 ms at 2560x1440); FasterMP's own
 pointer is drawn at once.
 
 Input reaches a captured page the same way. While a page has the focus
@@ -218,7 +218,7 @@ minimized, and when input could not keep up (the mod's queue or the page's
 backlog overflowed). Input that arrives meanwhile is dropped. A release that
 fails is tried again; a page that turns its releases down five times in a
 row is unloaded, as is a page whose renderer fails. A call that has not come
-back after two seconds counts as failed. SixM draws the
+back after two seconds counts as failed. FasterMP draws the
 pointer when the page asked for one. A page that lets the game keep the input
 (`SetNuiFocusKeepInput`) gets it as well, as on Windows. Not handed on: input
 method editors and the page's pointer shapes.
@@ -246,11 +246,11 @@ A mode change needs separate confirmation and applies on the next game launch.
 
 Choose **Classic view** or type F9 `menu classic` to fall back to the native
 menu. If the browser cannot initialize, the classic view is automatic. To
-always use the classic view, put an empty `no-nui-browser.txt` in SixM's mod data
+always use the classic view, put an empty `no-nui-browser.txt` in FasterMP's mod data
 folder. Ctrl+Shift+F8 releases the browser if it is holding input.
-SixM preloads the built-in browser as a hidden, unfocused pane, so it stays
+FasterMP preloads the built-in browser as a hidden, unfocused pane, so it stays
 ready for F8 during play. To avoid the idle WebView process and use the shorter
-warm-reopen window instead, put an empty no-nui-preload.txt in SixM's mod data folder.
+warm-reopen window instead, put an empty no-nui-preload.txt in FasterMP's mod data folder.
 
 ## Shared shell for built-in menus
 
@@ -259,7 +259,7 @@ declares a data-menu-screen name; designate its initial keyboard target with
 data-menu-focus. Load menu-kit.css and menu-kit.js before your screen scripts.
 Use SixMMenu.createShell(root) with setBase for authoritative screens and push
 and back for temporary pages. Back restores the control that opened the page.
-Native SixM still owns focus capture; opening a subpage does not reacquire it.
+Native FasterMP still owns focus capture; opening a subpage does not reacquire it.
 
 Use SixMMenu.createActions for bounded route names and serialized callbacks.
 Call reset when parking a page, so a late result cannot overwrite a reopened
@@ -284,7 +284,7 @@ JavaScript edits are needed unless you want a different theme or renderer.
 
 ### Controller navigation
 
-SixM sends a message of shape { type: "sixm-controller", action: "up" } only
+FasterMP sends a message of shape { type: "sixm-controller", action: "up" } only
 to the ready, foreground NUI pane with keyboard focus. Directions come from
 D-pad or left stick; actions are up/down/left/right, accept (A), back (B),
 secondary (X), and tertiary (Y). The shared SixMPad.bind(element, options)
@@ -302,20 +302,20 @@ Luau resources can use input.pad_pressed("lb+left") or input.pad_pressed("a") fo
 
 ### Personal controls
 
-Use /rebinds from SixM chat, or rebinds in the native SixM console.
+Use /rebinds from FasterMP chat, or rebinds in the native FasterMP console.
 Click a shortcut's or menu action's key and press the one you want, or choose a
 controller button/chord from its list. It is saved at once; if something else
-had that key, the two swap. Changes are local to your SixM installation, and the
+had that key, the two swap. Changes are local to your FasterMP installation, and the
 server is not sent your profile. Reset defaults brings the original controls back.
-SixM does not change the base game's driving or movement bindings. Standard
+FasterMP does not change the base game's driving or movement bindings. Standard
 text-entry keys, the left stick for menu navigation and Ctrl+Shift+F8 recovery
-remain available. Editable controls apply to SixM's supplied UI and server
+remain available. Editable controls apply to FasterMP's supplied UI and server
 resources; third-party scripts can opt in via input.action_pressed(action).
 
 ### F9 console
 
-F9 paints the regular SixM console across the top quarter of the game window.
+F9 paints the regular FasterMP console across the top quarter of the game window.
 Input and command execution still run in the native console. Page Up and Page
 Down scroll back; Up and Down recall commands. Esc closes. Ctrl+Shift+F8 opens
 the native recovery panel without needing the browser. You can place
-no-nui-console.txt in SixM's data directory to always use the native panel.
+no-nui-console.txt in FasterMP's data directory to always use the native panel.

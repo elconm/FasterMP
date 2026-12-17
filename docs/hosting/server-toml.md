@@ -64,7 +64,7 @@ and an explicitly configured optional resource still works.
 The `ambient`, `traffic`, `people` and `wanted` settings work as usual.
 
 Clients that support this mode must join in Free Roam. Free Roam ends the
-story's scripts after startup. On the supported title build SixM also hides
+story's scripts after startup. On the supported title build FasterMP also hides
 the game's map icon records and their blips while connected. This mode also
 blocks the stock shop interaction script. The map keeps
 its Map tab and hides Jason & Lucia, Brief and Progress. BuckMe and cash are
@@ -132,7 +132,7 @@ UTF-16 units.
 | `list.site` | string | built-in public list | List site URL for a listed start; blank uses the built-in list. | `"https://example.com"` |
 | `list.name` | string | `"a sixm server"` | Nonempty listing title, cut to 48. | `"example.com"` |
 | `list.description` | string | `""` | Optional text, cut to 300. | `"Free roam"` |
-| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials. Nothing draws it yet: see [Server icon](#server-icon). Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
+| `list.icon` | string | unset (initials) | A PNG file, relative to the working folder, that the list keeps for the server, to show instead of its initials in the F8 browser. Square, 128×128 recommended, at most 256×256 pixels and 16 KiB. Checked at start; a file that doesn't pass is named in the log with the reason (`icon icon.png: 300×200, and an icon is square; listed without an icon`) and the server is listed with its initials. Blank means unset. Same as `--icon`. See [Server icon](#server-icon). | `"icon.png"` |
 | `list.tags` | string array | `[]` | Commas split tags too. The list lowercases and keeps up to eight nonempty tags of up to 20 each. Allow room for automatic mode and first-join tags. | `["casual", "au"]` |
 | `list.public` | string | unset; list uses heartbeat source | External host with optional port. Host: 1–253 ASCII letters, digits, dots, hyphens or colons. Listed port 1–65535; omitted or 0 uses listening port. Blank means unset. | `"example.com:30120"` |
 | `list.story` | boolean | false | true/false: separate listings and counts for free roam and story (zone 1). This changes the listing, not the chat resource's zone logic. | `true` |
@@ -142,10 +142,11 @@ UTF-16 units.
 `list.icon` gives the server a picture, to show on the list and in the F8
 browser in place of the tile with its initials.
 
-**Not shown yet.** For now the server sends the icon and the list keeps and
-serves it (`/api/icon`), but neither the list site nor the F8 browser draws
-it: players still see the initials. Setting it now does no harm, and the
-icon appears once they do.
+**Where it shows.** The F8 browser draws it on the server's tile, in the
+list, Popular and Recently played. It shows the initials first and swaps the
+icon in once the game has fetched it from the list (once a session, in the
+background). The list site doesn't draw it yet: there the server keeps its
+initials.
 
 **Make it 128×128 pixels.** The F8 browser's server tiles are at most 44 pixels
 wide, in a square with rounded corners (32 pixels in the list rows). 128
@@ -173,7 +174,8 @@ The server sends only the icon's hash with its heartbeat. When the list hasn't g
 picture yet, it asks, and the server sends it once (`icon: sent to the list`
 in the log). Change the file and restart to change the icon. Maintainers can
 hide an icon on the public list, in which case the server shows its initials
-again. Older lists and games show the initials and ignore the setting.
+again. Older lists and games show the initials and ignore the setting, and so
+does the Classic F8 browser.
 
 `--list` alone overrides file visibility with everyone. An explicit `--who`
 other than everyone turns listing off. A file setting for `list.site` isn't
@@ -270,7 +272,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 | --- | --- | --- | --- | --- |
 | `console.cars` | string | `"all"` | `car`, `share`, `directcars`, `drop`. The server refuses `share` and `drop` itself. | `"admin"` |
 | `console.people` | string | `"all"` | `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`. | `"admin"` |
-| `console.moves` | string | `"all"` | SixM's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
+| `console.moves` | string | `"all"` | FasterMP's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
 | `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
 | `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
 
@@ -280,7 +282,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 `"Welcome, {name}! Join our Discord."`. Only the new player reads it, in the
 chat, each time they join. `{name}` becomes their name. It needs the stock chat.
 
-To block more names than SixM already does, make a file `names.txt` beside the
+To block more names than FasterMP already does, make a file `names.txt` beside the
 settings file with one word per line (letters and digits, what follows a `#` is
 ignored), then set `name_filter = true`. A name with one of these words is
 refused, and the player can choose another.

@@ -55,7 +55,7 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 ## Server icons
 
 A host can give a server a picture, to show instead of the initials tile (the list keeps and
-serves it; the site and the F8 browser don't draw it yet): a still PNG, square, at
+serves it, and the F8 browser draws it; the site doesn't yet): a still PNG, square, at
 most 256×256 and 16 KiB (`ICON_MOST`); 128×128 is what hosts are told to make
 (`docs/hosting/server-toml.md`, "Server icon"), since the F8 page draws it at most 44 px wide. A game hands an icon to the F8 page in a message of its own
 (at most 32 KiB, base64 included), hence the small cap.
@@ -159,7 +159,7 @@ is the one Vercel saw (`x-vercel-forwarded-for`); a self-hosted list behind anot
 `POST /api/fluxer` finishes a game's Fluxer sign-in (`lib/fluxer.js`). The game signs in in the
 player's browser (OAuth2 with PKCE, Fluxer sends the code back to `http://127.0.0.1:5368x/fluxer`
 on the player's PC) and posts `{ code, verifier, redirect_uri, key, signature }`, signed with its
-sixm key. The list swaps the code for a token with the application's secret, reads the account,
+FasterMP key. The list swaps the code for a token with the application's secret, reads the account,
 revokes the token at once, and answers `{ pass: { data, signature } }`: the account and the
 game's key, signed with the list's pass key. Game servers check passes against that key's public
 half (`larp_net::fluxer::ISSUER`) and need no secret. At most 6 sign-ins a minute per IP.
@@ -170,7 +170,7 @@ Both secrets are only in the Vercel project's environment variables, never in a 
 - `SIXM_FLUXER_CLIENT_SECRET`: the Fluxer application's secret (application
   1581318667008737280).
 - `SIXM_FLUXER_PASS_KEY`: the pass key (Ed25519, PKCS#8 DER, base64). Its public half must be
-  `ISSUER` in `crates/larp-net/src/fluxer.rs`; a new key means a new sixm release, and passes
+  `ISSUER` in `crates/larp-net/src/fluxer.rs`; a new key means a new FasterMP release, and passes
   signed with the old one stop working.
 
 The Fluxer application has the redirect URIs `http://127.0.0.1:53682/fluxer`,
