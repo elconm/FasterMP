@@ -295,6 +295,8 @@ fn hold_cops(m: &Mod, on: bool) {
 /// back seat of someone's car instead of the driver's (2026-12-17). Checked
 /// once a second in free roam; only a wrong group is written, and said once.
 static GROUP_CHECKED: Mutex<Option<(Instant, Guid)>> = Mutex::new(None);
+/// When a fix was last said, and how many since.
+static GROUP_SAID: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
 
 fn group_fix(have: Option<u32>) -> bool {
     have.is_some_and(|g| g != world::REL_GROUP_PLAYER)
@@ -308,19 +310,21 @@ fn only_a_known_wrong_group_is_put_right() {
 }
 
 fn keep_player_group(m: &Mod, player: Guid) {
-    let first = {
+    {
         let mut last = GROUP_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if last.is_some_and(|(t, _)| now.saturating_duration_since(t) < Duration::from_secs(1)) { return; }
-        let first = last.is_none_or(|(_, g)| g != player);
         *last = Some((now, player));
-        first
-    };
+    }
     let have = world::group_of(m, player);
     if group_fix(have) && world::set_group(m, player, world::REL_GROUP_PLAYER) {
         let back = world::group_of(m, player);
-        if first || back != Some(world::REL_GROUP_PLAYER) {
-            m.log(&format!("player: relationship group {:x} put back to PLAYER (now {})", have.unwrap_or(0), back.map_or("?".into(), |g| format!("{g:x}"))));
+        let mut said = GROUP_SAID.lock().unwrap_or_else(|e| e.into_inner());
+        said.1 += 1;
+        let now = Instant::now();
+        if said.0.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
+            m.log(&format!("player: relationship group {:x} put back to PLAYER (now {}; {} fixes so far)", have.unwrap_or(0), back.map_or("?".into(), |g| format!("{g:x}")), said.1));
+            said.0 = Some(now);
         }
     }
 }
