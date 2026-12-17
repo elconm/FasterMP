@@ -302,6 +302,27 @@ fn is_cop_group(group: u64) -> bool {
     group as u32 == COP_GROUP
 }
 
+/// Why the sweep leaves this police officer, or `None` when it takes them: for
+/// `copprobe`, to see what lets one through.
+fn cop_kept_because(m: &Mod, g: Guid, player: Guid) -> Option<&'static str> {
+    if g == player { return Some("you"); }
+    if puppets::is_puppet(g) { return Some("a player"); }
+    if puppets::retired(g) { return Some("going already"); }
+    if crate::skin::is_own(g) || crate::objects::is_object(g) || crate::is_ours(g) { return Some("ours or a resource's"); }
+    if is_shared(g) { return Some("shared with other players"); }
+    if made_by_a_script(m, g) { return Some("made by a script (population 7+)"); }
+    if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { return Some("a mission entity"); }
+    let car = world::vehicle_of(m, g)?;
+    if world::vehicle_of(m, player) == Some(car) { return Some("in your car"); }
+    if puppets::is_puppet(car) || puppets::retired(car) || crate::objects::is_object(car) || crate::is_ours(car) || crate::parked::protected_car(car) {
+        return Some("their car is ours or kept");
+    }
+    if is(m, n::IS_ENTITY_A_MISSION_ENTITY, car) { return Some("their car is a mission entity"); }
+    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car)).map_or(0, |r| r.int().clamp(0, 15));
+    let others = (-1..seats).filter_map(|seat| world::ped_in_seat(m, car, seat)).any(|p| !sweepable_cop(m, p, player));
+    others.then_some("someone else in their car")
+}
+
 /// Whose people the sweep may take: the game's own (population types below 7;
 /// the player reads 7 and a script's ped 8), nothing a player, a resource or
 /// sixm has, and nothing shared with other players.
@@ -348,12 +369,15 @@ fn sweep_cops(m: &Mod, player: Guid) {
     }
     let Some(all) = crate::pool::peds() else { return };
     let mine = world::vehicle_of(m, player);
+    let here = game::coords(m, player);
+    let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
     let mut gone = 0;
     for g in all {
         if gone >= COP_SWEEP_MOST { break; }
         if !world::exists(m, g) || !sweepable_cop(m, g, player) { continue; }
         match world::vehicle_of(m, g) {
             None => {
+                m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
                 delete_ambient(m, g);
                 gone += 1;
             }
@@ -370,6 +394,7 @@ fn sweep_cops(m: &Mod, player: Guid) {
                     .map(|seat| world::ped_in_seat(m, car, seat).map(|p| sweepable_cop(m, p, player)))
                     .collect();
                 if !car_goes(free, &occupants) { continue; }
+                m.log(&format!("cops: took a police car and {} in it {:.0} m away", occupants.iter().flatten().count(), far(car)));
                 for seat in -1..seats {
                     if let Some(p) = world::ped_in_seat(m, car, seat) {
                         delete_ambient(m, p);
@@ -547,7 +572,15 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
             if world::ped_in_seat(m, v, -1) == Some(g) { "drives" } else { "rides" },
             world::model_of(m, v).map_or("?".to_owned(), |c| format!("{c:016x}")),
         ));
-        lines.push(format!("{d:.0}m model {model} group {group} pop {pop}{who}{car}"));
+        let cop = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]));
+        let mission = if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { " mission" } else { "" };
+        let swept = if !cop { String::new() } else {
+            match cop_kept_because(m, g, player) {
+                Some(why) => format!(" POLICE kept: {why}"),
+                None => " POLICE going".to_owned(),
+            }
+        };
+        lines.push(format!("{d:.0}m model {model} group {group} pop {pop}{mission}{who}{car}{swept}"));
     }
     let tally: Vec<String> = groups.iter().map(|(g, n)| format!("{g} x{n}")).collect();
     let head = format!("{} people within {range:.0} m; groups: {}", near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
