@@ -577,11 +577,15 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         .filter(|(d, _)| *d <= range)
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+    // How the player stands with each of them (GET_RELATIONSHIP_BETWEEN_PEDS:
+    // a group the player likes, 2, can't be locked on to or hit; see
+    // world::make_fightable).
+    let mut groups: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut lines = Vec::new();
     for (i, &(d, g)) in near.iter().enumerate() {
         let group = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).map_or("?".to_owned(), |r| format!("{:x}", r.0[0]));
-        *groups.entry(group.clone()).or_default() += 1;
+        let rel = m.call(n::GET_RELATIONSHIP_BETWEEN_PEDS, &Args::new().guid(player).guid(g)).map_or("?".to_owned(), |r| r.int().to_string());
+        groups.entry(group.clone()).or_insert((0, rel.clone())).0 += 1;
         if i >= SHOWN {
             continue;
         }
@@ -601,9 +605,9 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
                 None => " POLICE going".to_owned(),
             }
         };
-        lines.push(format!("{d:.0}m model {model} group {group} pop {pop}{mission}{who}{car}{swept}"));
+        lines.push(format!("{d:.0}m model {model} group {group} rel {rel} pop {pop}{mission}{who}{car}{swept}"));
     }
-    let tally: Vec<String> = groups.iter().map(|(g, n)| format!("{g} x{n}")).collect();
+    let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
     let mine = world::group_of(m, player).map_or("?".to_owned(), |g| format!("{g:x}"));
     let head = format!("you are in group {mine}; {} people within {range:.0} m; groups: {}", near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
     m.log(&format!("copprobe: {head}"));
