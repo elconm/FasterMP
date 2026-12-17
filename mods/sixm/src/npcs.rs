@@ -288,6 +288,100 @@ fn hold_cops(m: &Mod, on: bool) {
     }
 }
 
+/// The game's police: the `COP` relationship group, as GTA V numbered it
+/// (joaat "COP"). Read live on 1.0.2.1 with `copprobe` inside a police
+/// station: the officers there, and nobody else, were in it.
+const COP_GROUP: u32 = 0xA49E_591C;
+const COP_SWEEP_EVERY: Duration = Duration::from_millis(400);
+/// At most this many people and cars go a sweep: the retirement queue takes
+/// them a few at a time (puppets::retire_car).
+const COP_SWEEP_MOST: usize = 6;
+static COP_SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn is_cop_group(group: u64) -> bool {
+    group as u32 == COP_GROUP
+}
+
+/// Whose people the sweep may take: the game's own (population types below 7;
+/// the player reads 7 and a script's ped 8), nothing a player, a resource or
+/// sixm has, and nothing shared with other players.
+fn sweepable_cop(m: &Mod, g: Guid, player: Guid) -> bool {
+    g != player
+        && !puppets::is_puppet(g)
+        && !puppets::retired(g)
+        && !crate::skin::is_own(g)
+        && !crate::objects::is_object(g)
+        && !crate::is_ours(g)
+        && !is_shared(g)
+        && !made_by_a_script(m, g)
+        && !is(m, n::IS_ENTITY_A_MISSION_ENTITY, g)
+        && m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]))
+}
+
+/// A car may go with its police only when everyone in it is going too, and
+/// it is nobody's: not the player's, a resource's, shared or kept.
+fn car_goes(car_free: bool, occupants: &[Option<bool>]) -> bool {
+    car_free && occupants.iter().all(|o| o.is_none_or(|cop| cop))
+}
+
+#[test]
+fn only_the_police_and_cars_holding_only_police_go() {
+    assert!(is_cop_group(0xA49E_591C));
+    assert!(is_cop_group(0xFFFF_FFFF_A49E_591C), "the slot may come sign-extended");
+    assert!(!is_cop_group(0x7669_4550));
+    assert!(!is_cop_group(0xFFFF_FFFF_BAB1_EA96));
+    assert!(car_goes(true, &[Some(true), None, Some(true)]));
+    assert!(!car_goes(true, &[Some(true), Some(false)]), "someone else rides along");
+    assert!(!car_goes(false, &[Some(true)]), "the player's, or anything ours");
+}
+
+/// With `cops = false`: the game's police near this game, and the cars only
+/// they sit in, are retired as the shared crowd's are. Spawning is switched
+/// off too ([`hold_cops`]), but the game still sends some (2026-12-17: one
+/// patrol car within minutes): this takes those, however they came.
+fn sweep_cops(m: &Mod, player: Guid) {
+    {
+        let mut last = COP_SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|t| now.saturating_duration_since(t) < COP_SWEEP_EVERY) { return; }
+        *last = Some(now);
+    }
+    let Some(all) = crate::pool::peds() else { return };
+    let mine = world::vehicle_of(m, player);
+    let mut gone = 0;
+    for g in all {
+        if gone >= COP_SWEEP_MOST { break; }
+        if !world::exists(m, g) || !sweepable_cop(m, g, player) { continue; }
+        match world::vehicle_of(m, g) {
+            None => {
+                delete_ambient(m, g);
+                gone += 1;
+            }
+            Some(car) => {
+                let free = mine != Some(car)
+                    && !puppets::is_puppet(car)
+                    && !puppets::retired(car)
+                    && !crate::objects::is_object(car)
+                    && !crate::is_ours(car)
+                    && !crate::parked::protected_car(car)
+                    && !is(m, n::IS_ENTITY_A_MISSION_ENTITY, car);
+                let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car)).map_or(0, |r| r.int().clamp(0, 15));
+                let occupants: Vec<Option<bool>> = (-1..seats)
+                    .map(|seat| world::ped_in_seat(m, car, seat).map(|p| sweepable_cop(m, p, player)))
+                    .collect();
+                if !car_goes(free, &occupants) { continue; }
+                for seat in -1..seats {
+                    if let Some(p) = world::ped_in_seat(m, car, seat) {
+                        delete_ambient(m, p);
+                    }
+                }
+                delete_car(m, car);
+                gone += 1;
+            }
+        }
+    }
+}
+
 /// Disconnect and unload get one immediate attempt, even during backoff.
 pub fn release_population(m: &Mod) {
     hold_population(m, STOCK, true);
@@ -750,6 +844,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     }
     let Some(player) = game::player_ped(m) else { return };
     let Some(here) = game::coords(m, player) else { return };
+    if !street_cops(view.world_now()) {
+        sweep_cops(m, player);
+    }
     crate::parked::note_used(m, player);
     take_ghosts(m, player, here);
     // The server groups players near enough to see each other's world; alone
