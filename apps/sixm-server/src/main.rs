@@ -22,7 +22,7 @@
 //! (a weather type, hashed as the game hashes names) and `--no-ambient` (no
 //! game people or traffic). Lines typed into a running server change it:
 //! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`,
-//! `nameplates on|off`, `players`, `objects`, `remove <object id>`, `world`.
+//! `nameplates on|off`, `cops on|off`, `players`, `objects`, `remove <object id>`, `world`.
 //!
 //! Resources make the server's game (chat and the rest): folders in
 //! `--resources` (default `resources/`), started with the server; their
@@ -142,6 +142,9 @@ struct Args {
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
+    /// No new police of the game's own on the streets in free roam (cars and officers), in every game that can.
+    #[arg(long)]
+    no_cops: bool,
     /// Send a still player's poses and states 20 times a second, as before, not 4-5.
     #[arg(long)]
     no_idle_heartbeat: bool,
@@ -569,7 +572,7 @@ fn main() {
             let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, empty_world: args.empty_world,
                 empty_parts: Some(args.empty_world_parts), traffic: Some(args.traffic), people: Some(args.people),
                 // Unset sends nothing: only a server that hides names says so.
-                nameplates: args.no_nameplates.then_some(false), ..World::default() };
+                nameplates: args.no_nameplates.then_some(false), cops: args.no_cops.then_some(false), ..World::default() };
             if let Err(e) = set_time(&mut world, &args.time) {
                 return stop(format!("--time: {e}"));
             }
@@ -806,10 +809,11 @@ fn show(w: &World) -> String {
         (true, Some(p)) if p != larp_net::proto::EmptyParts::ALL => format!(", empty world (parts {})", empty_parts_off(p)),
         (true, _) => ", empty world".to_owned(),
     };
-    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}{mode}",
+    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}{mode}",
         w.hour, w.minute, if w.ambient { "on" } else { "off" },
         w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()),
-        if w.nameplates == Some(false) { "off" } else { "on" })
+        if w.nameplates == Some(false) { "off" } else { "on" },
+        if w.cops == Some(false) { "off" } else { "on" })
 }
 
 /// The admins, and the file they are kept in.
@@ -950,6 +954,10 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             "on" | "off" => show(&server.set_world(|w| w.nameplates = Some(rest == "on"))),
             _ => "nameplates on|off".into(),
         },
+        "cops" => match rest {
+            "on" | "off" => show(&server.set_world(|w| w.cops = Some(rest == "on"))),
+            _ => "cops on|off".into(),
+        },
         "anticheat" => match rest {
             "" => format!("anticheat: {}", server.anticheat().as_str()),
             "off" | "log" | "on" | "kick" => {
@@ -987,7 +995,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | cops on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,

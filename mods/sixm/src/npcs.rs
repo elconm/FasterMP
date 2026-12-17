@@ -258,18 +258,66 @@ fn hold_population(m: &Mod, next: Caps, force: bool) {
     }
 }
 
+/// The game's own street police (`SET_CREATE_RANDOM_COPS`), as last set by us:
+/// `None` while the game's own choice stands. Only a change is sent, and while
+/// they are off it is said again every second, in case a game script turned
+/// them back on.
+static COPS: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+const COPS_AGAIN: Duration = Duration::from_secs(1);
+
+/// Whether the game may make police: only a free roam server that said
+/// `cops = false` stops it.
+fn street_cops(world: Option<larp_net::World>) -> bool {
+    world.is_none_or(|w| w.cops != Some(false))
+}
+
+fn cops_due(held: Option<(bool, Instant)>, on: bool, now: Instant) -> bool {
+    match held {
+        None => !on,
+        Some((sent, at)) => sent != on || (!on && now.saturating_duration_since(at) >= COPS_AGAIN),
+    }
+}
+
+fn hold_cops(m: &Mod, on: bool) {
+    let mut held = COPS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !cops_due(*held, on, now) { return; }
+    // A failed call leaves the record as it was: the next tick tries again.
+    if m.call(n::SET_CREATE_RANDOM_COPS, &Args::new().bool(on)).is_some() {
+        *held = (!on).then_some((false, now));
+    }
+}
+
 /// Disconnect and unload get one immediate attempt, even during backoff.
 pub fn release_population(m: &Mod) {
     hold_population(m, STOCK, true);
+    hold_cops(m, true);
 }
 
 pub fn stock_tick(m: &Mod) {
     hold_population(m, STOCK, false);
+    hold_cops(m, true);
 }
 
 pub fn retry_restore(m: &Mod) {
-    let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some());
+    let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some())
+        || COPS.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if pending { stock_tick(m); }
+}
+
+#[test]
+fn street_cops_stop_only_when_the_server_says_so() {
+    let with = |cops| larp_net::World { cops, ..Default::default() };
+    assert!(street_cops(None));
+    assert!(street_cops(Some(with(None))), "an older server leaves them");
+    assert!(street_cops(Some(with(Some(true)))));
+    assert!(!street_cops(Some(with(Some(false)))));
+    let t = Instant::now();
+    assert!(!cops_due(None, true, t), "the game's own choice is left alone");
+    assert!(cops_due(None, false, t));
+    assert!(!cops_due(Some((false, t)), false, t));
+    assert!(cops_due(Some((false, t)), false, t + COPS_AGAIN), "said again while off");
+    assert!(cops_due(Some((false, t)), true, t), "given back");
 }
 
 #[test]
@@ -648,6 +696,7 @@ fn moving_scan_keeps_the_original_boundary() {
 /// Every tick while connected.
 pub fn tick(m: &Mod, client: &Client, view: &View) {
     if !crate::story::free(m) { return; }
+    hold_cops(m, street_cops(view.world_now()));
     let Some(me) = view.id else { return };
     if !world::screen_faded_in(m) {
         return;

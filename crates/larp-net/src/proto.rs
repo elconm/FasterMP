@@ -221,6 +221,9 @@ pub struct World {
     /// Other players' names, health and armour over their heads: `Some(false)` hides them in every game that reads this (older games still show them). `None` leaves each player's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nameplates: Option<bool>,
+    /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cops: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool { !value }
@@ -265,7 +268,7 @@ impl World {
 
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None, cops: None }
     }
 }
 

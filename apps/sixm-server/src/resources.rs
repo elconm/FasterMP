@@ -1595,6 +1595,7 @@ impl Host {
                 "traffic": w.traffic.map_or(1.0, |v| v.value()),
                 "people": w.people.map_or(1.0, |v| v.value()),
                 "nameplates": w.nameplates != Some(false),
+                "cops": w.cops != Some(false),
             }))
         })?;
         // The setters answer true, or false and why.
@@ -1606,6 +1607,11 @@ impl Host {
         let h = self.handle.clone();
         vm.function("world", "set_nameplates", move |_, on: bool| {
             h.set_world(|w| w.nameplates = Some(on));
+            Ok(true)
+        })?;
+        let h = self.handle.clone();
+        vm.function("world", "set_cops", move |_, on: bool| {
+            h.set_world(|w| w.cops = Some(on));
             Ok(true)
         })?;
         let h = self.handle.clone();

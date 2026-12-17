@@ -206,6 +206,7 @@ pub struct Config {
     ambient: Option<bool>,
     empty_world: Option<bool>,
     nameplates: Option<bool>,
+    cops: Option<bool>,
     empty_world_parts: Option<EmptyWorldParts>,
     wanted: Option<bool>,
     idle_heartbeat: Option<bool>,
@@ -611,6 +612,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("no_nameplates")
     {
         args.no_nameplates = !v;
+    }
+    if let Some(v) = c.cops
+        && !flag("no_cops")
+    {
+        args.no_cops = !v;
     }
     if let Some(w) = c.wanted
         && !flag("no_wanted")
@@ -1153,6 +1159,22 @@ mod tests {
         assert!(no_names(&server, "nameplates = false"));
         assert!(no_names(&["sixm-server", "--no-nameplates"], "nameplates = true"), "the flag wins");
         assert!(toml::from_str::<Config>("nameplates = 1").is_err());
+    }
+
+    #[test]
+    fn street_police_stay_unless_the_file_or_a_flag_says_off() {
+        let no_cops = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.no_cops
+        };
+        let server = ["sixm-server"];
+        assert!(!no_cops(&server, ""));
+        assert!(!no_cops(&server, TEMPLATE), "the template leaves the game's police on");
+        assert!(!no_cops(&server, "cops = true"));
+        assert!(no_cops(&server, "cops = false"));
+        assert!(no_cops(&["sixm-server", "--no-cops"], "cops = true"), "the flag wins");
+        assert!(toml::from_str::<Config>("cops = 1").is_err());
     }
 
     #[test]
