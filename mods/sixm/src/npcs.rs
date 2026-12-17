@@ -293,10 +293,14 @@ fn hold_cops(m: &Mod, on: bool) {
 /// station: the officers there, and nobody else, were in it.
 const COP_GROUP: u32 = 0xA49E_591C;
 const COP_SWEEP_EVERY: Duration = Duration::from_millis(400);
-/// At most this many people and cars go a sweep: the retirement queue takes
-/// them a few at a time (puppets::retire_car).
+/// At most this many people and cars together go a sweep (a car with two
+/// officers is three): the retirement queue takes them a few at a time
+/// (puppets::retire_car).
 const COP_SWEEP_MOST: usize = 6;
 static COP_SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long the last sweep took, and the longest since the game started: for
+/// `copprobe`, to check the cost in a busy place.
+static COP_SWEEP_TIME: Mutex<(Duration, Duration)> = Mutex::new((Duration::ZERO, Duration::ZERO));
 
 fn is_cop_group(group: u64) -> bool {
     group as u32 == COP_GROUP
@@ -322,10 +326,17 @@ fn sweepable_cop(m: &Mod, g: Guid, player: Guid) -> bool {
         && m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]))
 }
 
-/// A car may go with its police only when everyone in it is going too, and
-/// it is nobody's: not the player's, a resource's, shared or kept.
-fn car_goes(car_free: bool, occupants: &[Option<bool>]) -> bool {
-    car_free && occupants.iter().all(|o| o.is_none_or(|cop| cop))
+/// A car may go with its police only when it is nobody's (`car_free`), every
+/// seat was read, and everyone in it is police the sweep takes. `seats` is
+/// `None` when the number of seats or any seat could not be read; in it, a seat
+/// is `None` when confirmed empty and `Some(cop)` for whoever sits there.
+fn car_goes(car_free: bool, seats: Option<&[Option<bool>]>) -> bool {
+    car_free && seats.is_some_and(|s| s.iter().any(|o| o.is_some()) && s.iter().all(|o| o.is_none_or(|cop| cop)))
+}
+
+/// What a car's police cost the sweep's budget: each of them, and the car.
+fn car_cost(seats: &[Option<bool>]) -> usize {
+    seats.iter().flatten().count() + 1
 }
 
 #[test]
@@ -334,9 +345,21 @@ fn only_the_police_and_cars_holding_only_police_go() {
     assert!(is_cop_group(0xFFFF_FFFF_A49E_591C), "the slot may come sign-extended");
     assert!(!is_cop_group(0x7669_4550));
     assert!(!is_cop_group(0xFFFF_FFFF_BAB1_EA96));
-    assert!(car_goes(true, &[Some(true), None, Some(true)]));
-    assert!(!car_goes(true, &[Some(true), Some(false)]), "someone else rides along");
-    assert!(!car_goes(false, &[Some(true)]), "the player's, or anything ours");
+    assert!(car_goes(true, Some(&[Some(true), None, Some(true)])));
+    assert!(!car_goes(true, Some(&[Some(true), Some(false)])), "someone else rides along");
+    assert!(!car_goes(false, Some(&[Some(true)])), "the player's, or anything ours");
+    assert!(!car_goes(true, None), "a seat, or the number of seats, could not be read");
+    assert!(!car_goes(true, Some(&[None, None])), "nobody read in it at all");
+    assert_eq!(car_cost(&[Some(true), None, Some(true)]), 3);
+}
+
+/// Who sits in each seat of `car`, the driver's first, or `None` when the
+/// number of seats or any seat can't be read (`world::seat_occupant`, which
+/// tells an unread seat from an empty one).
+fn seats_of(m: &Mod, car: Guid) -> Option<Vec<Option<Guid>>> {
+    let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))?.int();
+    if !(0..=15).contains(&seats) { return None; }
+    (-1..seats).map(|seat| world::seat_occupant(m, car, seat)).collect()
 }
 
 /// With `cops = false`: the game's police near this game, and the cars only
@@ -350,10 +373,19 @@ fn sweep_cops(m: &Mod, player: Guid) {
         if last.is_some_and(|t| now.saturating_duration_since(t) < COP_SWEEP_EVERY) { return; }
         *last = Some(now);
     }
+    let began = Instant::now();
+    crate::timed(m, "npcs/cops", || sweep_cops_now(m, player));
+    let took = began.elapsed();
+    let mut t = COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    *t = (took, t.1.max(took));
+}
+
+fn sweep_cops_now(m: &Mod, player: Guid) {
     let Some(all) = crate::pool::peds() else { return };
     let mine = world::vehicle_of(m, player);
     let here = game::coords(m, player);
     let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
+    // People and cars taken this sweep: a car's police count each.
     let mut gone = 0;
     for g in all {
         if gone >= COP_SWEEP_MOST { break; }
@@ -364,29 +396,36 @@ fn sweep_cops(m: &Mod, player: Guid) {
             gone += 1;
             continue;
         };
-        // The car goes too when only police sit in it and it is nobody's;
-        // otherwise only the officer does.
+        // The car goes too only when it is nobody's, every seat was read, and
+        // everyone read in it is police. Otherwise only this officer does.
         let free = mine != Some(car)
             && !puppets::is_puppet(car)
+            && !puppets::retired(car)
             && !crate::objects::is_object(car)
             && !crate::is_ours(car)
             && !crate::parked::protected_car(car);
-        let seats = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car)).map_or(0, |r| r.int().clamp(0, 15));
-        let occupants: Vec<Option<bool>> = (-1..seats)
-            .map(|seat| world::ped_in_seat(m, car, seat).map(|p| sweepable_cop(m, p, player)))
-            .collect();
-        if car_goes(free, &occupants) {
-            m.log(&format!("cops: took a police car and {} in it {:.0} m away", occupants.iter().flatten().count(), far(car)));
-            for seat in -1..seats {
-                if let Some(p) = world::ped_in_seat(m, car, seat) {
+        let seated = seats_of(m, car);
+        let cops: Option<Vec<Option<bool>>> = seated.as_ref()
+            .map(|s| s.iter().map(|o| o.map(|p| sweepable_cop(m, p, player))).collect());
+        if car_goes(free, cops.as_deref()) {
+            let (Some(seated), Some(cops)) = (seated, cops) else { continue };
+            let cost = car_cost(&cops);
+            if gone + cost > COP_SWEEP_MOST && gone > 0 {
+                continue; // the next sweep, with its whole budget
+            }
+            if cost <= COP_SWEEP_MOST {
+                m.log(&format!("cops: took a police car and {} in it {:.0} m away", cost - 1, far(car)));
+                // Exactly those read above: nobody is looked for again.
+                for p in seated.into_iter().flatten() {
                     delete_ambient(m, p);
                 }
+                delete_car(m, car);
+                gone += cost;
+                continue;
             }
-            delete_car(m, car);
-        } else {
-            m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
-            delete_ambient(m, g);
         }
+        m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
+        delete_ambient(m, g);
         gone += 1;
     }
 }
@@ -572,7 +611,10 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
     }
     let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
     let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
-    let head = format!("you are in group {mine}; {} people within {range:.0} m; groups: {}", near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
+    let (last, worst) = *COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let head = format!("you are in group {mine}; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
+        last.as_secs_f64() * 1000.0, worst.as_secs_f64() * 1000.0,
+        near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
     m.log(&format!("copprobe: {head}"));
     for l in &lines {
         m.log(&format!("copprobe: {l}"));
