@@ -288,47 +288,6 @@ fn hold_cops(m: &Mod, on: bool) {
     }
 }
 
-/// The player belongs in `PLAYER`. A body a script gives the player (a new
-/// character's model, `skin.set`) can start in the group scripts' people start
-/// in, which the player and the street like (world::REL_GROUP_FRIEND): then
-/// nobody on the street can be hit or shot, and the enter button takes the
-/// back seat of someone's car instead of the driver's (2026-12-17). Checked
-/// once a second in free roam; only a wrong group is written, and said once.
-static GROUP_CHECKED: Mutex<Option<(Instant, Guid)>> = Mutex::new(None);
-/// When a fix was last said, and how many since.
-static GROUP_SAID: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
-
-fn group_fix(have: Option<u32>) -> bool {
-    have.is_some_and(|g| g != world::REL_GROUP_PLAYER)
-}
-
-#[test]
-fn only_a_known_wrong_group_is_put_right() {
-    assert!(group_fix(Some(world::REL_GROUP_FRIEND)));
-    assert!(!group_fix(Some(world::REL_GROUP_PLAYER)));
-    assert!(!group_fix(None), "unread: left alone");
-}
-
-fn keep_player_group(m: &Mod, player: Guid) {
-    {
-        let mut last = GROUP_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if last.is_some_and(|(t, _)| now.saturating_duration_since(t) < Duration::from_secs(1)) { return; }
-        *last = Some((now, player));
-    }
-    let have = world::group_of(m, player);
-    if group_fix(have) && world::set_group(m, player, world::REL_GROUP_PLAYER) {
-        let back = world::group_of(m, player);
-        let mut said = GROUP_SAID.lock().unwrap_or_else(|e| e.into_inner());
-        said.1 += 1;
-        let now = Instant::now();
-        if said.0.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10)) {
-            m.log(&format!("player: relationship group {:x} put back to PLAYER (now {}; {} fixes so far)", have.unwrap_or(0), back.map_or("?".into(), |g| format!("{g:x}")), said.1));
-            said.0 = Some(now);
-        }
-    }
-}
-
 /// The game's police: the `COP` relationship group, as GTA V numbered it
 /// (joaat "COP"). Read live on 1.0.2.1 with `copprobe` inside a police
 /// station: the officers there, and nobody else, were in it.
@@ -612,7 +571,7 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         lines.push(format!("{d:.0}m model {model} group {group} rel {rel} pop {pop}{mission}{who}{car}{swept}"));
     }
     let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
-    let mine = world::group_of(m, player).map_or("?".to_owned(), |g| format!("{g:x}"));
+    let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
     let head = format!("you are in group {mine}; {} people within {range:.0} m; groups: {}", near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
     m.log(&format!("copprobe: {head}"));
     for l in &lines {
@@ -910,7 +869,6 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     if !street_cops(view.world_now()) {
         sweep_cops(m, player);
     }
-    keep_player_group(m, player);
     crate::parked::note_used(m, player);
     take_ghosts(m, player, here);
     // The server groups players near enough to see each other's world; alone
