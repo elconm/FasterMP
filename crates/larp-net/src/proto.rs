@@ -3157,6 +3157,22 @@ mod weather_compat {
         let ServerMsg::Welcome { world, .. } = serde_json::from_str(welcome).unwrap() else { panic!("not a welcome") };
         assert_eq!(world.nameplates, Some(false));
     }
+
+    #[test]
+    fn street_police_are_one_optional_field_both_ways() {
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":true}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.cops, None, "an older server says nothing");
+        assert!(serde_json::to_value(w).unwrap().get("cops").is_none(), "nothing new is sent unless set");
+        w.cops = Some(false);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["cops"], false);
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        #[derive(Deserialize)]
+        struct Legacy { hour: u8, ambient: bool }
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.hour, l.ambient), (9, true), "an older game skips it");
+    }
 }
 
 /// Who may use a family of the F9 console's tools on a server: `[console]`
