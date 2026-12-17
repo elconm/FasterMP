@@ -1790,6 +1790,20 @@ fn with_rt<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
     f(&mut RT.lock().unwrap_or_else(|e| e.into_inner()).0)
 }
 
+/// The people resources stand now (`peds.place`, and the race's organizers),
+/// for what clears people to leave alone. `None` while the resources are busy:
+/// then nothing should be cleared this time.
+pub(crate) fn placed_people() -> Option<std::collections::HashSet<Guid>> {
+    let rt = match RT.try_lock() {
+        Ok(rt) => rt,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let mut held = rt.0.race_organizers.held();
+    held.extend(rt.0.placed_peds.others().people().iter().copied());
+    Some(held)
+}
+
 /// A network event for the resources (from `net`'s tick, which holds the
 /// connection's lock: they run at [`tick`]).
 static VOICE_WIDEBAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

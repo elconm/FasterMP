@@ -955,6 +955,13 @@ pub(crate) fn to_dress<'a>(
         .collect()
 }
 
+impl Others {
+    /// The people these sets stand.
+    pub(crate) fn people(&self) -> &HashSet<Guid> {
+        &self.held
+    }
+}
+
 impl Placed {
     /// What these sets hold, for the race's own set to keep away from.
     pub(crate) fn others(&self) -> Others {
