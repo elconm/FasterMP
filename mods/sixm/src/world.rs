@@ -478,6 +478,20 @@ pub(crate) fn combat_read(m: &Mod, ped: Guid) -> Option<bool> {
 /// the same flags: 5 of 5 tries against 0 of 5 here (measured 2026-12-13).
 pub(crate) const REL_GROUP_FRIEND: u32 = 0xA448_EF1C;
 
+/// The player's own relationship group, `PLAYER` (joaat), the one the game's
+/// people are strangers to.
+pub(crate) const REL_GROUP_PLAYER: u32 = 0x6F07_83F5;
+
+/// The relationship group `ped` is in, if it can be read.
+pub(crate) fn group_of(m: &Mod, ped: Guid) -> Option<u32> {
+    m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped)).map(|r| r.uint())
+}
+
+/// Puts `ped` in `group`; whether the call ran.
+pub(crate) fn set_group(m: &Mod, ped: Guid, group: u32) -> bool {
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(group)).is_some()
+}
+
 /// `CPedConfigFlags` cleared/set for friendly remote drivers so non-story ped
 /// models are never treated as hostile targets to carjack.
 const FLAG_IS_ENEMY: i32 = 183;
