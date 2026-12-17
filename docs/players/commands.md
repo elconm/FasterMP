@@ -109,6 +109,7 @@ apply, including permissions on commands sent through `execute`.
 | `autojoin` | `[on/off]` | Show or change whether to rejoin at startup. |
 | `discord` | `on` or `off` | Shows SixM on your Discord profile, or stops. On unless you turn it off. |
 | `disconnect` | none | Leave and clear the remembered server. |
+| `reconnect` | none | Leave and join the same server again, with the same certificate pin. After a dropped connection, the server joined last. Nothing of the old session is kept, as when joining another server. |
 | `quit` | none | Close the game, as the cross of its window does. The server is told you left. |
 | `story` | `[on/off]` | Check mode, switch to story (on) or free roam (off). Switching loads your last save. |
 | `save` | `[new/own]` | Check which save free roam started from. It starts afresh from the save SixM brings every time it loads, and keeps nothing it saves. `own` starts it from a copy of your story instead, each time; `new` goes back to the save SixM brings. |
@@ -165,6 +166,7 @@ commands you don't understand.
 | `outfit` | `[numeric-player-id]` | Inspect clothing data, not change clothes. |
 | `blips` | none | Report player and race marker state, not toggle it. |
 | `doorprobe` | `[metres]` | Lists nearby registered doors on the supported title build. Defaults to 50 metres and accepts 1?250. |
+| `copprobe` | `[metres]` | Lists the people near you (80 metres unless given, 1-300), nearest first, with model, relationship group, population type and the car they sit in, then how many there are of each group. Also written to the log. Reads only. |
 | `dooropen` | `[ratio]` | Tests the nearest unlocked registered door in empty-world Free Roam. Ratio defaults to 1 and accepts -1 to 1. |
 | `iplnear` | `[metres]` | Lists IPL hashes near the player by cached chunk bounds. Defaults to 100 metres and accepts 1?500. |
 | `blipstyle` | `<style>[:<sprite>] ...`, `clear`, `remove <handle> ...`, `list [n]`, `dump <handle>` | For testing: make blips of a style (a name or `0x` hash, with a sprite after a colon) ahead of you, or list the game's blips nearest you with their style and sprite. |

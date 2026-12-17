@@ -418,6 +418,53 @@ pub fn riders(m: &Mod) -> String {
     format!("{} peds, {} in vehicles: {}", all.len(), said.len(), said.join(", "))
 }
 
+/// `mod sixm copprobe [metres]`: the people near, nearest first, with what could
+/// tell the game's police apart from everyone else (their model, relationship
+/// group and population type, and what they drive), then how many of each
+/// group. Reads only; nothing is changed.
+pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
+    const SHOWN: usize = 20;
+    let range = match range {
+        None => 80.0,
+        Some(t) => t.parse::<f32>().ok().filter(|v| (1.0..=300.0).contains(v)).ok_or("copprobe [metres, 1-300]")?,
+    };
+    let player = game::player_ped(m).ok_or("no player")?;
+    let here = game::coords(m, player).ok_or("no player")?;
+    let all = crate::pool::peds().ok_or("this build's ped list is not known")?;
+    let mut near: Vec<(f32, Guid)> = all.into_iter()
+        .filter(|&g| g != player)
+        .filter_map(|g| game::coords(m, g).map(|at| (at.distance(here), g)))
+        .filter(|(d, _)| *d <= range)
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lines = Vec::new();
+    for (i, &(d, g)) in near.iter().enumerate() {
+        let group = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).map_or("?".to_owned(), |r| format!("{:x}", r.0[0]));
+        *groups.entry(group.clone()).or_default() += 1;
+        if i >= SHOWN {
+            continue;
+        }
+        let model = world::model_of(m, g).map_or("?".to_owned(), |v| format!("{v:016x}"));
+        let pop = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map_or("?".to_owned(), |r| r.int().to_string());
+        let who = if puppets::is_puppet(g) { " player" } else { "" };
+        let car = world::vehicle_of(m, g).map_or(String::new(), |v| format!(
+            " {} car {}",
+            if world::ped_in_seat(m, v, -1) == Some(g) { "drives" } else { "rides" },
+            world::model_of(m, v).map_or("?".to_owned(), |c| format!("{c:016x}")),
+        ));
+        lines.push(format!("{d:.0}m model {model} group {group} pop {pop}{who}{car}"));
+    }
+    let tally: Vec<String> = groups.iter().map(|(g, n)| format!("{g} x{n}")).collect();
+    let head = format!("{} people within {range:.0} m; groups: {}", near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
+    m.log(&format!("copprobe: {head}"));
+    for l in &lines {
+        m.log(&format!("copprobe: {l}"));
+    }
+    lines.insert(0, head);
+    Ok(lines.join("\n"))
+}
+
 fn is(m: &Mod, native: u64, g: Guid) -> bool {
     m.call(native, &Args::new().guid(g)).is_some_and(|r| r.bool())
 }

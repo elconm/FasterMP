@@ -389,6 +389,43 @@ fn only_an_accepted_join_replaces_the_last_destination_and_pin() {
     assert_eq!(joined_note(&accepted, None, None), None);
 }
 
+/// `mod sixm reconnect`: leave and join again the server in use, or else the
+/// one joined last, with the same certificate pin and Fluxer choice. The same
+/// path as joining another server, so nothing of the old session is kept.
+pub fn reconnect(m: &Mod) -> Result<String, String> {
+    let (server, pin, share) = {
+        let n = net();
+        (n.server.clone(), n.pin.clone(), n.share_fluxer)
+    };
+    let (addr, pin, share) = match server {
+        Some(addr) => (addr, pin, share),
+        None => {
+            let last = std::fs::read_to_string(m.data_dir().join(LAST_FILE)).unwrap_or_default();
+            let (addr, pin) = last_parts(&last).ok_or("no server to reconnect to: join one first")?;
+            (addr, pin, false)
+        }
+    };
+    connect_listed(m, &addr, pin.as_deref(), share).map(|said| format!("reconnecting: {said}"))
+}
+
+/// The address and pin `joined_note` kept, if any.
+fn last_parts(note: &str) -> Option<(String, Option<String>)> {
+    let mut parts = note.split_whitespace();
+    let addr = parts.next()?.to_owned();
+    Some((addr, parts.next().map(str::to_owned)))
+}
+
+#[test]
+fn reconnect_reads_back_what_a_join_kept() {
+    let accepted = Event::Connected { id: 1, players: 0 };
+    let kept = joined_note(&accepted, Some("192.0.2.1:30120"), Some("ab12")).unwrap();
+    assert_eq!(last_parts(&kept), Some(("192.0.2.1:30120".into(), Some("ab12".into()))));
+    let kept = joined_note(&accepted, Some("192.0.2.1:30120"), None).unwrap();
+    assert_eq!(last_parts(&kept), Some(("192.0.2.1:30120".into(), None)));
+    assert_eq!(last_parts(""), None);
+    assert_eq!(last_parts("  \n"), None);
+}
+
 /// A new client to `addr`, kept as the one in use.
 fn open(m: &Mod, addr: &str) -> Result<String, String> {
     let identity = Identity::load_or_create(&m.data_dir().join("identity.key")).map_err(|e| format!("Check profile access. Keep the identity file. {e}"))?;

@@ -796,6 +796,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "join" => browse::join(m, &w.collect::<Vec<_>>()),
         "streams" => net::streams(w.next(),w.next()),
         "disconnect" => Ok(if net::disconnect_and_clear(m) { "disconnected".into() } else { "was not connected".into() }),
+        "reconnect" => net::reconnect(m),
         "players" => Ok(net::players()),
         "serverradio" => server_radio::command(m, w.next()),
         "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
@@ -893,6 +894,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "handover" => Ok(npcs::set_handover(w.next() != Some("off"))),
         "peds" => Ok(parked::peds_report(m)),
         "riders" => Ok(npcs::riders(m)),
+        "copprobe" => npcs::cop_probe(m, w.next()),
         "flightlog" => {
             let on = w.next() != Some("off");
             puppets::FLIGHTLOG.store(on, std::sync::atomic::Ordering::Relaxed);
