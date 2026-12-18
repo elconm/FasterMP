@@ -240,6 +240,8 @@ struct Shared {
     /// What each other resource asked the map to show (`map.marks`), by
     /// resource name.
     map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
+    /// The numbers each resource put on the map (`map.numbers`).
+    map_numbers: crate::map_numbers::Wanted,
     /// The ground markers each resource asked for (`marker.set`).
     markers: crate::world_markers::Wanted,
     /// The lights each resource keeps (`light.set`).
@@ -394,6 +396,7 @@ impl Shared {
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
         self.map_marks.remove(owner);
+        self.map_numbers.release(owner);
         self.release_peds(owner);
 
         crate::labels::release(owner);
@@ -686,6 +689,20 @@ fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(
             sh.map_marks.insert(owner.clone(), marks);
         }
         Ok(true)
+    })
+}
+
+/// `map.numbers(list, options)`: this resource's numbers on the map
+/// ([`crate::map_numbers`]), in place of the last list. Nil or an empty list
+/// takes them off. False when this build can't draw them.
+fn map_numbers(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("map", "numbers", move |_, (list, options): (Option<Table>, Option<Table>)| {
+        let asked = crate::map_numbers::parse(list, options)?;
+        if supported {
+            shared.borrow_mut().map_numbers.set(&owner, asked);
+        }
+        Ok(supported)
     })
 }
 
@@ -1951,6 +1968,8 @@ struct Runtime {
     race_marks: crate::race::RaceMarks,
     /// The game's blips and checkpoints for `map.marks`, all resources together.
     map_marks: crate::race::RaceMarks,
+    /// The game's blips for `map.numbers`, all resources together.
+    map_numbers: crate::map_numbers::Numbers,
     /// The game's ground markers for `marker.set`, all resources together.
     markers: crate::world_markers::Markers,
     race_organizers: crate::race_organizers::Organizers,
@@ -2378,6 +2397,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
             let mine = crate::race::merged(&s.map_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
+            rt.map_numbers.tick(m, &s.map_numbers);
             rt.race_organizers.see(rt.placed_peds.others());
 
             rt.markers.step(m, &s.markers);
@@ -2532,6 +2552,7 @@ pub fn stop_all(m: &Mod) {
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
+        rt.map_numbers.clear(m);
         crate::labels::release_all();
 
         rt.shared.borrow_mut().markers.release_all();
@@ -2590,7 +2611,7 @@ pub fn unload(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report()))
+    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
 }
 
 pub fn report() -> String {
@@ -2997,6 +3018,7 @@ impl Runtime {
         }
         // Its map marks go with it; the next tick takes them off the map.
         s.map_marks.remove(name);
+        s.map_numbers.release(name);
         // So do the people it placed: those that have stood their time at
         // once, the rest as they come.
         s.release_peds(name);
@@ -3873,6 +3895,7 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
+        map_numbers(vm, &self.shared, crate::map_numbers::supported(m))?;
         placed_peds(vm, &self.shared, crate::race::supported(m))?;
 
         label_calls(vm)?;
@@ -5292,7 +5315,7 @@ mod input_tests {
 
     use super::{
         Change, HEALTH_LIMIT, Json, Limits, LocalWantedEvent, REVIVE_RANGE, Rc, RefCell, Shared,
-        Vm, from_page, health_amount, input_claims, label_calls, map_marks, map_part, ped_set,
+        Vm, from_page, health_amount, input_claims, label_calls, map_marks, map_numbers, map_part, ped_set,
         placed_peds, revive_point, run_started, wanted_calls, wanted_level_arg, weapon_hex,
     };
     use larp_mod_api::{Panel, Surface, Tone, Vector3};
@@ -7490,6 +7513,35 @@ mod input_tests {
             vm.eval("seen_busted").unwrap(),
             serde_json::json!("10.0,-20.5,4.0:3")
         );
+    }
+
+    #[test]
+    fn map_numbers_belong_to_their_resource() {
+        let vm = Vm::new("postal", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_numbers(&vm, &shared, true).unwrap();
+        let on = |owner: &str| shared.borrow().map_numbers.count(owner);
+        // A failed start takes off what it put up.
+        vm.load(
+            "first",
+            r#"assert(map.numbers({{x=1, y=2, number=3012}, {x=9, y=2, number=3013}}, {label="Postal"}))"#,
+        )
+        .unwrap();
+        assert!(vm.load("second", "error('bad')").is_err());
+        assert_eq!(on("postal"), 2);
+        shared.borrow_mut().release_failed_start("postal");
+        assert_eq!(on("postal"), 0);
+        // A wrong list changes nothing; nil takes them off.
+        vm.load("third", r#"assert(map.numbers({{x=1, y=2, number="0042"}}))"#).unwrap();
+        assert!(vm.load("fourth", r#"map.numbers({{x=1, y=2, number="B12"}})"#).is_err());
+        assert_eq!(on("postal"), 1);
+        vm.load("fifth", "assert(map.numbers(nil))").unwrap();
+        assert_eq!(on("postal"), 0);
+        // A build that can't draw them says so.
+        let old = Vm::new("old", Limits::CLIENT, |_| {}).unwrap();
+        map_numbers(&old, &shared, false).unwrap();
+        old.load("first", "assert(map.numbers({{x=1, y=2, number=1}}) == false)").unwrap();
+        assert_eq!(on("old"), 0);
     }
 
     #[test]

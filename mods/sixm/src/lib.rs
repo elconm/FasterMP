@@ -33,6 +33,8 @@ mod ghost_cars;
 mod game_phone;
 mod phone_held;
 mod game_picture;
+mod map_numbers;
+mod map_zoom;
 mod game_text;
 mod browse;
 mod combat;
@@ -524,6 +526,7 @@ fn main(m: Mod, provider: *const ()) {
     m.on_unload(game_picture::unhook);
     m.on_unload(game_phone::unhook);
     m.on_unload(game_text::stop);
+    m.on_unload(map_zoom::stop);
     let replier = m.clone();
     m.on_command("sixm", move |line| {
         let answer = command(&replier, line).unwrap_or_else(|e| format!("error: {e}"));
