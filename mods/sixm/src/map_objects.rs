@@ -28,9 +28,12 @@ use larp_mod_api::{Args, Guid, Mod, Vector3, game};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The most entries of one resource, and of all, as the server allows them.
-const PER_RESOURCE: usize = 2048;
-const ALL: usize = 8192;
+/// The most entries of one resource, as the server allows them, and of all resources.
+const PER_RESOURCE: usize = sixm_script::content::MAX_MAP_ENTRIES;
+const ALL: usize = 131_072;
+/// The side of a cell of the entries' grid (m): a look only goes through the cells within reach
+/// of the player and the entries in play, however many a map has.
+const CELL: f32 = 128.0;
 /// The most objects of map files in this game at once: the nearest ones.
 const SHOWN_MAX: usize = 400;
 /// The most objects asked for in one look (a frame's worth of work).
@@ -148,6 +151,54 @@ struct Placer {
     check_from: usize,
     /// Where the hides' look goes on from.
     hide_from: usize,
+    /// Entry indices by cell ([`CELL`]), and the farthest any entry is wanted from (m).
+    grid: std::collections::HashMap<(i32, i32), Vec<u32>>,
+    reach: f32,
+    /// Entries in play: asked for, loading, shown or waiting. Every other one is away or refused.
+    live: Vec<usize>,
+    /// The entries changed (added or removed): the grid and the live list are made again.
+    dirty: bool,
+}
+
+fn cell_of(pos: [f32; 3]) -> (i32, i32) {
+    ((pos[0] / CELL).floor() as i32, (pos[1] / CELL).floor() as i32)
+}
+
+/// The grid and the live list made again from the entries.
+fn index(p: &mut Placer) {
+    p.grid.clear();
+    p.reach = 0.0;
+    p.live.clear();
+    for (i, e) in p.entries.iter().enumerate() {
+        p.grid.entry(cell_of(e.spec.pos)).or_default().push(i as u32);
+        p.reach = p.reach.max(e.spec.distance + KEEP_BEYOND);
+        if in_play(e.state) {
+            p.live.push(i);
+        }
+    }
+    p.dirty = false;
+}
+
+fn in_play(s: State) -> bool {
+    !matches!(s, State::Away | State::Refused)
+}
+
+/// The entries a look goes through: those in play and those in the cells within reach of `me`,
+/// in order, once each.
+fn near(p: &Placer, me: Vector3) -> Vec<usize> {
+    let mut out = p.live.clone();
+    let r = (p.reach / CELL).ceil() as i32 + 1;
+    let (cx, cy) = cell_of([me.x, me.y, 0.0]);
+    for x in cx - r..=cx + r {
+        for y in cy - r..=cy + r {
+            if let Some(list) = p.grid.get(&(x, y)) {
+                out.extend(list.iter().map(|&i| i as usize));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 static PLACER: Mutex<Option<Placer>> = Mutex::new(None);
@@ -249,6 +300,7 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
             m.log(&format!("map objects: [{owner}] {} objects", specs.len()));
         }
         p.entries.extend(specs.into_iter().map(|spec| Entry { owner: owner.to_owned(), generation, spec, state: State::Away }));
+        p.dirty = true;
     });
 }
 
@@ -337,6 +389,8 @@ fn v3(a: [f32; 3]) -> Vector3 {
 /// Slots as title+0x4C129C0 reads them (as `held` makes its objects); the
 /// last is the id box's type.
 fn ask(m: &Mod, s: &Spec) {
+    // A grown shape's boxes first: an object keeps the box it was made with.
+    crate::own_models::fit_model(m, s.model);
     let args = Args::new().u64(s.model).vector(v3(s.pos)).bool(false).bool(false).bool(false).bool(false).bool(false)
         .int(0).u64(0).u64(world::ID_BOX);
     m.call(n::CREATE_OBJECT, &args);
@@ -389,14 +443,16 @@ fn object_model(m: &Mod, model: u64) -> Option<bool> {
 /// Another request of the same model near entry `me` still open (asked, an earlier entry
 /// loading, or given up on but maybe still coming): the two could find each other's object.
 /// Loading entries only hold back later ones, so neighbours that load together go in turn.
-fn crowded(p: &Placer, me: usize) -> bool {
-    crowded_in(&p.entries, &p.late, me)
+fn crowded(p: &Placer, look: &[usize], me: usize) -> bool {
+    crowded_in(&p.entries, look, &p.late, me)
 }
 
-fn crowded_in(entries: &[Entry], late: &[(Spec, Instant)], me: usize) -> bool {
+/// `look`: the entries to compare with; every open request is among them.
+fn crowded_in(entries: &[Entry], look: &[usize], late: &[(Spec, Instant)], me: usize) -> bool {
     let s = &entries[me].spec;
     let near = |o: &Spec| o.model == s.model && dist(o.pos, v3(s.pos)) <= 2.0 * FIND_WITHIN;
-    entries.iter().enumerate().any(|(i, e)| {
+    look.iter().any(|&i| {
+        let e = &entries[i];
         i != me
             && (matches!(e.state, State::Asked(_)) || (i < me && matches!(e.state, State::Loading(_))))
             && near(&e.spec)
@@ -417,6 +473,18 @@ fn settle(m: &Mod, g: Guid, s: &Spec) {
     m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(g).bool(s.solid).bool(false));
     m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(s.model));
 }
+
+/// The models map files place, each once.
+pub(crate) fn models() -> Vec<u64> {
+    with(|p| {
+        let mut out: Vec<u64> = p.entries.iter().map(|e| e.spec.model).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    })
+}
+
+
 
 /// Looks at the entries every [`LOOK_EVERY`]: makes, finds, keeps and removes.
 pub fn tick(m: &Mod, now: Instant) {
@@ -501,6 +569,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             false
         });
+        p.dirty = true;
         p.late.extend(late);
         p.leaving = leaving
             .into_iter()
@@ -522,11 +591,15 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         });
     }
     let Some(me) = me else { return };
-    let len = p.entries.len();
+    if p.dirty {
+        index(p);
+    }
+    let look = near(p, me);
+    let len = look.len();
     // Shown: still there (a few a look), still wanted.
     let mut checked = 0;
     for k in 0..len {
-        let i = (p.check_from + k) % len.max(1);
+        let i = look[(p.check_from + k) % len.max(1)];
         let e = &mut p.entries[i];
         let State::Shown(g) = e.state else { continue };
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
@@ -544,11 +617,11 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
     // most ASK_A_LOOK.
     let mut busy = 0;
     let mut asks = 0;
-    for i in 0..len {
+    for &i in &look {
         let spec = p.entries[i].spec;
         match p.entries[i].state {
             State::Asked(at) => {
-                let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+                let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
                 if let Some(g) = made(m, &spec, &taken) {
                     settle(m, g, &spec);
                     p.entries[i].state = State::Shown(g);
@@ -566,11 +639,11 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                     // Gone out of reach while it loaded.
                     unload(m, spec.model);
                     p.entries[i].state = State::Away;
-                } else if asks >= ASK_A_LOOK || crowded(p, i) {
+                } else if asks >= ASK_A_LOOK || crowded(p, &look, i) {
                     // Its turn comes at a later look.
                     busy += 1;
                 } else if world::load_model(m, spec.model) {
-                    let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+                    let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
                     if site_empty(m, &spec, &taken) {
                         ask(m, &spec);
                         asks += 1;
@@ -593,8 +666,8 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         }
     }
     // Wanted and not in the game: the nearest, within the room left.
-    let shown_now = p.entries.iter().filter(|e| matches!(e.state, State::Shown(_))).count();
-    let wanted: Vec<(usize, f32)> = p.entries.iter().enumerate()
+    let shown_now = look.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_))).count();
+    let wanted: Vec<(usize, f32)> = look.iter().map(|&i| (i, &p.entries[i]))
         .filter(|(_, e)| e.state == State::Away)
         .map(|(i, e)| (i, dist(e.spec.pos, me)))
         .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
@@ -621,10 +694,10 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
         }
         // Never beside an open request of the same model, never where something of it stands.
-        if crowded(p, i) {
+        if crowded(p, &look, i) {
             continue;
         }
-        let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+        let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
         if !site_empty(m, &spec, &taken) {
             p.entries[i].state = State::Wait(now + RETRY_AFTER);
             continue;
@@ -635,6 +708,8 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             p.entries[i].state = State::Asked(now);
         }
     }
+    // In play from now on: only entries this look went through can have come into play.
+    p.live = look.into_iter().filter(|&i| in_play(p.entries[i].state)).collect();
 }
 
 /// What `mod sixm maps` shows: entries and objects in the game, by resource.
@@ -751,16 +826,37 @@ mod tests {
         let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), generation: 1, spec: spec(x, model), state };
         // Two loading side by side: the first goes, the second waits for it.
         let e = vec![entry(0.0, 7, State::Loading(now)), entry(1.0, 7, State::Loading(now))];
-        assert!(!crowded_in(&e, &[], 0));
-        assert!(crowded_in(&e, &[], 1));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));
+        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 1));
         // An asked one holds back every neighbour; another model or a far one doesn't.
         let e = vec![entry(0.0, 7, State::Away), entry(1.0, 7, State::Asked(now)), entry(1.0, 8, State::Away), entry(9.0, 7, State::Away)];
-        assert!(crowded_in(&e, &[], 0));
-        assert!(!crowded_in(&e, &[], 2));
-        assert!(!crowded_in(&e, &[], 3));
+        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 2));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 3));
         // A given-up request may still bring its object: it holds back too.
         let e = vec![entry(0.0, 7, State::Away)];
-        assert!(crowded_in(&e, &[(spec(0.5, 7), now)], 0));
-        assert!(!crowded_in(&e, &[(spec(0.5, 8), now)], 0));
+        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[(spec(0.5, 7), now)], 0));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[(spec(0.5, 8), now)], 0));
+    }
+
+    #[test]
+    fn a_look_goes_through_near_entries_and_those_in_play_only() {
+        let at = |x: f32, y: f32| Spec { model: 1, pos: [x, y, 0.0], rotation: [0.0; 3], solid: true, frozen: true, distance: 150.0 };
+        let mut p = Placer::default();
+        // A 100 km line of entries 50 m apart: 2001 of them.
+        for k in 0..=2000 {
+            p.entries.push(Entry { owner: "a".into(), generation: 1, spec: at(k as f32 * 50.0, 0.0), state: State::Away });
+        }
+        // One shown far behind the player: still looked at, to be taken away.
+        p.entries[2000].state = State::Shown(Guid::default());
+        index(&mut p);
+        let look = near(&p, v3([10_000.0, 0.0, 0.0]));
+        assert!(look.contains(&2000), "in play");
+        assert!(look.contains(&200) && look.contains(&197) && look.contains(&203), "within reach");
+        // Nothing within reach is left out, and far entries are not gone through.
+        let reach = |i: usize| (p.entries[i].spec.pos[0] - 10_000.0).abs() <= p.reach;
+        assert!((0..p.entries.len()).filter(|&i| reach(i)).all(|i| look.contains(&i)));
+        assert!(look.len() < 40, "{}", look.len());
+        assert!(look.windows(2).all(|w| w[0] < w[1]));
     }
 }

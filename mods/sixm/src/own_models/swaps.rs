@@ -111,10 +111,47 @@ fn triangles(b: &mut [u8], n: usize, p: &Part) -> R<()> {
     )?;
     faces(b, n, &p.triangles)
 }
+/// Each stock cluster's culling sphere made to hold the corners now in it, `at` slot by slot
+/// ([`super::grow::cluster_bounds`]): a stock sphere around our corners would hide them.
+fn rebound(b: &mut [u8], n: usize, at: impl Fn(usize) -> [f32; 3]) -> R<()> {
+    let (k, _) = header(b, n)?;
+    let mut vi = 0;
+    for j in 0..k {
+        let record = 12 + 16 * j;
+        let a = word(b, record)?;
+        let nv = (a & 127) as usize + 1;
+        if vi + nv > n {
+            return Err("unsupported cluster counts");
+        }
+        let [radius, b0, b1] = super::grow::cluster_bounds((vi..vi + nv).map(&at));
+        for (o, w) in [(0, a & 0xFFFF | radius), (8, b0), (12, b1)] {
+            b[record + o..record + o + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        vi += nv;
+    }
+    Ok(())
+}
 /// Every face of the stock layout collapsed to a point: nothing drawn, nothing stretched. For a
 /// part whose corners were already ours when its faces turned out not to fit.
 fn collapsed(b: &mut [u8], n: usize) -> R<()> {
     faces(b, n, &[])
+}
+/// A triangle half with every face's three corners set to the cluster's first: nothing drawn,
+/// whatever corners lie under it. Only the header is read.
+fn points_only(b: &[u8]) -> Option<Vec<u8>> {
+    let k = (word(b, 0).ok()? ^ 0x8000_0000) as usize;
+    let t = word(b, 4).ok()? as usize;
+    let start = 12 + 16 * k;
+    if !(1..=2048).contains(&k) || t > MAX_TRIANGLES || start + 4 * t > b.len() {
+        return None;
+    }
+    let mut out = b.to_vec();
+    for r in 0..t {
+        let at = start + 4 * r;
+        let w = word(&out, at).ok()? & !0x1F_FFFF;
+        out[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    Some(out)
 }
 pub(super) fn header(b: &[u8], n: usize) -> R<(usize, usize)> {
     let k = (word(b, 0)? ^ 0x80000000) as usize;
@@ -258,6 +295,7 @@ impl Swaps {
         let mut new_v = v.clone();
         let mut new_t = t.clone();
         triangles(&mut new_t, n, p)?;
+        rebound(&mut new_t, n, |i| p.corners.get(i).unwrap_or(&p.corners[0]).position)?;
         points(&mut new_v, p, s, n)?;
         for (before, after) in [(v, new_v), (t, new_t)] {
             self.0.push(Entry {
@@ -326,8 +364,14 @@ struct Half {
 #[derive(Default)]
 struct Big {
     plan: Option<grow::Plan>,
-    corners: std::sync::OnceLock<Option<(Grown, grow::Plan)>>,
+    /// The corner half, its plan and its triangle half's block, built together.
+    corners: std::sync::OnceLock<Option<(Grown, grow::Plan, Vec<u8>)>>,
     triangles: std::sync::OnceLock<Option<Grown>>,
+    /// The stock triangle half with every face a point: for the one load whose grown corners
+    /// went in and whose triangles then couldn't.
+    collapsed: std::sync::OnceLock<Option<Vec<u8>>>,
+    /// The same, handed out of place where the stock block can't be written.
+    collapsed_out: std::sync::OnceLock<Option<Grown>>,
 }
 /// Swaps that need no capture: a block of a listed length is hashed, and on a match our shape is
 /// fitted into a copy of it there and then. The corner half comes first and gives the triangle
@@ -384,7 +428,7 @@ impl Lazy {
             .enumerate()
             .map(|(i, h)| {
                 let grown = self.big[i].triangles.get().and_then(Option::as_ref).map(|t| {
-                    let [k, tr, n] = self.big[i].corners.get().and_then(Option::as_ref).map_or([0; 3], |(_, p)| p.counts());
+                    let [k, tr, n] = self.big[i].corners.get().and_then(Option::as_ref).map_or([0; 3], |(_, p, _)| p.counts());
                     format!(" grown {n} corners {tr} triangles {k} clusters ({} bytes)", t.len())
                 });
                 format!(
@@ -396,11 +440,26 @@ impl Lazy {
                 )
             })
             .chain((self.unmatched.load(Relaxed) > 0).then(|| format!("{} grown corners without their triangles", self.unmatched.load(Relaxed))))
+            .chain({
+                let blanked = super::hook::BLANKED.load(Relaxed);
+                (blanked > 0).then(|| format!("{blanked} triangle halves refused over grown corners, drawn as nothing"))
+            })
             .collect::<Vec<_>>()
             .join("; ")
     }
+    /// The shapes of the corner halves grown so far: what the game's boxes must hold.
+    pub(super) fn shapes(&self) -> Vec<super::bounds::Shape> {
+        self.big
+            .iter()
+            .filter_map(|b| b.corners.get().and_then(Option::as_ref))
+            .filter_map(|(g, _, _)| super::bounds::Shape::of(g.bytes()))
+            .collect()
+    }
     /// The corner half grown, if the part's table holds the stock corner count and its planes.
     fn grown_corners(&self, h: &Half, b: &[u8], at: &dyn Site) -> Option<&Grown> {
+        if self.failed[h.pair].load(Relaxed) {
+            return None;
+        }
         let big = &self.big[h.pair];
         let plan = big.plan.as_ref()?;
         let (n0, _) = layout(b).ok()?;
@@ -409,24 +468,31 @@ impl Lazy {
             .get_or_init(|| {
                 let padded = plan.padded(n0).ok()?;
                 let block = grow::corners(&padded, &h.part, b, h.stock).ok()?;
-                Some((Grown::new(block, GrownHalf::Corners { stock: n0 as u32 }), padded))
+                let triangles = grow::triangles(&padded, &h.part).ok()?;
+                Some((Grown::new(block, GrownHalf::Corners { stock: n0 as u32 }), padded, triangles))
             })
             .as_ref()
-            .map(|(g, _)| g)
+            .map(|(g, _, _)| g)
     }
     /// The triangle half grown over grown corners, if the part's table has the stock counts.
     fn grown_triangles(&self, h: &Half, b: &[u8], at: &dyn Site) -> Option<&Grown> {
         let big = &self.big[h.pair];
-        let (corners, plan) = big.corners.get()?.as_ref()?;
+        let (corners, plan, block) = big.corners.get()?.as_ref()?;
         let stock = [word(b, 0).ok()? ^ 0x8000_0000, word(b, 4).ok()?, word(b, 8).ok()?];
+        if !(1..=2048).contains(&stock[0]) {
+            return None;
+        }
         let now = at.triangles()?;
         if now != Table::of(stock) && now != Table::of(plan.counts()) {
             return None;
         }
         big.triangles
             .get_or_init(|| {
-                let block = grow::triangles(plan, b).ok()?;
-                Some(Grown::new(block, GrownHalf::Triangles { stock, new: plan.counts(), corners: corners.id(), corner_len: corners.len() }))
+                let grown = Grown::new(block.clone(), GrownHalf::Triangles { stock, new: plan.counts(), corners: corners.id(), corner_len: corners.len() });
+                Some(match points_only(b) {
+                    Some(blank) => grown.with_blank(blank),
+                    None => grown,
+                })
             })
             .as_ref()
     }
@@ -482,7 +548,22 @@ impl Find for Lazy {
                 }
                 None => {
                     self.unmatched.fetch_add(1, Relaxed);
-                    Found::No
+                    // Our corners went in on this thread and their triangles can't: stock faces
+                    // would stretch over corners in another order. Every face a point for this
+                    // load (if the block can be written), and the pair stock from now on.
+                    let big = &self.big[h.pair];
+                    let Some(corners) = big.corners.get().and_then(Option::as_ref).map(|(g, _, _)| g.id()).filter(|&c| at.grown() == c) else {
+                        return Found::No;
+                    };
+                    self.failed[h.pair].store(true, Relaxed);
+                    if writable {
+                        return big.collapsed.get_or_init(|| points_only(b)).as_ref().map_or(Found::No, |n| Found::Write(n));
+                    }
+                    // Not writable: the title copies a blanked block of ours instead of its own.
+                    big.collapsed_out
+                        .get_or_init(|| points_only(b).map(|n| Grown::new(n, GrownHalf::Blank { corners })))
+                        .as_ref()
+                        .map_or(Found::No, Found::Grow)
                 }
             };
         }

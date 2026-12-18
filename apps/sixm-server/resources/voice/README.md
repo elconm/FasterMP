@@ -18,16 +18,6 @@ FiveM script or a TeamSpeak plugin. No extra client install or voice port.
 - The default ranges are 8, 30 and 60 metres. Edit the [voice] table and
   restart the resource to configure them. Each new session starts in normal mode.
 
-Players see who is around them and inside their range with F11 (or the key
-they choose in Settings) or /voicemap: a small map in the corner that turns
-with them, lights whoever is talking, and lists the nearest. It only draws;
-it takes no focus and no input. The server tells each player their range when
-they change it, or when the map asks. It needs FasterMP's browser UI (WebView2). On
-an older client it opens only with /voicemap, keeps north up and does not
-show who is talking. An existing
-server gets it only once this whole folder is copied over the old one: `init`
-leaves files that are already there.
-
 Players mute someone with the microphone next to their name in the player list
 (needs the `roster` resource), or with `voice mute <id>` in F9. It is theirs
 alone: the one muted is not told, and it ends with the session.
@@ -59,7 +49,9 @@ Within the voice resource they are `voice.join` and `voice.leave`.
 A third word says how the player is on the channel:
 `emit("voice:join", id, channel, how)`, with `how` one of
 
-- `"talk"` (the default): whatever they say reaches the channel. A phone call.
+- `"talk"` (the default): whatever they say reaches the channel. An open line.
+- `"phone"`: as `"talk"`, and the channel hears them as over a phone (see
+  "Radio and phone sound" below). For a phone call.
 - `"radio"`: the channel hears them only while they hold their Radio key.
 - `"radio2"`: the channel hears them only while they hold their second Radio key
   (Radio 2). For a player who talks on two nets with a key each.
@@ -79,9 +71,6 @@ shares a key with the talk key or with each other.
   people standing next to you, and people next to you can crowd out a far
   channel member.
 - Someone in range who is also on the channel hears each frame once.
-- The range map (F11) shows only people near you, so someone heard over a
-  channel from further away is not drawn on it, and never counts as inside
-  your range.
 - A channel does not cross zones, and a player is on at most 8 channels.
 - Anyone whose position the server does not know yet neither reaches nor
   hears anyone, channel or not.
@@ -130,8 +119,8 @@ While they hold the key only the `"radio"` channel hears them. The `"listen"`
 channel never does, but the player still hears it. Without the key neither channel
 hears them. Every channel they are on by `"talk"` hears them whether or not the key
 is held, so use `"talk"` only for a channel that should always hear them (a phone
-call). Which channel is chosen, and who may change it, is the resource's rule: FasterMP
-keeps no "current radio".
+call; `"phone"` does the same with the phone's sound). Which channel is chosen, and who
+may change it, is the resource's rule: FasterMP keeps no "current radio".
 
 ### Two Radio keys, two radios at once
 
@@ -148,5 +137,32 @@ emit("voice:join", id, 2, "radio2")
 There are two keys, not more: a third net is one of the two keys plus switching,
 as above. A script can read which key is talking with `voice.radio_held()`, see
 `docs/modding/reference.md`.
+
+### Radio and phone sound
+
+A voice heard over a channel can sound like it came through a radio or a phone. The
+listener's game makes the sound from the frames it already gets; nothing more is sent
+and the talker's game does nothing different.
+
+- A frame that reaches a listener over a `"radio"` or `"radio2"` channel (the talker
+  holding that key) sounds like a radio: a narrow band, a little distortion and light
+  static under the voice.
+- A frame that reaches a listener over a channel the talker is on by `"phone"` sounds
+  like a phone call: the narrow band of a phone line.
+- Everything else, the people near you and `"talk"` channels, stays as it was.
+- If one frame reaches a listener over both, the radio wins. As in pma-voice, a
+  member standing next to you still sounds like the channel: each frame is heard once.
+- It is on by default. A player turns it off in Settings, Voice chat, **Radio and
+  phone sound**, and then hears every voice plain.
+- It needs a client and a server that both offer it (`world.rs`, `VOICE_EFFECTS`).
+  An older client hears the same frames plain. On an older server `"phone"` is not a
+  word, so `voice.join` returns false: a resource that wants to work on both can
+  try `"phone"` and fall back to `"talk"`:
+
+```lua
+if not voice.join(id, call, "phone") then voice.join(id, call, "talk") end
+```
+
+There is no click when a radio key is pressed or let go.
 
 Reference: https://github.com/AvarianKnight/pma-voice

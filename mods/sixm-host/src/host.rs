@@ -19,10 +19,10 @@ pub(crate) fn run(module: usize) {
         let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(log)).try_init();
     }
     tracing::info!(version=crate::sixm_host_abi_version(), size=crate::sixm_host_api_size(),
-        "host: FasterMP mod API bridge (Neo/stock DLL loaders)");
-    tracing::info!(module=%here.display(), "host: DLL loaded; locating FasterMP client");
+        "host: SixM mod API bridge (Neo/stock DLL loaders)");
+    tracing::info!(module=%here.display(), "host: DLL loaded; locating SixM client");
     if crate::EXISTING_API_HOST.load(Ordering::Acquire) {
-        tracing::info!("host: existing mod API v4 runner owns FasterMP initialization; bridge standing by");
+        tracing::info!("host: existing mod API v4 runner owns SixM initialization; bridge standing by");
         return;
     }
     let mods = match client_folder(dir) {
@@ -54,7 +54,7 @@ fn client_folder(dir: &Path) -> Result<PathBuf, String> {
     if dir.join("sixm.dll").is_file() {
         return Ok(dir.to_owned());
     }
-    Err(format!("FasterMP client missing: expected {} or {}", nested.join("sixm.dll").display(), dir.join("sixm.dll").display()))
+    Err(format!("SixM client missing: expected {} or {}", nested.join("sixm.dll").display(), dir.join("sixm.dll").display()))
 }
 
 fn explicit_client_folder(client: &Path) -> Result<PathBuf, String> {
@@ -87,7 +87,7 @@ fn start(mods: PathBuf) -> Result<bool, String> {
     let since = Instant::now();
     let (base, index) = loop {
         if crate::EXISTING_API_HOST.load(Ordering::Acquire) {
-            tracing::info!("host: existing mod API v4 runner owns FasterMP initialization; no bridge title hooks installed");
+            tracing::info!("host: existing mod API v4 runner owns SixM initialization; no bridge title hooks installed");
             return Ok(false);
         }
         if let Some(base) = find_image(stamp, size) {
@@ -107,7 +107,7 @@ fn start(mods: PathBuf) -> Result<bool, String> {
     crate::world::install(&hash, base);
     crate::mods::install(&hash, base, &exe)?;
     if crate::mods::api().version != 4 {
-        return Err("the bridge was built without the complete FasterMP API v4".into());
+        return Err("the bridge was built without the complete SixM API v4".into());
     }
     larp_hle::start();
     larp_gpu::overlay::start();
@@ -124,7 +124,7 @@ mod tests {
     fn client_layouts_and_missing_client_are_distinguished() {
         let dir = std::env::temp_dir().join(format!("sixm-layout-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sixm")).unwrap();
-        assert!(client_folder(&dir).unwrap_err().contains("FasterMP client missing"));
+        assert!(client_folder(&dir).unwrap_err().contains("SixM client missing"));
         std::fs::write(dir.join("sixm.dll"), []).unwrap();
         assert_eq!(client_folder(&dir).unwrap(), dir);
         std::fs::write(dir.join("sixm/sixm.dll"), []).unwrap();

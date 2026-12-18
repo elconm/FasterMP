@@ -25,7 +25,7 @@ mod policy;
 pub mod server;
 
 /// This build. Raised for every release: only a higher one replaces it.
-pub const BUILD: u32 = 194;
+pub const BUILD: u32 = 195;
 /// The release key's public half.
 const KEY: &str = larp_net::update::RELEASE_KEY;
 

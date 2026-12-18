@@ -16,7 +16,9 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
     makes whole blocks of its own, with clusters of its own, and the game copies them into memory
     it allocates and frees itself. `models` then shows `grown <n> corners <n> triangles` for the
     part.
-    A grown part that leaves the stock part's box gets a box of its own.
+    A grown part that leaves the stock part's box gets a box of its own, and the model's
+    culling boxes and spheres are grown to hold it (before each map object is made, and every
+    half second for copies the game places itself), so it isn't hidden while it's in view.
   - Otherwise it is fitted into the stock part in place, as before: at most as many corners and
     triangles as the stock part, inside its box, and each triangle inside one stock cluster.
   - `models grow off` turns growing off for later loads (`models grow on` brings it back).
@@ -100,8 +102,9 @@ with no files of their own.
 There are no new model names yet, but a stock model can carry your shape: a **donor**. With
 [map files](maps.md) and a model file in the same resource:
 
-1. **Pick a donor** that is rarely seen in the world, with a box your shape fits in (its corner
-   and triangle counts don't matter when the part goes in grown). `models watch` shows each part's corner count and box.
+1. **Pick a donor** that is rarely seen in the world (its corner and triangle counts and its box
+   don't matter when the part goes in grown; a donor of about your shape's size keeps collision
+   close). `models watch` shows each part's corner count and box.
    Every copy of the donor in the game gets your shape, so a rare one is best.
 2. **Give it your shape:** a `models/*.model.json` file for the donor's part (above).
 3. **Place it:** `objects` entries with the donor's key in a map file. Each one shows your shape.

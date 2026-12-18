@@ -359,6 +359,23 @@ sudo chown 10001:10001 apps/sixm-server/docker/data   # the container's user
 docker compose -f apps/sixm-server/docker/compose.yml up -d --build
 ```
 
+**Or pull the ready image.** Every release is also published as
+`ghcr.io/traidy2222/fastermp-server`, tagged with the release (`p11.NNN`);
+`latest` always points at the newest release, so the machine needs no clone and no build:
+
+```
+docker pull ghcr.io/traidy2222/fastermp-server:latest
+mkdir -p data && sudo chown 10001:10001 data   # the container's user
+docker run -d --name sixm-server --restart unless-stopped -it \
+  -p 30120:30120/udp -v "$PWD/data:/data" \
+  ghcr.io/traidy2222/fastermp-server:latest
+```
+
+The rest below is the same, with `docker restart -t 15 sixm-server` for the
+compose restart line; update with `docker pull`, then `docker rm -f sixm-server`
+and the `docker run` line again (`data/` is kept). Pin a release with its tag
+instead of `latest`.
+
 The first build takes some minutes. The first start writes `server.toml`,
 `admins.txt` and the resources into `apps/sixm-server/docker/data/`: change
 `who` and the `[list]` part there (a rented server has no router to ask, so
@@ -451,4 +468,4 @@ Run the program in a terminal instead when you need the console.
 ### Check an installation without starting a server
 
 - `sixm-server --version` prints the build, wire protocol and source commit (or `unknown` for an archive with no Git metadata).
-- `sixm-server --check-config` checks `server.toml`, or the file named by `--config`, plus the configured resource directory. Exit 0 means no declaration errors were found; exit 1 prints the problems found. It does not bind, update, write files, start a resource or check what a script does at runtime. A FiveM manifest is read with the normal bounded manifest-only interpreter.
+- `sixm-server --check-config` checks `server.toml`, or the file named by `--config`, plus the configured resource directory. Exit 0 means no declaration errors were found; exit 1 prints the problems found. It reads `bind` as the start does (a name is looked up; no port means 30120), but does not bind, update, write files, start a resource or check what a script does at runtime. A FiveM manifest is read with the normal bounded manifest-only interpreter.

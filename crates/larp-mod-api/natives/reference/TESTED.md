@@ -125,7 +125,7 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | native | what we saw |
 |---|---|
 | `bool GET_IS_TASK_ACTIVE(Entity p0, int p1)` | Live 2026-12-08: works: a standing player has tasks 14, 16, 19, 267. |
-| `void PLAY_ENTITY_SCRIPTED_ANIM(Entity entity, Any block)` | Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary joaat u32 at +8, clip joaat u32 at +12, 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28 (0xFFFFFFFF: until stopped, a one-shot then holds its last frame), flags u32 at +0x38 (0x4000 plays; 0x400 keeps it from playing). |
+| `void PLAY_ENTITY_SCRIPTED_ANIM(Entity entity, Any block)` | Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary joaat u32 at +8, clip joaat u32 at +12, playback speed f32 at +0x14 (0: the first frame is held, as everything before 2026-12-17 did; 2.0 is twice as fast), 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28 (0xFFFFFFFF: none), flags u32 at +0x38 (1: starts again at its end, else it ends there; 2: holds its last frame; 0x400 keeps it from playing; 0x4000: no difference seen). |
 | `void STOP_ANIM_TASK(Entity entity, int dict, int clip, float blend)` | Live 2026-12-14: dict and clip as joaat of their names; ends a clip started with PLAY_ENTITY_SCRIPTED_ANIM on the own ped (blend 1.0 and 4.0 seen). |
 | `void TASK_DUCK(Entity p0, int p1)` | Live 2026-12-08: works: an NPC kneels for the given ms. |
 | `void TASK_FOLLOW_NAV_MESH_TO_COORD(Ped ped, Any* settings)` | Walks around obstacles on the navigation mesh. |

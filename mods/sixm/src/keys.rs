@@ -35,13 +35,12 @@ pub enum Action {
     PageUp,
     PageDown,
     HotMic,
-    VoiceMap,
     Radio,
     Radio2,
 }
 use Action::*;
 
-const N: usize = 22;
+const N: usize = 21;
 const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (
         Menu,
@@ -98,7 +97,6 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (PageUp, "page_up", "Previous page / tab", vk::PAGE_UP, pad::LEFT_SHOULDER),
     (PageDown, "page_down", "Next page / tab", vk::PAGE_DOWN, pad::RIGHT_SHOULDER),
     (HotMic, "hotmic", "Hot mic on / off", 0, 0),
-    (VoiceMap, "voicemap", "Voice range map", vk::F11, 0),
     (Radio, "radio", "Radio (hold to talk)", 0, 0),
     (Radio2, "radio2", "Radio 2 (hold to talk)", 0, 0),
 ];
@@ -828,9 +826,16 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
 /// Shortcuts added after the first saved bindings, oldest first: a file from
 /// before one has no row for it. It gets its default key, or none if the
 /// player gave that key to another shortcut.
-const ADDED: [Action; 4] = [Talk, VoiceMap, Radio, Radio2];
+const ADDED: [Action; 3] = [Talk, Radio, Radio2];
+
+/// Shortcuts no longer offered. A file saved while one was has a row for it,
+/// dropped on reading so the player's other keys stay.
+const RETIRED: [&str; 1] = ["voicemap"];
 
 fn parse_saved(mut body: Value) -> Result<Profile, String> {
+    if let Some(rows) = body["rows"].as_array_mut() {
+        rows.retain(|r| !r["id"].as_str().is_some_and(|id| RETIRED.contains(&id)));
+    }
     if let Some(rows) = body["rows"].as_array_mut()
         && !rows.iter().any(|r| r["id"] == "hotmic")
     {
@@ -1534,23 +1539,19 @@ mod tests {
         assert_eq!((p[Ride as usize].key, p[Talk as usize].key), (b'N' as u32, 0));
     }
     #[test]
-    fn bindings_from_before_the_voice_map_are_kept() {
-        let old = |without: &[Action], edit: &[(Action, u32)]| {
-            let rows = ACTIONS
-                .iter()
-                .filter(|r| !without.contains(&r.0))
-                .map(|(a, id, _, key, pad)| json!({"id":id,"key":edit.iter().find(|e| e.0 == *a).map_or(*key, |e| e.1),"pad":pad}))
-                .collect::<Vec<_>>();
-            parse_saved(json!({"rows":rows})).unwrap()
-        };
-        let p = old(&[VoiceMap], &[(Chat, b'U' as u32)]);
-        assert_eq!((p[Chat as usize].key, p[VoiceMap as usize].key), (b'U' as u32, vk::F11));
-        // F11 was given to another shortcut: theirs stays, the map waits for a key.
-        let p = old(&[VoiceMap], &[(Spawn, vk::F11)]);
-        assert_eq!((p[Spawn as usize].key, p[VoiceMap as usize].key), (vk::F11, 0));
-        // From before both: each gets its default.
-        let p = old(&[Talk, VoiceMap], &[(Chat, b'U' as u32)]);
-        assert_eq!((p[Chat as usize].key, p[Talk as usize].key, p[VoiceMap as usize].key), (b'U' as u32, b'N' as u32, vk::F11));
+    fn bindings_saved_with_the_retired_voice_map_are_kept() {
+        // A file saved while the voice range map (F11) was a shortcut.
+        let mut rows = ACTIONS
+            .iter()
+            .map(|(a, id, _, key, pad)| json!({"id":id,"key":if *a == Chat { b'U' as u32 } else { *key },"pad":pad}))
+            .collect::<Vec<_>>();
+        rows.insert(HotMic as usize + 1, json!({"id":"voicemap","key":vk::F11,"pad":0}));
+        let p = parse_saved(json!({"rows":rows.clone()})).unwrap();
+        assert_eq!((p[Chat as usize].key, p[Talk as usize].key), (b'U' as u32, b'N' as u32));
+        // From before the radio keys too: they still come in, with no key.
+        rows.retain(|r| !matches!(r["id"].as_str(), Some("radio" | "radio2")));
+        let p = parse_saved(json!({"rows":rows})).unwrap();
+        assert_eq!((p[Chat as usize].key, p[Radio as usize].key, p[Radio2 as usize].key), (b'U' as u32, 0, 0));
     }
     #[test]
     fn only_talking_and_the_radio_take_the_hold_keys() {
@@ -1704,20 +1705,16 @@ mod tests {
             ),
             (b'U' as u32, 0, b'N' as u32)
         );
-        // And one from before the voice map and the talk key gets all three.
+        // And one from before the talk key gets both.
         let rows = ACTIONS
             .iter()
-            .filter(|r| !matches!(r.0, Radio | VoiceMap | Talk))
+            .filter(|r| !matches!(r.0, Radio | Talk))
             .map(|(_, id, _, key, pad)| json!({"id":id,"key":key,"pad":pad}))
             .collect::<Vec<_>>();
         let p = parse_saved(json!({"rows":rows})).unwrap();
         assert_eq!(
-            (
-                p[Talk as usize].key,
-                p[VoiceMap as usize].key,
-                p[Radio as usize].key
-            ),
-            (b'N' as u32, vk::F11, 0)
+            (p[Talk as usize].key, p[Radio as usize].key),
+            (b'N' as u32, 0)
         );
         // A mouse button saved for it is read back.
         let mut p = defaults();

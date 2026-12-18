@@ -1,7 +1,7 @@
 //! Nearby push-to-talk voice on Windows. Device I/O stays off the game thread.
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use larp_mod_api::Mod;
-use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, VoiceKey, compact_voice, voice_extension}};
+use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, VoiceEffect, VoiceKey, compact_voice, voice_extension}};
 use opus_pure::{Application, OpusEncoder, OpusDecoder};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -29,9 +29,11 @@ const DEFAULT_OUTPUT: u16 = 100;
 static NOISE_SUPPRESSION: AtomicBool = AtomicBool::new(true);
 static MIC_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_MIC as u32);
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_OUTPUT as u32);
+static EFFECTS: AtomicBool = AtomicBool::new(true);
 
-/// The player's voice settings: on or off, noise suppression, and the
-/// microphone's and the headphones' levels in percent.
+/// The player's voice settings: on or off, noise suppression, the
+/// microphone's and the headphones' levels in percent, and whether voices heard
+/// over a radio or a phone channel sound like one (`effects`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preferences {
     pub enabled: bool,
@@ -39,10 +41,11 @@ pub struct Preferences {
     pub noise_suppression: bool,
     pub mic: u16,
     pub output: u16,
+    pub effects: bool,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Self { enabled: true, hot_mic:false, noise_suppression: true, mic: DEFAULT_MIC, output: DEFAULT_OUTPUT } }
+    fn default() -> Self { Self { enabled: true, hot_mic:false, noise_suppression: true, mic: DEFAULT_MIC, output: DEFAULT_OUTPUT, effects: true } }
 }
 
 /// The microphone's level (percent) can be set from 50 to 150.
@@ -67,6 +70,7 @@ pub fn preferences() -> Preferences {
         noise_suppression: NOISE_SUPPRESSION.load(Ordering::Relaxed),
         mic: MIC_GAIN.load(Ordering::Relaxed) as u16,
         output: OUTPUT_GAIN.load(Ordering::Relaxed) as u16,
+        effects: EFFECTS.load(Ordering::Relaxed),
     }
 }
 
@@ -76,11 +80,12 @@ fn apply(p: Preferences) {
     NOISE_SUPPRESSION.store(p.noise_suppression, Ordering::Relaxed);
     MIC_GAIN.store(p.mic.into(), Ordering::Relaxed);
     OUTPUT_GAIN.store(p.output.into(), Ordering::Relaxed);
+    EFFECTS.store(p.effects, Ordering::Relaxed);
     ENABLED.store(p.enabled, Ordering::Release);
 }
 
 fn encode(p: Preferences) -> serde_json::Value {
-    serde_json::json!({"enabled":p.enabled,"hotMic":p.hot_mic,"noiseSuppression":p.noise_suppression,"mic":p.mic,"output":p.output})
+    serde_json::json!({"enabled":p.enabled,"hotMic":p.hot_mic,"noiseSuppression":p.noise_suppression,"mic":p.mic,"output":p.output,"effects":p.effects})
 }
 
 fn decode(v: &serde_json::Value) -> Option<Preferences> {
@@ -89,7 +94,9 @@ fn decode(v: &serde_json::Value) -> Option<Preferences> {
         // Older settings did not store this flag. Preserve their other preferences.
         noise_suppression: match v.get("noiseSuppression") { Some(x) => x.as_bool()?, None => true },
         mic:u16::try_from(v["mic"].as_u64()?).ok()?,
-        output:u16::try_from(v["output"].as_u64()?).ok()? };
+        output:u16::try_from(v["output"].as_u64()?).ok()?,
+        // Settings from before it: the effects are on.
+        effects: match v.get("effects") { Some(x) => x.as_bool()?, None => true } };
     valid(p).then_some(p)
 }
 
@@ -376,7 +383,7 @@ impl Budget {
         true
     }
 }
-type Play = (u32, u32, Arc<[u8]>, Instant);
+type Play = (u32, u32, Arc<[u8]>, Instant, Option<VoiceEffect>);
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU32 = AtomicU32::new(1);
@@ -704,6 +711,7 @@ struct Talker {
     samples: VecDeque<f32>,
     playing: bool,
     level: VoiceLevel,
+    fx: crate::voice_fx::VoiceFx,
 }
 
 #[derive(Default)]
@@ -712,15 +720,17 @@ struct Mixer(HashMap<u32, Talker>);
 impl Mixer {
     #[cfg(test)]
     fn push(&mut self, id: u32, seq: u32, arrived: Instant, frame: &[u8], now: Instant) {
-        if frame.len() == WIRE && frame[0] == MARKER { self.push_pcm(id,seq,arrived,legacy_pcm(frame),now); }
+        if frame.len() == WIRE && frame[0] == MARKER { self.push_pcm(id,seq,arrived,legacy_pcm(frame),now,None); }
     }
 
-    fn push_pcm(&mut self, id: u32, seq: u32, arrived: Instant, mut pcm: Pcm, now: Instant) {
+    /// `effect`: how the frame is heard ([`crate::voice_fx`]), put on after leveling.
+    fn push_pcm(&mut self, id: u32, seq: u32, arrived: Instant, mut pcm: Pcm, now: Instant, effect: Option<VoiceEffect>) {
         if now.saturating_duration_since(arrived) > STALE { return; }
         self.0.retain(|_, t| now.saturating_duration_since(t.last) < Duration::from_millis(320));
         if !self.0.contains_key(&id) && self.0.len() >= MAX_SPEAKERS { return; }
         let t = self.0.entry(id).or_insert_with(|| Talker {
             seq: seq.wrapping_sub(1), last: arrived, samples: VecDeque::with_capacity(4*SAMPLES), playing: false, level: VoiceLevel::default(),
+            fx: Default::default(),
         });
         let delta = seq.wrapping_sub(t.seq);
         if delta == 0 || delta >= 1 << 31 { return; }
@@ -729,6 +739,7 @@ impl Mixer {
         t.last = arrived;
         while t.samples.len() > 3*SAMPLES { t.samples.pop_front(); }
         t.level.frame(&mut pcm);
+        t.fx.frame(effect, &mut pcm);
         t.samples.extend(pcm);
         MIXED.fetch_add(1, Ordering::Relaxed);
     }
@@ -921,12 +932,13 @@ impl Audio {
                         });
                     }
                 }
-                for (id, seq, frame, at) in inbound.try_iter().take(8) {
+                for (id, seq, frame, at, effect) in inbound.try_iter().take(8) {
                     if now.saturating_duration_since(at) <= STALE
                         && let Some(pcm) = decoders.frame(id,seq,&frame,now) {
+                        let effect = effect.filter(|_| EFFECTS.load(Ordering::Relaxed));
                         // A panic elsewhere leaves this lock poisoned for good: after
                         // it, every player would be silent until a restart.
-                        mixer.lock().unwrap_or_else(|e| e.into_inner()).push_pcm(id,seq,at,pcm,now);
+                        mixer.lock().unwrap_or_else(|e| e.into_inner()).push_pcm(id,seq,at,pcm,now,effect);
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -1617,7 +1629,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(OFF_FILE), b"legacy")?;
         assert!(!load_preferences(&dir)?.enabled);
-        let old = Preferences { enabled:true, hot_mic:false, noise_suppression:false, mic:125, output:75 };
+        let old = Preferences { enabled:true, hot_mic:false, noise_suppression:false, mic:125, output:75, effects:false };
         let p = toggled(old,None).unwrap();
         assert!(p.hot_mic);
         assert_eq!(toggled(p,Some("off")).unwrap(), old);
@@ -1682,8 +1694,31 @@ mod tests {
     fn legacy_preferences_enable_suppression_without_changing_levels() {
         let old = serde_json::json!({"enabled": false, "mic": 125, "output": 125});
         assert_eq!(decode_saved(&old), Some(Preferences {
-            enabled: false, hot_mic:false, noise_suppression: true, mic: 125, output: 125
+            enabled: false, hot_mic:false, noise_suppression: true, mic: 125, output: 125, effects: true
         }));
+    }
+
+    #[test]
+    fn radio_and_phone_sound_is_on_unless_turned_off() {
+        assert!(Preferences::default().effects);
+        let off = serde_json::json!({"enabled": true, "mic": 100, "output": 100, "effects": false});
+        assert_eq!(decode(&off).map(|p| p.effects), Some(false));
+        assert_eq!(decode(&encode(Preferences { effects: false, ..Preferences::default() })), decode(&off));
+        assert!(decode(&serde_json::json!({"enabled": true, "mic": 100, "output": 100, "effects": "no"})).is_none());
+    }
+
+    #[test]
+    fn a_frame_heard_over_the_radio_is_mixed_with_its_sound() {
+        let now = Instant::now();
+        let voice: Pcm = std::array::from_fn(|i| 0.2 * (i as f32 * 0.05).sin());
+        let (mut plain, mut radio) = (Mixer::default(), Mixer::default());
+        plain.push_pcm(1, 1, now, voice, now, None);
+        radio.push_pcm(1, 1, now, voice, now, Some(VoiceEffect::Radio));
+        let samples = |m: &Mixer| m.0[&1].samples.iter().copied().collect::<Vec<f32>>();
+        assert_ne!(samples(&plain), samples(&radio));
+        // Plain is only leveled; the same talker going plain again starts clean.
+        radio.push_pcm(1, 2, now, voice, now, None);
+        assert_eq!(samples(&radio)[SAMPLES..], samples(&plain)[..]);
     }
 
     #[test]

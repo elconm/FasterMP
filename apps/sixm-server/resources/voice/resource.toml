@@ -1,10 +1,8 @@
-description = "Optional proximity voice: whisper, normal, and shout, with a range map"
-version = "1.7"
+description = "Optional proximity voice: whisper, normal, and shout"
+version = "1.8"
 autostart = true
 server_scripts = ["server.luau"]
 client_scripts = ["client.luau"]
-ui_page = "ui/index.html"
-files = ["ui/index.html", "ui/voicemap.css", "ui/voicemap.js"]
 
 [voice]
 whisper_m = 8.0

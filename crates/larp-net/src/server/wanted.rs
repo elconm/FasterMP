@@ -51,9 +51,14 @@ impl Hub {
             || level > 6
             || !seated(me, object)
             || !self.objects.contains_key(&object)
+            || !self.wanted_enabled_in(me.zone)
         {
             return;
         }
+        let cap = self
+            .world_for_zone(me.zone, self.world_now())
+            .effective_max_wanted();
+        let level = level.min(cap);
         let now = Instant::now();
         let best = self
             .peers
@@ -65,7 +70,7 @@ impl Hub {
                     && p.seat != me.seat
                     && now.saturating_duration_since(report.at) < FRESH
                     && seated(p, object))
-                .then_some((other, report.level))
+                .then_some((other, report.level.min(cap)))
             })
             .max_by_key(|&(_, stars)| stars);
         let (report, raise) = update(me.wanted, level, best.map_or(0, |(_, n)| n), now);

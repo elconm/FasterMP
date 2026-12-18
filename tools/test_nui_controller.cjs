@@ -173,6 +173,7 @@ assert(!by('voiceTab').disabled,'Voice settings can be changed off a voice serve
 // This game sends no levels: its own limits (up to 400% and 200%) stand, and its 250% shows.
 {const top=id=>[...by(id).options].at(-1).textContent;assert(top('voiceMic')==='400%'&&top('voiceOutput')==='200%','its own limits stand: '+top('voiceMic')+' '+top('voiceOutput'));}
 assert(by('voiceMic').value==='250','a saved 250% is shown, not left blank: '+by('voiceMic').value);assert(by('voiceSave').disabled,'nothing to save until something changes');
+assert(by('voiceEffects').value==='on','A game from before the radio and phone sound plays it on');
 by('voiceTab').click();await new Promise(r=>setTimeout(r,10));
 assert(!by('voiceAway').hidden,'Off a voice server, Voice says its settings wait for one');
 post({type:'sixm-rebinds',rows:[],keys:[[0,'Unbound']],pads:[[0,'Unbound']],voice:{current:v,defaults:v,running:true}});

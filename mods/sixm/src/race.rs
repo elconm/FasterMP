@@ -490,9 +490,10 @@ fn shares_nothing(race_traffic: Option<bool>, ambient: Option<bool>, free_roam: 
 }
 
 /// The server's world as this game should show it: the race's own while
-/// one is locked. The clock stands still at the race's time.
-pub(crate) fn locked(mut w: larp_net::World) -> larp_net::World {
-    let Some(l) = current_lock() else { return w };
+/// one is locked. The clock stands still at the race's time, and races always
+/// suppress wanted levels.
+fn locked_with(mut w: larp_net::World, lock: Option<Lock>) -> larp_net::World {
+    let Some(l) = lock else { return w };
     (w.hour, w.minute, w.second) = (l.hour, l.minute, 0);
     if l.weather != 0 {
         w.weather = l.weather;
@@ -501,7 +502,13 @@ pub(crate) fn locked(mut w: larp_net::World) -> larp_net::World {
     if !l.traffic {
         w.ambient = false;
     }
+    w.wanted = Some(false);
+    w.max_wanted = Some(0);
     w
+}
+
+pub(crate) fn locked(w: larp_net::World) -> larp_net::World {
+    locked_with(w, current_lock())
 }
 
 /// The game's handles for marks: `kind` says which family a handle is in
@@ -1619,6 +1626,25 @@ mod tests {
         set_lock(None);
         assert_eq!((w.hour, w.minute, w.second, w.weather, w.ambient), (21, 30, 0, l.weather, false));
         assert_eq!(locked(server), server);
+    }
+
+    #[test]
+    fn a_race_lock_disables_wanted_ai() {
+        let l = lock(14, 0, None, true).unwrap();
+        let server = larp_net::World {
+            wanted: Some(true),
+            max_wanted: Some(6),
+            ..Default::default()
+        };
+        let w = locked_with(server, Some(l));
+        assert_eq!(w.wanted, Some(false));
+        assert_eq!(w.max_wanted, Some(0));
+        assert!(!w.effective_wanted());
+        assert_eq!(w.effective_max_wanted(), 0);
+        // Without a race lock, the server's wanted settings pass through.
+        let unlocked = locked_with(server, None);
+        assert!(unlocked.effective_wanted());
+        assert_eq!(unlocked.effective_max_wanted(), 6);
     }
 
     #[test]

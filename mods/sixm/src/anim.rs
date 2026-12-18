@@ -480,18 +480,27 @@ fn own_play() -> std::sync::MutexGuard<'static, Own> {
 }
 
 /// The play block the puppets' clips use (2026-12-12, live), with `flags`
-/// at +0x38: dictionary +8, clip +12, two 1.0 at +0x18/+0x1C, the duration
-/// at +0x28.
+/// at +0x38: dictionary +8, clip +12, the speed at +0x14, two 1.0 at
+/// +0x18/+0x1C, the duration at +0x28. At speed 0 the body takes the clip's
+/// first frame and stays in it (bones and clip time read live, 2026-12-17):
+/// right for a puppet, whose clip time [`DRIVE`] sets, not for us.
 fn play_block(dict: u32, clip: u32, flags: u32, duration: Option<u32>) -> Box<[u8; 0x200]> {
     let mut block = Box::new([0u8; 0x200]);
     block[8..12].copy_from_slice(&dict.to_le_bytes());
     block[12..16].copy_from_slice(&clip.to_le_bytes());
+    block[0x14..0x18].copy_from_slice(&1f32.to_le_bytes());
     block[0x18..0x1C].copy_from_slice(&1f32.to_le_bytes());
     block[0x1C..0x20].copy_from_slice(&1f32.to_le_bytes());
     block[DURATION_AT..DURATION_AT + 4]
         .copy_from_slice(&duration.unwrap_or(u32::MAX).to_le_bytes());
     block[0x38..0x3C].copy_from_slice(&flags.to_le_bytes());
     block
+}
+
+/// The flags of a clip of ours. Seen 2026-12-17: 1 starts it again at its end;
+/// without it the clip ends there and the body goes back to standing.
+fn own_flags(once: bool) -> u32 {
+    if once { 0x4000 } else { 0x4001 }
 }
 
 /// A name or `0x…` number as the title's hash.
@@ -516,9 +525,9 @@ fn resource_name_hash(word: &str) -> Option<u32> {
 /// How a resource's clip runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct How {
-    /// Ms it runs: a one-shot's length, or a loop's timer (none: until stopped).
+    /// Ms it runs at most (none: a one-shot to its end, a loop until stopped).
     pub duration: Option<u32>,
-    /// A one-shot: it needs its length, and ends by itself after it.
+    /// A one-shot: it ends by itself at the clip's end.
     pub once: bool,
     /// Walking ends it.
     pub cancel_on_move: bool,
@@ -531,10 +540,37 @@ const MOVE_BLEND: f32 = 4.;
 /// Past this the left stick counts as walking.
 const STICK_MOVES: f32 = 0.35;
 
+/// Where W, A, S and D are on a US keyboard (scan codes), and those letters.
+/// The walking keys are in these places on every keyboard: Z, Q, S and D on a
+/// French one, where W does something else.
+const WASD: [(u32, u32); 4] = [(0x11, 0x57), (0x1E, 0x41), (0x1F, 0x53), (0x20, 0x44)];
+
+/// The key in that place, or the letter where the system can't tell.
+fn key_at((place, letter): (u32, u32), vk_at: impl Fn(u32) -> u32) -> u32 {
+    match vk_at(place) {
+        0 => letter,
+        key => key,
+    }
+}
+
+/// The virtual key in a place of the keyboard, in the player's layout.
+fn vk_at(scan: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyW};
+        // SAFETY: a lookup without pointers.
+        unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scan;
+        0
+    }
+}
+
 /// Whether the player asks to walk: W, A, S or D, or the left stick.
 pub(crate) fn moving_input(m: &Mod) -> bool {
-    const WASD: [u32; 4] = [0x57, 0x41, 0x53, 0x44];
-    WASD.iter().any(|&k| m.key_down(k))
+    WASD.iter().any(|&key| m.key_down(key_at(key, vk_at)))
         || crate::pad_source::sample(m).is_some_and(|p| p.left_x.hypot(p.left_y) > STICK_MOVES)
 }
 
@@ -548,9 +584,6 @@ pub fn request(owner: &str, dict: &str, clip: &str, how: How) -> Result<(), &'st
     if duration.is_some_and(|d| d == 0 || d > LONGEST_MS) {
         return Err("duration: 1 to 600000 ms");
     }
-    if how.once && duration.is_none() {
-        return Err("once: give the clip's length as duration");
-    }
     if how.prop.is_some_and(|p| !p.bounded()) {
         return Err("prop: a model and a bone below 4096");
     }
@@ -560,7 +593,7 @@ pub fn request(owner: &str, dict: &str, clip: &str, how: How) -> Result<(), &'st
     own.pending = Some(OwnPlay {
         dict,
         clip,
-        flags: 0x4000,
+        flags: own_flags(how.once),
         duration,
         cancel_on_move: how.cancel_on_move,
         prop: how.prop,
@@ -960,6 +993,24 @@ mod tests {
     }
 
     #[test]
+    fn walking_keys_are_places_not_letters() {
+        let french = |place| [(0x11, 0x5A), (0x1E, 0x51), (0x1F, 0x53), (0x20, 0x44)].iter().find(|k| k.0 == place).unwrap().1;
+        assert_eq!(WASD.map(|k| key_at(k, french)), [0x5A, 0x51, 0x53, 0x44], "Z, Q, S, D");
+        assert_eq!(WASD.map(|k| key_at(k, |_| 0)), [0x57, 0x41, 0x53, 0x44], "the letters where nothing tells");
+    }
+
+    #[test]
+    fn a_loop_starts_again_and_a_one_shot_needs_no_length() {
+        let _turn = OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let flags = |how| {
+            request("rp-anim", "dict", "clip", how).unwrap();
+            own_play().pending.take().unwrap().flags
+        };
+        assert_eq!(flags(How::default()) & 1, 1);
+        assert_eq!(flags(How { once: true, ..How::default() }) & 1, 0);
+    }
+
+    #[test]
     fn a_duration_goes_where_all_ones_hold_the_clip() {
         assert_eq!(&play_block(1, 2, 0x4000, Some(4_500))[0x28..0x2C], &4_500u32.to_le_bytes());
     }
@@ -971,7 +1022,6 @@ mod tests {
         assert!(request("rp-anim", "dict with space", "clip", How::default()).is_err());
         assert!(request("rp-anim", "dict", "clip", How { duration: Some(0), ..How::default() }).is_err());
         assert!(request("rp-anim", "dict", "clip", How { duration: Some(LONGEST_MS + 1), ..How::default() }).is_err());
-        assert!(request("rp-anim", "dict", "clip", How { once: true, ..How::default() }).is_err());
         request("rp-anim", "ambient@iteminteraction@cellphone@lh@portrait@hud", "texting_portrait", How { duration: Some(3_000), cancel_on_move: true, ..How::default() }).unwrap();
         assert!(request("rp-anim", "d", "c", How { prop: Some(larp_net::proto::Prop { model: 1, bone: 4096, offset: None, rotation: None }), ..How::default() }).is_err());
         {
@@ -997,6 +1047,7 @@ mod tests {
     fn own_play_block_is_the_puppets_block() {
         let b = play_block(0x1122_3344, 0x5566_7788, 0x4000, None);
         assert_eq!(&b[8..16], &[0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55]);
+        assert_eq!(&b[0x14..0x18], &[0, 0, 0x80, 0x3F], "at speed 0 the clip never leaves its first frame");
         assert_eq!(&b[0x18..0x20], &[0, 0, 0x80, 0x3F, 0, 0, 0x80, 0x3F]);
         assert_eq!(&b[0x28..0x2C], &[0xFF; 4]);
         assert_eq!(&b[0x38..0x3C], &[0, 0x40, 0, 0]);

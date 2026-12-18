@@ -221,11 +221,11 @@ fn the_server_decides_who_may_tp_where() {
     assert!(server.fire("resource_started", &[]).is_empty());
     assert_eq!(
         server.eval("return sent[1]").unwrap(),
-        json!({"travel": true, "share": true, "player": true, "admin": true})
+        json!({"travel": true, "share": true, "player": true, "admin": true, "coords": true})
     );
     assert_eq!(
         server.eval("return sent[2]").unwrap(),
-        json!({"travel": true, "share": true, "player": false, "admin": false})
+        json!({"travel": true, "share": true, "player": false, "admin": false, "coords": false})
     );
     // Made an admin while in: told within a second, without a rejoin.
     server
@@ -236,7 +236,7 @@ fn the_server_decides_who_may_tp_where() {
         .unwrap();
     assert_eq!(
         server.eval("return sent[2]").unwrap(),
-        json!({"travel": true, "share": true, "player": true, "admin": true})
+        json!({"travel": true, "share": true, "player": true, "admin": true, "coords": true})
     );
     assert_eq!(
         server.eval("return sent[1] == nil").unwrap(),
@@ -309,4 +309,161 @@ fn a_game_that_missed_its_rights_can_ask_for_them() {
     // Nobody can ask for another's rights, or without being there.
     ask(9);
     assert_eq!(told(9), json!(0));
+}
+
+/// What `/tp line` asked the server for: the action and the place, or nil.
+fn asked_place(vm: &Vm, line: &str) -> (String, Json) {
+    vm.load("clear", "asked = nil").unwrap();
+    let said = tp(vm, line).0;
+    let place = vm
+        .eval("return if asked then {asked[2], asked[5], asked[6], asked[7]} else nil")
+        .unwrap();
+    (said, place)
+}
+
+#[test]
+fn tp_goes_to_coordinates_and_tilde_is_where_you_are() {
+    let vm = tp_client(Some(json!({"admin": true, "player": true, "coords": true})));
+    vm.load("here", "people[1].pos = {x=10, y=20, z=30}")
+        .unwrap();
+    let place = |line: &str| asked_place(&vm, line).1;
+    assert_eq!(place("~ ~ ~100"), json!(["coords", 10, 20, 130]), "Z is up");
+    assert_eq!(place("1000 100 30"), json!(["coords", 1000, 100, 30]));
+    assert_eq!(place("~5 ~-5 ~"), json!(["coords", 15, 15, 30]));
+    assert_eq!(place("-52.5 +7 .5"), json!(["coords", -52.5, 7, 0.5]));
+    // Not three good values: it says how, and asks for nothing.
+    for line in ["~ ~", "10 20", "1 2 ~x", "~ ~ ~ ~", "~"] {
+        let (said, place) = asked_place(&vm, line);
+        assert!(
+            said.starts_with("Coordinates need three values"),
+            "{line}: {said}"
+        );
+        assert_eq!(place, Json::Null, "{line}");
+    }
+    let (said, place) = asked_place(&vm, "1000000 0 0");
+    assert!(said.contains("under 100000"), "{said}");
+    assert_eq!(place, Json::Null);
+    let (said, place) = asked_place(&vm, "~ ~ ~99990");
+    assert!(said.contains("under 100000"), "{said}");
+    assert_eq!(place, Json::Null);
+    // Where I am isn't known yet: only ~ needs it.
+    vm.load("lost", "people[1].pos = nil").unwrap();
+    let (said, place) = asked_place(&vm, "~ ~ ~1");
+    assert!(said.contains("position isn't known"), "{said}");
+    assert_eq!(place, Json::Null);
+    assert_eq!(place_of(&vm, "1 2 3"), json!(["coords", 1, 2, 3]));
+    // Other three-word forms are still what they were.
+    assert_eq!(tp(&vm, "@a @s --force").2, "move @a @s --force");
+    assert_eq!(tp(&vm, "Two Words x").1, "Two Words x");
+}
+
+fn place_of(vm: &Vm, line: &str) -> Json {
+    asked_place(vm, line).1
+}
+
+#[test]
+fn coordinates_need_the_right_and_keep_their_height() {
+    // Not allowed: said why, nothing asked.
+    for (rights, why) in [
+        (
+            json!({"admin": false, "player": true}),
+            "Only an admin can teleport to coordinates.",
+        ),
+        (
+            json!({"admin": true, "player": true, "coords": false}),
+            "This server has turned off /tp to coordinates.",
+        ),
+    ] {
+        let vm = tp_client(Some(rights));
+        assert_eq!(asked_place(&vm, "1 2 3"), (why.to_owned(), Json::Null));
+    }
+    // An old server says nothing of coords: not allowed.
+    let vm = tp_client(None);
+    assert_eq!(asked_place(&vm, "1 2 3").1, Json::Null);
+    // Allowed: the answer moves me straight to the exact height, with no
+    // marker and no trip, even while the game reports one under way (it
+    // refuses that itself).
+    let vm = tp_client(Some(json!({"admin": true, "player": true, "coords": true})));
+    vm.load(
+        "to",
+        "function teleport.to(x, y, z, ground, opts) went_to = {x, y, z, ground, opts.exact, opts.direct} end
+         function teleport.busy() return true end",
+    )
+    .unwrap();
+    assert_eq!(place_of(&vm, "1 2 300"), json!(["coords", 1, 2, 300]));
+    let seq = vm.eval("return asked[4]").unwrap();
+    assert!(
+        vm.fire_net(
+            "waypoint:ok",
+            None,
+            &[seq, json!(0), json!(1), json!(2), json!(300)]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        vm.eval("return went_to").unwrap(),
+        json!([1, 2, 300, false, true, true])
+    );
+    // A place the server didn't echo back is not used.
+    vm.load("reset", "went_to = nil").unwrap();
+    place_of(&vm, "5 6 7");
+    let seq = vm.eval("return asked[4]").unwrap();
+    assert!(
+        vm.fire_net(
+            "waypoint:ok",
+            None,
+            &[seq, json!(0), json!(5), json!(6), json!(8)]
+        )
+        .is_empty()
+    );
+    assert_eq!(vm.eval("return went_to").unwrap(), Json::Null);
+}
+
+#[test]
+fn the_server_lets_only_admins_use_coordinates_by_default() {
+    let server = |script: &str| {
+        vm(
+            Limits::SERVER,
+            r#"
+            sent, clock = {}, 0
+            people = {{id=1, name="a", zone=0, pos={}}, {id=2, name="b", zone=0, pos={}}}
+            function players() return people end
+            function player(id) return people[id] end
+            function is_admin(id) return id == 1 end
+            function now() clock += 2; return clock end
+            function notice(id, text) said = text end
+            function set_interval() end
+            function net.emit(id, name, ...) if name == "waypoint:ok" then table.insert(sent, {id, ...}) end end
+        "#,
+            script,
+        )
+    };
+    let ask = |vm: &Vm, from: u32, x: f64| {
+        let args = [
+            json!("coords"),
+            json!(0),
+            json!(1),
+            json!(x),
+            json!(2),
+            json!(3),
+        ];
+        assert!(vm.fire_net("waypoint:ask", Some(from), &args).is_empty());
+        vm.eval("return #sent").unwrap()
+    };
+    let admin_only = server(SERVER);
+    assert_eq!(ask(&admin_only, 2, 1.0), json!(0), "not an admin");
+    assert_eq!(
+        admin_only.eval("return said").unwrap(),
+        json!("This server doesn't allow that for you.")
+    );
+    assert_eq!(ask(&admin_only, 1, 1.0), json!(1));
+    assert_eq!(
+        admin_only.eval("return sent[1]").unwrap(),
+        json!([1, 1, 0, 1, 2, 3])
+    );
+    assert_eq!(ask(&admin_only, 1, 100000.0), json!(1), "off the map");
+    let everyone = server(&SERVER.replace(r#"coords="admin""#, r#"coords="all""#));
+    assert_eq!(ask(&everyone, 2, 1.0), json!(1));
+    let off = server(&SERVER.replace(r#"coords="admin""#, r#"coords="off""#));
+    assert_eq!(ask(&off, 1, 1.0), json!(0), "off for admins too");
 }

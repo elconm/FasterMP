@@ -41,10 +41,10 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [OBJECT](OBJECT.md) | 179 | 40 | 2 | 8 |
 | [PAD](PAD.md) | 46 | 13 | 0 | 1 |
 | [PATH](PATH.md) | 111 | 39 | 0 | 1 |
-| [PED](PED.md) | 872 | 356 | 17 | 5 |
+| [PED](PED.md) | 872 | 356 | 20 | 5 |
 | [PERSCHAR](PERSCHAR.md) | 55 | 15 | 4 | 0 |
 | [PHYSICS](PHYSICS.md) | 27 | 5 | 0 | 0 |
-| [PLAYER](PLAYER.md) | 515 | 63 | 2 | 4 |
+| [PLAYER](PLAYER.md) | 515 | 63 | 5 | 4 |
 | [POPULATION](POPULATION.md) | 91 | 7 | 0 | 0 |
 | [PROPSET](PROPSET.md) | 80 | 6 | 0 | 0 |
 | [SCRIPT](SCRIPT.md) | 85 | 13 | 0 | 0 |

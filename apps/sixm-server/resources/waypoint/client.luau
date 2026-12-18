@@ -1,6 +1,6 @@
 local invite, pending, seq = nil, nil, 0
 -- What the server lets this player do; until it says, as before it could.
-local rights = {travel=true, share=true, player=true, admin=false}
+local rights = {travel=true, share=true, player=true, admin=false, coords=false}
 
 -- The page in F3; an open invitation stands first.
 local function publish()
@@ -38,7 +38,8 @@ end)
 
 net.on("waypoint:access", function(r)
     if type(r) ~= "table" then return end
-    rights = {travel=r.travel == true, share=r.share == true, player=r.player == true, admin=r.admin == true}
+    rights = {travel=r.travel == true, share=r.share == true, player=r.player == true, admin=r.admin == true,
+        coords=r.coords == true}
     -- Only an admin may turn the sky camera off (older games lack this).
     if teleport.sky_optional then teleport.sky_optional(rights.admin) end
 end)
@@ -76,13 +77,19 @@ net.on("waypoint:ok", function(n, token, x, y, z)
     local a = pending
     if not a or n ~= a.seq or token ~= a.token then return end
     pending = nil
-    if now() >= a.expires or not available() or teleport.busy() then return end
+    -- Coordinates don't wait for a trip: the game says if one is under way.
+    if now() >= a.expires or not available() or (teleport.busy() and not a.coords) then return end
     if not (echoed(a.x,x) and echoed(a.y,y) and echoed(a.z,z)) then return end
-    if token == 0 then
+    if a.coords then
+        -- Coordinates: no marker to compare with.
+    elseif token == 0 then
         local px,py,pz = waypoint()
         if px ~= a.x or py ~= a.y or pz ~= a.z then return ui.notify("Your marker has moved. Try again.") end
     elseif not invite or invite.token ~= token or now() >= invite.expires then return end
     if token ~= 0 then settle(nil) end
+    -- Coordinates go straight there at the height given, as in Minecraft:
+    -- no sky camera and no trip. An older game ignores `exact`.
+    if a.coords then return teleport.to(a.x,a.y,a.z,false,{exact=true, direct=true}) end
     teleport.to(a.x,a.y,a.z,true)
 end)
 
@@ -131,9 +138,58 @@ local function to_player(who)
     teleport.player(who)
 end
 
--- /tp: to your waypoint, to a player, or (admins) other players somewhere.
+-- One value of `/tp x y z`: a number, or `~` (where I am) plus an optional
+-- number. Returns the number and whether it is relative, or nil.
+local function coord(word)
+    if word == "~" then return 0, true end
+    local n = word:match("^~([-+]?%d*%.?%d+)$")
+    if n then return tonumber(n), true end
+    n = word:match("^[-+]?%d*%.?%d+$")
+    if n then return tonumber(n), false end
+    return nil
+end
+
+-- `/tp x y z` in the game's own units: X and Y across the map, Z up.
+local function coords(args)
+    if not available() then return ui.notify("This needs free roam and the newest FasterMP.") end
+    if not rights.coords then
+        if rights.admin then return ui.notify("This server has turned off /tp to coordinates.") end
+        return ui.notify("Only an admin can teleport to coordinates.")
+    end
+    local at, here = {}, nil
+    for i = 1, 3 do
+        local n, relative = coord(args[i])
+        if relative then
+            if not here then
+                local mine = me()
+                local p = mine and player(mine.id)
+                here = p and p.pos
+                if not here then return ui.notify("Your position isn't known yet. Try again in a moment.") end
+            end
+            n += ({here.x, here.y, here.z})[i]
+        end
+        if not (n == n and math.abs(n) < 100000) then
+            return ui.notify("That place is off the map: each value must be under 100000.")
+        end
+        at[i] = n
+    end
+    seq += 1
+    pending = {seq=seq, token=0, x=at[1], y=at[2], z=at[3], expires=now()+3, coords=true}
+    net.emit("waypoint:ask", "coords", 0, seq, at[1], at[2], at[3])
+end
+
+-- /tp: to your waypoint, a player or coordinates, or (admins) other players somewhere.
 local function tp(_, args)
     if #args == 0 then return request("travel", 0) end
+    local all, tilde = true, false
+    for _, word in args do
+        if not coord(word) then all = false end
+        if word:sub(1,1) == "~" then tilde = true end
+    end
+    if #args == 3 and all then return coords(args) end
+    if tilde or (all and #args == 2) then
+        return ui.notify("Coordinates need three values: /tp x y z (~ is where you are, ~10 is 10 more).")
+    end
     local text = table.concat(args, " ")
     -- `--force` last: admins are moved too.
     local force = #args == 3 and args[3]:lower() == "--force"
@@ -162,8 +218,8 @@ local function tp(_, args)
     return to_player(text)
 end
 
-register_command("tp", tp, {help="go to your waypoint, or to a player: /tp [name]",
-    usage="/tp [name, #id, @p or @r]   admins: /tp <who> <to>",
+register_command("tp", tp, {help="go to your waypoint, a player or a place: /tp [name | x y z]",
+    usage="/tp [name, #id, @p or @r]   admins: /tp <who> <to>, /tp x y z",
     details={
         "nothing: go to your waypoint (place one on the map first)",
         "name: the start of a player's name, e.g. /tp An; Tab inserts #id",
@@ -172,6 +228,8 @@ register_command("tp", tp, {help="go to your waypoint, or to a player: /tp [name
         "admins: use #id or selectors for BOTH values, e.g. /tp #2 @s",
         "admins: @a only first (group), @s only second (you); @p may be you",
         "admins: add --force to move other admins too, e.g. /tp @a @s --force",
+        "admins: x y z goes to a place, Z is up, e.g. /tp 1000 100 30",
+        "admins: ~ is where you are, ~10 is 10 more: /tp ~ ~ ~100 goes up 100",
     }})
 register_command("tpwp", function()
     if type(teleport.player) ~= "function" then return request("travel", 0) end

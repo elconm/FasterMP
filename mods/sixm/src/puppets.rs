@@ -1764,7 +1764,10 @@ pub(crate) fn steer_copy(m: &Mod, veh: Guid, id:u32, history: &VecDeque<(PlayerS
     let history = one_sender(history);
     let trim = steady(&mut kept.puppet.clock, &history, now);
     let compensation = steady_lead(&mut kept.puppet.motion_lead, motion_lead(rtt, true, &history), now);
-    let s = sample_at(&history, now, compensation, trim)?;
+    let mut s = sample_at(&history, now, compensation, trim)?;
+    measure_local_pace(m, now);
+    real_time(&mut s, &history, local_pace());
+    note_pace(if ambient { "ambient_shared" } else { "shared" }, id, &history, local_pace(), s.speed);
     // What moment of the owner's run that was, as `sample_at` worked it out.
     let cursor = compensation.as_secs_f64() - DELAY.as_secs_f64() - (offset_of(&history, now) + trim);
     let me = game::player_ped(m);
@@ -2556,6 +2559,154 @@ fn slow_sender(history: &VecDeque<(PlayerState, Instant)>) -> Duration {
     Duration::from_millis(u64::from(gaps[gaps.len() / 2].saturating_sub(50)))
 }
 
+/// How fast the sender's game runs against its clock: its game seconds per
+/// second of it. The physics steps a fixed number of times a second, so a game
+/// whose frames are long moves its cars less per second than their velocity
+/// says (a third of it at a third of real time: the slow motion of a game
+/// under 15 fps). Read from its own states: how far it went against how far its
+/// velocity says it should have, the median of the recent pairs, so one
+/// teleport, one brake or a wheel against a wall says nothing. 1.0 when there
+/// is too little to say (still, or just arrived).
+fn pace_of(history: &VecDeque<(PlayerState, Instant)>) -> f32 {
+    let mut ratios: Vec<f32> = history
+        .iter()
+        .zip(history.iter().skip(1))
+        .filter(|((a, _), (b, _))| same_motion(a, b))
+        .map(|((a, _), (b, _))| {
+            let dt = b.time.saturating_sub(a.time) as f32 / 1000.0;
+            let v = ((a.velocity[0] + b.velocity[0]) / 2.0)
+                .hypot((a.velocity[1] + b.velocity[1]) / 2.0);
+            (v3(a.pos).distance(v3(b.pos)) / (v * dt), v, dt)
+        })
+        .filter(|(ratio, v, dt)| (0.03..=1.0).contains(dt) && *v >= 3.0 && ratio.is_finite())
+        .map(|(ratio, _, _)| ratio.min(1.25))
+        .collect();
+    if ratios.len() < 3 {
+        return 1.0;
+    }
+    ratios.sort_by(f32::total_cmp);
+    ratios[ratios.len() / 2]
+}
+
+/// The least and the most a copy's speed is written at against its owner's.
+const PACE_LEAST: f32 = 0.2;
+const PACE_MOST: f32 = 3.0;
+
+/// A copy's speed in our game's units: its owner's real-time speed. The
+/// owner's velocity is in the game seconds of the owner's game, and the copy
+/// is moved by ours: a game below real time goes less far per second of the
+/// clock than its velocity says, on either side. Written at the owner's
+/// velocity as it came, a copy of a slow game ran ahead of where its owner
+/// was shown (the target moves at the owner's real speed) until it was put
+/// back; a slow game of our own had every copy fall behind until it was put
+/// forward. Driven at the owner's pace over ours, a copy keeps the place it
+/// is shown at, whatever either game's frame rate.
+fn real_time(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, local: f32) {
+    if !real_time_on() || s.vehicle == 0 || !(PACE_LEAST..=1.25).contains(&local) {
+        return;
+    }
+    let k = (pace_of(history) / local).clamp(PACE_LEAST, PACE_MOST);
+    for axis in &mut s.velocity {
+        *axis *= k;
+    }
+    s.speed *= k;
+}
+
+/// On unless `SIXM_REAL_TIME=0`.
+fn real_time_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SIXM_REAL_TIME").as_deref() != Ok("0"));
+    *ON
+}
+
+/// Says in the flight recorder which pace a copy was driven at, when it is not
+/// the velocity as it came: `ev=pace src=… id=… owner=… local=… k=… speed=…`
+/// (one line a second at most, as every event).
+fn note_pace(
+    source: &str,
+    id: u32,
+    history: &VecDeque<(PlayerState, Instant)>,
+    local: f32,
+    speed: f32,
+) {
+    let owner = pace_of(history);
+    let k = (owner / local).clamp(PACE_LEAST, PACE_MOST);
+    if (k - 1.0).abs() > 0.05 {
+        crate::stats::event(format!(
+            "ev=pace src={source} id={id} owner={owner:.2} local={local:.2} k={k:.2} speed={speed:.0}"
+        ));
+    }
+}
+
+/// Our own game's pace, as [`local_pace`] gives it: measured a few times a
+/// second from its clock against ours.
+static LOCAL_PACE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+/// Our game's game seconds per second of our clock; 1.0 until measured.
+fn local_pace() -> f32 {
+    f32::from_bits(LOCAL_PACE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The pace of one window: how far the game's clock went against ours. A
+/// clock that stood still, jumped, or runs at nothing like real time says
+/// nothing (`None`); a game that runs below real time says so.
+fn pace_window(game_ms: f64, wall_ms: f64) -> Option<f32> {
+    if !(250.0..=2000.0).contains(&wall_ms)
+        || !(0.0..=wall_ms * 1.5).contains(&game_ms)
+        || game_ms <= 0.0
+    {
+        return None;
+    }
+    Some((game_ms / wall_ms) as f32)
+}
+
+/// The pace to go by: the median of the last windows; 1.0 outside the range a
+/// game can plausibly run at.
+fn pace_shown(windows: &[f32]) -> f32 {
+    let mut sorted: Vec<f32> = windows.iter().copied().filter(|w| w.is_finite()).collect();
+    if sorted.is_empty() {
+        return 1.0;
+    }
+    sorted.sort_by(f32::total_cmp);
+    match sorted[sorted.len() / 2] {
+        pace if (PACE_LEAST..=1.25).contains(&pace) => pace,
+        _ => 1.0,
+    }
+}
+
+/// Measures our game's pace every quarter of a second or so: its clock against
+/// ours. Windows are kept for about a second and a half and the median goes,
+/// so one long frame of ours says nothing and a game that runs slow says so.
+fn measure_local_pace(m: &Mod, now: Instant) {
+    static LAST: Mutex<Option<(Instant, i32, Vec<f32>)>> = Mutex::new(None);
+    let Some(timer) = game::game_timer(m) else {
+        return;
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none() {
+        *last = Some((now, timer, Vec::new()));
+        return;
+    }
+    if let Some((at, was, windows)) = last.as_mut() {
+        let wall = now.saturating_duration_since(*at).as_secs_f64() * 1000.0;
+        if wall < 250.0 {
+            return;
+        }
+        if let Some(pace) = pace_window(f64::from(timer.wrapping_sub(*was)), wall) {
+            windows.push(pace);
+            if windows.len() >= 6 {
+                windows.remove(0);
+            }
+            LOCAL_PACE.store(
+                pace_shown(windows).to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        *at = now;
+        *was = timer;
+    }
+}
 // Don't move the playback clock by the size of a sudden jitter estimate.
 fn steady_lead(kept: &mut Option<(Instant, Duration)>, desired: Duration, now: Instant) -> Duration {
     let next = match *kept {
@@ -2770,6 +2921,9 @@ fn carry(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, past: 
     let level = |s: &PlayerState| s.velocity[0].hypot(s.velocity[1]);
     let along = |s: &PlayerState| s.velocity[1].atan2(s.velocity[0]);
     let (speed, start) = (level(n), along(n));
+    // Per second of the sender's clock: a game below real time goes less far
+    // than its velocity says, and the road is walked in that clock.
+    let pace = if real_time_on() { pace_of(history) } else { 1.0 };
     let mut turn = 0.0;
     let older = history.iter().rev().take_while(|(o, _)| same_motion(o, n))
         .find(|(o, _)| f64::from(n.time.saturating_sub(o.time)) / 1000.0 >= TREND);
@@ -2783,12 +2937,12 @@ fn carry(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, past: 
     }
     let steps = (past / 0.02).ceil().max(1.0);
     let step = past / steps;
-    let mut pos = [n.pos[0], n.pos[1], n.pos[2] + n.velocity[2] * past];
+    let mut pos = [n.pos[0], n.pos[1], n.pos[2] + n.velocity[2] * past * pace];
     for i in 0..steps as u32 {
         let at = (i as f32 + 0.5) * step;
         let a = start + turn * at;
-        pos[0] += speed * a.cos() * step;
-        pos[1] += speed * a.sin() * step;
+        pos[0] += speed * pace * a.cos() * step;
+        pos[1] += speed * pace * a.sin() * step;
     }
     let a = start + turn * past;
     s.pos = pos;
@@ -2952,6 +3106,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     // Our last frame, if this one comes a hitch after it.
     let hitch = puppets().last_tick.replace(now)
         .filter(|at| now.saturating_duration_since(*at) >= Duration::from_millis(peer_delay::HITCH_MS));
+    measure_local_pace(m, now);
 
     let mut watches = std::mem::take(&mut puppets().far_bodies);
     watches.retain(|id, _| view.players.contains_key(id));
@@ -3028,7 +3183,9 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let trim = trim + later.as_secs_f64();
         let compensation = puppets().by_player.get_mut(id)
             .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
-        let Some(s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
+        let Some(mut s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
+        real_time(&mut s, history, local_pace());
+        if s.vehicle != 0 { note_pace("player", *id, history, local_pace(), s.speed); }
         let contact = crate::pose::grapple::position(m, pair_frame, view, *id);
         if driving {
             // The same measurement as a shared car's (vehtrace), for the car
@@ -8245,6 +8402,249 @@ mod tests {
         }
     }
 
+    /// An owner whose game runs below real time (long frames, a fixed step)
+    /// goes less far per second of its clock than its velocity says: read from
+    /// its states, the median, so a teleport or a brake says nothing.
+    #[test]
+    fn a_slow_game_shows_in_its_states() {
+        let t = Instant::now();
+        let state = |ms: u32, x: f32, v: f32| PlayerState {
+            time: ms,
+            pos: [x, 0.0, 0.0],
+            velocity: [v, 0.0, 0.0],
+            speed: v,
+            vehicle: 7,
+            ..Default::default()
+        };
+        let half: VecDeque<_> = (0..10u32)
+            .map(|i| (state(i * 100, i as f32 * 1.5, 30.0), t))
+            .collect();
+        assert!((pace_of(&half) - 0.5).abs() < 0.001);
+        let whole: VecDeque<_> = (0..10u32)
+            .map(|i| (state(i * 100, i as f32 * 3.0, 30.0), t))
+            .collect();
+        assert!((pace_of(&whole) - 1.0).abs() < 0.001);
+        // A teleport between two honest pairs: the median stands.
+        let mut jumped = half.clone();
+        jumped[5].0.pos[0] += 400.0;
+        assert!((pace_of(&jumped) - 0.5).abs() < 0.001);
+        // Braking: each pair is measured by the mean of its two velocities.
+        let mut braking: VecDeque<_> = (0..10u32)
+            .scan(30.0f32, |v, i| {
+                let s = state(i * 100, 0.0, *v);
+                *v -= 1.0;
+                Some((s, t))
+            })
+            .collect();
+        let mut x = 0.0;
+        for pair in braking.iter_mut() {
+            pair.0.pos[0] = x;
+            x += (pair.0.velocity[0] - 1.0 + pair.0.velocity[0]) / 2.0 * 0.1;
+        }
+        assert!((pace_of(&braking) - 1.0).abs() < 0.01);
+        // Still, or too new to say: 1.0. On foot it is read too: the same game.
+        let still: VecDeque<_> = (0..10u32).map(|i| (state(i * 100, 0.0, 0.2), t)).collect();
+        assert_eq!(pace_of(&still), 1.0);
+        assert_eq!(pace_of(&half.iter().take(3).cloned().collect()), 1.0);
+        let mut foot = half.clone();
+        for s in &mut foot {
+            s.0.vehicle = 0;
+        }
+        assert!((pace_of(&foot) - 0.5).abs() < 0.001);
+    }
+
+    /// A copy's speed is its owner's real-time speed in our game's units.
+    #[test]
+    fn a_copy_keeps_its_owner_s_real_time_speed() {
+        let t = Instant::now();
+        let half: VecDeque<_> = (0..10u32)
+            .map(|i| {
+                (
+                    PlayerState {
+                        time: i * 100,
+                        pos: [i as f32 * 1.5, 0.0, 0.0],
+                        velocity: [30.0, 0.0, 0.0],
+                        speed: 30.0,
+                        vehicle: 7,
+                        ..Default::default()
+                    },
+                    t,
+                )
+            })
+            .collect();
+        let whole: VecDeque<_> = (0..10u32)
+            .map(|i| {
+                (
+                    PlayerState {
+                        time: i * 100,
+                        pos: [i as f32 * 3.0, 0.0, 0.0],
+                        velocity: [30.0, 0.0, 0.0],
+                        speed: 30.0,
+                        vehicle: 7,
+                        ..Default::default()
+                    },
+                    t,
+                )
+            })
+            .collect();
+        let car = |x: f32| PlayerState {
+            time: 900,
+            pos: [x, 0.0, 0.0],
+            velocity: [30.0, 0.0, 0.0],
+            speed: 30.0,
+            vehicle: 7,
+            ..Default::default()
+        };
+        // A slow owner, our game at real time: half the velocity, which here is the same real speed.
+        let mut s = car(13.5);
+        real_time(&mut s, &half, 1.0);
+        assert_eq!((s.velocity, s.speed), ([15.0, 0.0, 0.0], 15.0));
+        // Both slow alike: as it came.
+        let mut s = car(13.5);
+        real_time(&mut s, &half, 0.5);
+        assert_eq!(s.velocity, [30.0, 0.0, 0.0]);
+        // An honest owner, our game at half: twice, the same real speed here.
+        let mut s = car(27.0);
+        real_time(&mut s, &whole, 0.5);
+        assert_eq!(s.velocity, [60.0, 0.0, 0.0]);
+        // Never past the bound; a pace nothing runs at is not one; on foot, nothing.
+        let mut s = car(27.0);
+        real_time(&mut s, &whole, 0.2);
+        assert_eq!(s.velocity, [90.0, 0.0, 0.0]);
+        let mut s = car(27.0);
+        real_time(&mut s, &whole, 1.5);
+        assert_eq!(s.velocity, [30.0, 0.0, 0.0]);
+        let mut s = car(27.0);
+        real_time(&mut s, &whole, 0.1);
+        assert_eq!(s.velocity, [30.0, 0.0, 0.0]);
+        let mut s = PlayerState {
+            velocity: [5.0, 0.0, 0.0],
+            speed: 5.0,
+            ..Default::default()
+        };
+        real_time(&mut s, &half, 1.0);
+        assert_eq!(s.velocity, [5.0, 0.0, 0.0]);
+    }
+
+    /// Our own pace: a window is the game's clock over ours, the median of the
+    /// last ones is shown, and a clock that stood still or jumped says nothing.
+    #[test]
+    fn our_own_pace_is_measured_and_a_stopped_clock_says_nothing() {
+        assert_eq!(pace_window(500.0, 1000.0), Some(0.5));
+        assert_eq!(pace_window(1000.0, 1000.0), Some(1.0));
+        assert_eq!(pace_window(0.0, 1000.0), None);
+        assert_eq!(pace_window(100.0, 100.0), None);
+        assert_eq!(pace_window(5000.0, 1000.0), None);
+        assert_eq!(pace_shown(&[]), 1.0);
+        assert_eq!(pace_shown(&[1.0, 1.0, 1.0, 0.1, 1.0]), 1.0);
+        assert_eq!(pace_shown(&[0.5, 0.5, 1.0, 0.6, 0.7]), 0.6);
+        assert_eq!(pace_shown(&[3.0, 3.0]), 1.0);
+    }
+
+    /// A copy of a car whose game runs at half speed is shown where its owner
+    /// is, as one whose game runs at real time is: never far enough off to be
+    /// put in place (`desync_due`), near its place throughout. Driven at the
+    /// velocity as it came, it is put in place every few seconds.
+    #[test]
+    fn a_copy_of_a_slow_game_is_never_put_in_place() {
+        let base = Instant::now();
+        let lead_of = |history: &VecDeque<(PlayerState, Instant)>,
+                       now: Instant,
+                       kept: &mut Option<(Instant, Duration)>| {
+            steady_lead(
+                kept,
+                motion_lead(Some(Duration::from_millis(150)), true, history),
+                now,
+            )
+        };
+        let drive = |owner_pace: f32, local_pace: f32, scaled: bool| {
+            let state = |ms: u32, x: f32| PlayerState {
+                time: ms,
+                pos: [x, 0.0, 0.0],
+                velocity: [30.0, 0.0, 0.0],
+                speed: 30.0,
+                vehicle: 7,
+                ..Default::default()
+            };
+            let sent: Vec<(u32, f32)> = (0..400u32)
+                .map(|i| (i * 100, i as f32 * 3.0 * owner_pace))
+                .collect();
+            let mut history: VecDeque<(PlayerState, Instant)> = VecDeque::new();
+            let (mut lead, mut clock) = (None, None);
+            let (mut copy, mut far_since, mut put, mut worst, mut total, mut frames) =
+                (0.0f32, None, 0u32, 0.0f32, 0.0f32, 0u32);
+            for frame in 0..1200u64 {
+                let now = base + Duration::from_millis(frame * 25);
+                for (ms, x) in &sent {
+                    if f64::from(*ms) / 1000.0 + 0.075 <= frame as f64 * 0.025
+                        && history.back().is_none_or(|(s, _)| s.time < *ms)
+                    {
+                        history.push_back((
+                            state(*ms, *x),
+                            base + Duration::from_secs_f64(f64::from(*ms) / 1000.0 + 0.075),
+                        ));
+                    }
+                }
+                while history.len() > 20 {
+                    history.pop_front();
+                }
+                if history.len() < 5 {
+                    continue;
+                }
+                let trim = steady(&mut clock, &history, now);
+                let mut s =
+                    sample_at(&history, now, lead_of(&history, now, &mut lead), trim).unwrap();
+                if scaled {
+                    real_time(&mut s, &history, local_pace);
+                }
+                frames += 1;
+                if frames < 40 {
+                    copy = s.pos[0];
+                    continue;
+                } // the first second finds its clock
+                // The follower: the owner's velocity and what closes the gap, capped as `vehicle_correction` caps it.
+                let cap = (2.5 + 0.2 * s.speed.abs()).min(7.0);
+                let correction = ((s.pos[0] - copy) * 2.0).clamp(-cap, cap);
+                copy += (s.velocity[0] + correction) * 0.025 * local_pace;
+                let far = (s.pos[0] - copy).abs();
+                worst = worst.max(far);
+                total += far;
+                if desync_due(
+                    far,
+                    s.speed,
+                    far_since.map(|t: Instant| now.saturating_duration_since(t)),
+                    true,
+                    true,
+                ) {
+                    put += 1;
+                    copy = s.pos[0];
+                    far_since = None;
+                } else if far > desync_limit(s.speed) {
+                    far_since = Some(far_since.unwrap_or(now));
+                } else {
+                    far_since = None;
+                }
+            }
+            (put, worst, total / frames as f32)
+        };
+        for (owner_pace, local_pace) in [(0.5, 1.0), (1.0, 0.5), (0.5, 0.5), (0.7, 1.0)] {
+            let (put, worst, mean) = drive(owner_pace, local_pace, true);
+            assert_eq!(
+                put, 0,
+                "owner {owner_pace}, ours {local_pace}: put in place {put} times"
+            );
+            assert!(
+                worst < 8.0 && mean < 2.0,
+                "owner {owner_pace}, ours {local_pace}: {worst} m off at worst, {mean} on average"
+            );
+        }
+        // As it was: a slow owner's copy is put in place again and again.
+        let (put, _, _) = drive(0.5, 1.0, false);
+        assert!(
+            put >= 3,
+            "without it a slow owner's copy is put in place {put} times in 30 s"
+        );
+    }
     #[test]
     fn on_foot_teleport_uses_the_arrival_before_new_poses() {
         let id = 19302;

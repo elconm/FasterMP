@@ -33,7 +33,7 @@ fn player_queue_budget_is_bounded_and_released() {
 fn one_players_full_queue_still_serves_another() {
     let (player_queue, warnings) = PlayerQueueBudget::new();
     let (tx, rx) = mpsc::channel();
-    let scripts = ToThread { tx, player_queue };
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default() };
     let name = "chat:message";
     let args = vec![json!("hello")];
     let charge = event_queue_bytes(name, &args);
@@ -183,7 +183,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.5: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.6: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
@@ -266,7 +266,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.7: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.8: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -309,8 +309,7 @@ fn another_resource_joins_players_to_voice_channels() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("voice")).unwrap();
     std::fs::create_dir_all(root.join("radio")).unwrap();
-    std::fs::create_dir_all(root.join("voice/ui")).unwrap();
-    for file in ["resource.toml", "server.luau", "client.luau", "ui/index.html", "ui/voicemap.css", "ui/voicemap.js"] {
+    for file in ["resource.toml", "server.luau", "client.luau"] {
         std::fs::copy(shipped().join("voice").join(file), root.join("voice").join(file)).unwrap();
     }
     std::fs::write(root.join("radio/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
@@ -382,16 +381,9 @@ fn another_resource_joins_players_to_voice_channels() {
 fn voice_join_takes_a_word_for_how_they_are_on_the_channel() {
     let root = std::env::temp_dir().join(format!("sixm-voice-words-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("voice/ui")).unwrap();
+    std::fs::create_dir_all(root.join("voice")).unwrap();
     std::fs::create_dir_all(root.join("radio")).unwrap();
-    for file in [
-        "resource.toml",
-        "server.luau",
-        "client.luau",
-        "ui/index.html",
-        "ui/voicemap.css",
-        "ui/voicemap.js",
-    ] {
+    for file in ["resource.toml", "server.luau", "client.luau"] {
         std::fs::copy(
             shipped().join("voice").join(file),
             root.join("voice").join(file),
@@ -1040,6 +1032,36 @@ fn help_with_multibyte_text_reaches_the_page_cut_on_a_whole_character() {
     vm.fire_net("chat:suggestions", None, &[json!([{"name": "é".repeat(60), "help": "ü".repeat(70)}])]);
     let sent = reopen(&vm, &g);
     assert!(sent["commands"].as_array().unwrap().iter().any(|c| c["name"].as_str().unwrap().starts_with("éé")));
+}
+
+#[test]
+fn a_system_line_shows_in_its_own_colour_when_it_has_one() {
+    let (vm, g) = client_vm_with(PAGE);
+    vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "plain"})]);
+    vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "yellow", "color": [255, 214, 0]})]);
+    // A colour that isn't one is left out, and the line still shows.
+    for bad in [json!([255, 214]), json!([300, 0, 0]), json!("yellow"), json!([1, "2", 3])] {
+        vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "bad", "color": bad})]);
+    }
+    let sent = reopen(&vm, &g);
+    let colours: Vec<(Json, Json)> = sent["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l[0]["text"].clone(), l[0]["color"].clone()))
+        .collect();
+    let line = |text: &str, color: Json| (json!(text), color);
+    assert_eq!(
+        colours,
+        [
+            line("plain", json!("dim")),
+            line("yellow", json!([255, 214, 0])),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+        ]
+    );
 }
 
 #[test]

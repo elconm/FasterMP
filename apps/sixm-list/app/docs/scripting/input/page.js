@@ -5,7 +5,7 @@ import { input } from "../reference";
 export const metadata = { title: "Input" };
 
 const actions =
-  "menu console ride spawn chat command_chat roster talk up down left right accept back secondary tertiary page_up page_down hotmic voicemap".split(
+  "menu console ride spawn chat command_chat roster talk up down left right accept back secondary tertiary page_up page_down hotmic".split(
     " ",
   );
 const pads =

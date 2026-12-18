@@ -368,6 +368,48 @@
    ],
    "comment": "title+0x4BD8960 -> 0x3B6D4F0. The main ambient ped density this frame (title+0x6DD5880, reset to 1 every frame); the wandering and scenario setters write its neighbours.",
    "tested": false
+  },
+  {
+   "name": "GET_PED_SOURCE_OF_DEATH",
+   "hash": "0x147b8d736c3749b2",
+   "return_type": "Entity",
+   "refines": true,
+   "tested": false,
+   "params": [
+    {
+     "type": "Ped",
+     "name": "ped"
+    }
+   ],
+   "comment": "title+0x4bcd860 (catalog slots v -> v, real handler). Community DB name; expected to return the killer entity guid (16 bytes) for ped. Used by world::ped_source_of_death; not yet live-tested."
+  },
+  {
+   "name": "GET_PED_CAUSE_OF_DEATH",
+   "hash": "0x4d2d23a6e9001bd5",
+   "return_type": "Any",
+   "refines": true,
+   "tested": false,
+   "params": [
+    {
+     "type": "Ped",
+     "name": "ped"
+    }
+   ],
+   "comment": "title+0x4bcc0f0 (catalog slots v -> q, real handler). Community DB name; expected to return the weapon or damage hash that killed ped (64-bit slot). Used by world::ped_cause_of_death; not yet live-tested."
+  },
+  {
+   "name": "GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH",
+   "hash": "0xe84e1c71bd022f0f",
+   "return_type": "int",
+   "refines": true,
+   "tested": false,
+   "params": [
+    {
+     "type": "Ped",
+     "name": "ped"
+    }
+   ],
+   "comment": "title+0x4bcd640 (catalog slots v -> q, real handler). Community DB name; expected to return ped's default relationship group hash (low 32 bits of the return slot). Used by world::rel_group_default; not yet live-tested."
   }
  ],
  "VEHICLE": [
@@ -1193,7 +1235,7 @@
   }
  ],
  "TASK": [
-  {"name": "PLAY_ENTITY_SCRIPTED_ANIM", "hash": "0xb818030e885e113a", "return_type": "void", "params": [{"type": "Entity", "name": "entity"}, {"type": "Any", "name": "block"}], "comment": "Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary joaat u32 at +8, clip joaat u32 at +12, 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28 (0xFFFFFFFF: until stopped, a one-shot then holds its last frame), flags u32 at +0x38 (0x4000 plays; 0x400 keeps it from playing). Always the whole body: no bit of +0x38 and no field 0x10..0x7C tried lets the ped walk meanwhile. Keep the block alive while it plays.", "refines": true, "tested": true},
+  {"name": "PLAY_ENTITY_SCRIPTED_ANIM", "hash": "0xb818030e885e113a", "return_type": "void", "params": [{"type": "Entity", "name": "entity"}, {"type": "Any", "name": "block"}], "comment": "Live 2026-12-14 on the own ped (and on copies since 2026-12-12): block is 0x200 bytes, dictionary joaat u32 at +8, clip joaat u32 at +12, playback speed f32 at +0x14 (0: the first frame is held, as everything before 2026-12-17 did; 2.0 is twice as fast), 1.0f at +0x18 and +0x1C, duration in ms u32 at +0x28 (0xFFFFFFFF: none), flags u32 at +0x38 (1: starts again at its end, else it ends there; 2: holds its last frame; 0x400 keeps it from playing; 0x4000: no difference seen). Always the whole body: no bit of +0x38 and no field 0x10..0x7C tried lets the ped walk meanwhile. Keep the block alive while it plays.", "refines": true, "tested": true},
   {"name": "STOP_ANIM_TASK", "hash": "0x2bf15ff56800c95e", "return_type": "void", "params": [{"type": "Entity", "name": "entity"}, {"type": "int", "name": "dict"}, {"type": "int", "name": "clip"}, {"type": "float", "name": "blend"}], "comment": "Live 2026-12-14: dict and clip as joaat of their names; ends a clip started with PLAY_ENTITY_SCRIPTED_ANIM on the own ped (blend 1.0 and 4.0 seen).", "refines": true, "tested": true},
   {"name": "_GET_ITEM_INTERACTION_ENTITY_FROM_PED", "hash": "0x58eb2497fa5feff1", "return_type": "Entity", "params": [{"type": "Ped", "name": "ped"}, {"type": "int", "name": "selector"}], "comment": "Static only, title+0x44BEEB0. Use selector zero only.", "refines": true, "tested": false},
   {
@@ -2651,6 +2693,56 @@
    ],
    "comment": "title+0x4506C90 -> 0x3B6E490. Ceiling on ambient people density (title+0x6D31B58, 0..1, kept until set again). Checked live 2026-12-12 (0.5 then 1.0).",
    "tested": true
+  },
+  {
+   "name": "IS_PLAYER_BEING_ARRESTED",
+   "hash": "0x9c3a7c8b37e7c516",
+   "return_type": "bool",
+   "refines": true,
+   "tested": false,
+   "params": [
+    {
+     "type": "Ped",
+     "name": "ped"
+    },
+    {
+     "type": "bool",
+     "name": "p1"
+    }
+   ],
+   "comment": "title+0x3e8bb00 (catalog slots q q i -> q, real handler). Community DB name; takes the 128-bit player ped guid (two slots) and a flag (world::being_arrested passes false). Not yet live-tested."
+  },
+  {
+   "name": "RESET_PLAYER_ARREST_STATE",
+   "hash": "0x3ce0e8afed6e86ce",
+   "return_type": "void",
+   "refines": true,
+   "tested": false,
+   "params": [
+    {
+     "type": "Ped",
+     "name": "ped"
+    }
+   ],
+   "comment": "title+0x3e8f900 (catalog slots q q -> void, real handler). Community DB name; takes the 128-bit player ped guid (two slots). Used by world::reset_arrest_state; not yet live-tested."
+  },
+  {
+   "name": "_SET_DISABLE_PLAYER_WANTED_LEVEL",
+   "hash": "0xc6e004e4798b2ec7",
+   "return_type": "void",
+   "refines": true,
+   "tested": false,
+   "params": [
+    {
+     "type": "Ped",
+     "name": "ped"
+    },
+    {
+     "type": "int",
+     "name": "disable"
+    }
+   ],
+   "comment": "title+0x3e91860 (catalog slots q q i -> void, real handler). Community DB name; takes the 128-bit player ped guid (two slots) and an int flag (1 to disable, 0 to restore). Called alongside SET_POLICE_IGNORE_PLAYER in wanted.rs and combat.rs; not independently live-tested."
   }
  ],
  "PAD": [

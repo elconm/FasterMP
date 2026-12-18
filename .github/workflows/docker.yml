@@ -1,0 +1,121 @@
+# The server's Linux image, ghcr.io/traidy2222/fastermp-server, tagged with the release (p11.NNN).
+# `tag` picks the release tag, `build` pushes only the version tag; its concurrency group is per tag, so builds of
+# different tags never replace each other in the queue. `promote` runs after it in one shared
+# group and reconciles: it reads the repo's current latest release and points `latest` at that
+# release's image if it exists (never at the tag this run built), so whichever promote runs last
+# leaves `latest` on the current release. The Dockerfile builds the server from source, so the
+# image is built from the release's own tag. release.yml starts this after it publishes: a
+# release made with the workflow's token doesn't fire tag or release events. A tag pushed by hand
+# does, and Actions → docker → Run workflow builds any tag again.
+name: docker
+
+on:
+  push:
+    tags: ['p*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build (e.g. p11.199); empty = the latest release
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/traidy2222/fastermp-server
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Pick the tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then t="$GITHUB_REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then t="$INPUT_TAG"
+          else t=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          fi
+          case "$t" in p[0-9]*) ;; *) echo "not a release tag: '$t'"; exit 1 ;; esac
+          echo "tag=$t" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: docker-build-${{ needs.tag.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.tag.outputs.tag }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ needs.tag.outputs.tag }}
+          labels: |
+            org.opencontainers.image.title=fastermp-server
+            org.opencontainers.image.version=${{ needs.tag.outputs.tag }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/sixm-server/docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  promote:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: docker-latest
+      cancel-in-progress: false
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point latest at the current release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cur=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          case "$cur" in p[0-9]*) ;; *) echo "latest release is '$cur', not a release tag: latest stays"; exit 0 ;; esac
+          if ! docker buildx imagetools inspect "$IMAGE:$cur" >/dev/null 2>&1; then
+            echo "no image for the latest release '$cur' yet: latest stays where it is"
+            exit 0
+          fi
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$cur"
+          echo "latest -> $cur"

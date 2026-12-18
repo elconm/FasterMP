@@ -57,9 +57,12 @@ local function tell(id, text)
     if id == 0 then print(text) else notice(id, text) end
 end
 
--- A line in everyone's chat.
-local function shout(text)
-    net.emit(-1, "chat:add", {kind = "system", text = text})
+-- Calls to /race join stand out in yellow (games from before colour show them as usual).
+local YELLOW = {255, 214, 0}
+
+-- A line in everyone's chat, in `color` ({r, g, b}) if given.
+local function shout(text, color)
+    net.emit(-1, "chat:add", {kind = "system", text = text, color = color})
 end
 
 local function valid(n)
@@ -484,7 +487,7 @@ local function open(src, name, def)
     zone_ambient(race.zone, false)
     add_racer(src)
     shout(string.format("%s is starting the %s race! Type /race join in the next %d seconds to take part.",
-        clean(p.name), name, JOIN_WAIT))
+        clean(p.name), name, JOIN_WAIT), YELLOW)
     send_starts(-1)
 end
 
@@ -690,7 +693,7 @@ set_interval(250, function()
     if r.state == "lobby" then
         if not r.reminded and r.closesAt - t <= REMIND_AT then
             r.reminded = true
-            shout(string.format("The %s race starts in %d seconds. /race join to take part.", r.name, REMIND_AT))
+            shout(string.format("The %s race starts in %d seconds. /race join to take part.", r.name, REMIND_AT), YELLOW)
         end
         -- Closed: the count begins once every racer is in their car, or
         -- READY_WAIT later for those still getting there.

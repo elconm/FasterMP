@@ -318,7 +318,7 @@
 | BF1794B1E83F8039 | GET_PED_BONE_COORDS | Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset) | ours | title+0x4BCBF70. A bone TAG, looked up safely: an unknown tag gives the entity's own position (no fault). FiveM's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved under 2 cm between crouched and standing, so it is not a crouch signal. |
 | 41A551CEC0BD72F7 | GET_PED_BONE_INDEX | int GET_PED_BONE_INDEX(Ped ped, int boneTag) | ours | title+0x4BCBFF0. -1 for an unknown tag (31086 is unknown). |
 | BBA013AE1394A641 | _GET_PED_BRAWLING_STYLE | int _GET_PED_BRAWLING_STYLE(Ped ped) | ours | Live 189: own character 0x1f1bec15; created humans differed by model. |
-| 4D2D23A6E9001BD5 | GET_PED_CAUSE_OF_DEATH | Any GET_PED_CAUSE_OF_DEATH(Ped p0) | db | title+0x4bcc0f0 |
+| 4D2D23A6E9001BD5 | GET_PED_CAUSE_OF_DEATH | Any GET_PED_CAUSE_OF_DEATH(Ped ped) | untested | title+0x4bcc0f0 (catalog slots v -> q, real handler). Community DB name; expected to return the weapon or damage hash that killed ped (64-bit slot). Used by world::ped_cause_of_death; not yet live-tested. |
 | 376D4AEC811ACEE7 | GET_PED_CONFIG_FLAG | bool GET_PED_CONFIG_FLAG(Ped p0, int p1) | db | title+0x4bcc150 |
 | 294D59B6750719B8 |  | slots `v q q` -> `q` |  | title+0x4bcc1b0 |
 | 2D3AC8F409FE9A1E | GET_PED_CURRENT_MOVE_BLEND_RATIO | bool GET_PED_CURRENT_MOVE_BLEND_RATIO(Ped p0, Any p1, Any p2) | db | title+0x4bcc240 |
@@ -361,12 +361,12 @@
 | 833686498630267D | GET_PED_PARACHUTE_STATE | int GET_PED_PARACHUTE_STATE(Ped p0) | db | title+0x4bcd4c0 |
 | D7A983AE08CAD2D6 |  | slots `q q` -> `q` |  | title+0x4bcd540 |
 | 0A6AED2813CDC146 |  | slots `q q` -> `q` |  | title+0x4bcd5c0 |
-| E84E1C71BD022F0F | GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH | int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped p0) | db | title+0x4bcd640 |
+| E84E1C71BD022F0F | GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH | int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped ped) | untested | title+0x4bcd640 (catalog slots v -> q, real handler). Community DB name; expected to return ped's default relationship group hash (low 32 bits of the return slot). Used by world::rel_group_default; not yet live-tested. |
 | 9D26A0FB82422FB7 | GET_PED_RELATIONSHIP_GROUP_HASH | int GET_PED_RELATIONSHIP_GROUP_HASH(Ped p0) | db | title+0x4bcd6a0 |
 | D2089D29DD0ED348 |  | slots `q q` -> `q` |  | title+0x4bcd700 |
 | 8D4CF3094A393F5F |  | slots `v` -> `q` |  | title+0x4bcd780 |
 | 9D606DF3D4562840 | _GET_PED_SEEING_RANGE | float _GET_PED_SEEING_RANGE(Ped p0) | db | title+0x4bcd7e0 |
-| 147B8D736C3749B2 | GET_PED_SOURCE_OF_DEATH | Ped GET_PED_SOURCE_OF_DEATH(Ped p0) | db | title+0x4bcd860 |
+| 147B8D736C3749B2 | GET_PED_SOURCE_OF_DEATH | Entity GET_PED_SOURCE_OF_DEATH(Ped ped) | untested | title+0x4bcd860 (catalog slots v -> v, real handler). Community DB name; expected to return the killer entity guid (16 bytes) for ped. Used by world::ped_source_of_death; not yet live-tested. |
 | 76C5574A88A5E358 | _GET_PED_STAMINA | float _GET_PED_STAMINA(Ped p0) | db | title+0x4bcd8d0 |
 | 3EBFABE9D5A7677E |  | slots `q q` -> `f` |  | title+0x4bcd940 |
 | CEE51675E1677E84 | GET_PED_TIME_OF_DEATH | Any GET_PED_TIME_OF_DEATH(Ped p0) | db | title+0x4bcd9c0 |

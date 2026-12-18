@@ -2,9 +2,10 @@
 --   travel: /tp on its own, to your marker; and accepting an invitation
 --   share:  /meet, inviting others to your marker
 --   player: /tp <name or #id>, /tp @p (the nearest player), /tp @r (anyone)
+--   coords: /tp x y z, and with ~ (where you are): /tp ~ ~ ~100
 -- Admins moving other players (/tp <who> <to>, @a) is `moves` in the
 -- moderation resource.
-local access = {travel="all", share="all", player="all"}
+local access = {travel="all", share="all", player="all", coords="admin"}
 local invites, cooldown, shareAfter, asked = {}, {}, {}, {}
 local serial = 0
 
@@ -47,7 +48,7 @@ end)
 local function rights(id)
     told_admin[id] = is_admin(id)
     net.emit(id, "waypoint:access", {travel=allowed(id, access.travel), share=allowed(id, access.share),
-        player=allowed(id, access.player), admin=is_admin(id)})
+        player=allowed(id, access.player), admin=is_admin(id), coords=allowed(id, access.coords)})
 end
 on("player_joined", function(p) rights(p.id) end)
 -- A game whose script wasn't running yet when it joined (it had to download
@@ -91,10 +92,11 @@ end)
 net.on("waypoint:ask", function(src, action, target, seq, x, y, z)
     local p = player(src)
     if not p or now() < (cooldown[src] or 0) then return end
-    cooldown[src] = now() + 1
+    -- Coordinates are straight moves an admin may make one after another.
+    cooldown[src] = now() + (if action == "coords" then 0.2 else 1)
     if not ready(p) then return notice(src, "This works in free roam, once you have joined.") end
-    if action ~= "share" and action ~= "travel" and action ~= "go" then return end
-    local role = if action == "share" then access.share else access.travel
+    if action ~= "share" and action ~= "travel" and action ~= "go" and action ~= "coords" then return end
+    local role = if action == "share" then access.share elseif action == "coords" then access.coords else access.travel
     if not allowed(src, role) then return notice(src, "This server doesn't allow that for you.") end
     if type(seq) ~= "number" or not (seq > 0 and seq <= 2147483647 and seq % 1 == 0) then return end
     if action == "go" then
@@ -105,7 +107,7 @@ net.on("waypoint:ask", function(src, action, target, seq, x, y, z)
         return
     end
     if not (valid(x) and valid(y) and valid(z)) then return notice(src, "That place can't be used. Pick another one on the map.") end
-    if action == "travel" then
+    if action == "travel" or action == "coords" then
         if target == 0 then net.emit(src, "waypoint:ok", seq, 0, x, y, z) end
         return
     end

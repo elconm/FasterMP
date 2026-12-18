@@ -1781,3 +1781,121 @@ mod camera_tests {
 #[cfg(test)]
 #[path = "world_retirement_tests.rs"]
 mod retirement_tests;
+/// The local player's current wanted level (`GET_PLAYER_WANTED_LEVEL`),
+/// clamped to `0..=larp_net::MAX_WANTED_LEVEL`. The game (1.0.2.1) takes the
+/// 128-bit player ped [`Guid`] (`q q -> q`), not a 1-slot player index.
+pub fn wanted_level(m: &Mod, ped: Guid) -> Option<u8> {
+    larp_mod_api::script::player::get_player_wanted_level(m, ped)
+        .map(|n| n.clamp(0, i32::from(larp_net::MAX_WANTED_LEVEL)) as u8)
+}
+
+/// Clears the local player's wanted level (`CLEAR_PLAYER_WANTED_LEVEL`,
+/// `q q -> void`).
+pub fn clear_wanted(m: &Mod, ped: Guid) -> bool {
+    larp_mod_api::script::player::clear_player_wanted_level(m, ped).is_some()
+}
+
+/// Raises the local player's wanted level to `level` (`1..=MAX_WANTED_LEVEL`)
+/// via Build 193's tested `LAW::_RAISE_PLAYER_WANTED_LEVEL` (`q q i -> void`).
+///
+/// Lowering from a higher level must clear on a prior frame before raising,
+/// because calling `CLEAR_PLAYER_WANTED_LEVEL` and `_RAISE_PLAYER_WANTED_LEVEL`
+/// in the same tick lets the pending clear wipe the raise back to `0`.
+pub fn raise_wanted(m: &Mod, ped: Guid, level: u8) -> bool {
+    let clamped = i32::from(level.min(larp_net::MAX_WANTED_LEVEL));
+    if clamped <= 0 {
+        return false;
+    }
+    larp_mod_api::script::law::raise_player_wanted_level(m, ped, clamped).is_some()
+}
+
+/// Whether the local player is currently being arrested
+/// (`IS_PLAYER_BEING_ARRESTED(ped, false)`, `q q i -> q`).
+pub fn being_arrested(m: &Mod, ped: Guid) -> bool {
+    m.call(
+        n::IS_PLAYER_BEING_ARRESTED,
+        &Args::new().guid(ped).bool(false),
+    )
+    .is_some_and(|r| r.bool())
+}
+
+/// Resets the local player's arrest state (`RESET_PLAYER_ARREST_STATE`,
+/// `q q -> void`) so the single-player busted sequence does not trigger.
+pub fn reset_arrest_state(m: &Mod, ped: Guid) -> bool {
+    m.call(n::RESET_PLAYER_ARREST_STATE, &Args::new().guid(ped))
+        .is_some()
+}
+
+/// The entity that killed `ped` (`GET_PED_SOURCE_OF_DEATH`, `v -> v`), or
+/// `None` if unknown or `Guid::NONE`.
+pub fn ped_source_of_death(m: &Mod, ped: Guid) -> Option<Guid> {
+    m.call(n::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.guid())
+        .filter(|g| g.is_some())
+}
+
+/// The weapon or damage hash that killed `ped` (`GET_PED_CAUSE_OF_DEATH`,
+/// `v -> q`).
+pub fn ped_cause_of_death(m: &Mod, ped: Guid) -> Option<u64> {
+    m.call(n::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.0[0])
+}
+
+/// `ped`'s default relationship group hash
+/// (`GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH`, `v -> q`).
+pub fn rel_group_default(m: &Mod, ped: Guid) -> Option<u32> {
+    m.call(
+        n::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH,
+        &Args::new().guid(ped),
+    )
+    .map(|r| r.uint())
+}
+
+/// Compile-time ASCII-lowercasing Jenkins one-at-a-time hash matching the
+/// title's name hashes (`crate::script_markers::joaat`).
+const fn joaat(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h.wrapping_add(bytes[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+const REL_GROUP_COP: u32 = joaat("COP");
+const REL_GROUP_ARMY: u32 = joaat("ARMY");
+const REL_GROUP_SECURITY_GUARD: u32 = joaat("SECURITY_GUARD");
+const REL_GROUP_LAW: u32 = joaat("LAW");
+
+/// Whether `hash` is one of the title's law-enforcement relationship groups.
+pub fn is_law_rel_group(hash: u32) -> bool {
+    matches!(
+        hash,
+        REL_GROUP_COP | REL_GROUP_ARMY | REL_GROUP_SECURITY_GUARD | REL_GROUP_LAW
+    )
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::*;
+
+    #[test]
+    fn law_relationship_groups_match_title_joaat() {
+        for name in ["COP", "ARMY", "SECURITY_GUARD", "LAW"] {
+            assert!(
+                is_law_rel_group(crate::script_markers::joaat(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(joaat("CRIMINAL"), CRIMINAL);
+        assert!(!is_law_rel_group(0));
+        assert!(!is_law_rel_group(CRIMINAL));
+        assert!(!is_law_rel_group(REL_GROUP_FRIEND));
+    }
+}

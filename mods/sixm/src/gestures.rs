@@ -446,6 +446,13 @@ fn next_token(recipient: u32) -> u64 {
     (u64::from(recipient) << 32) | (TOKEN.fetch_add(1, Ordering::Relaxed) & u64::from(u32::MAX))
 }
 
+/// Whether a pending offer must be declined now: only an incoming ask that
+/// this player hasn't answered yet, once asks are switched off. Our own asks
+/// and gestures already accepted or under way are left alone.
+fn drops_offer(asks_on: bool, pair: Option<Pair>) -> bool {
+    !asks_on && pair.is_some_and(|p| !p.asker && p.phase == Phase::Incoming)
+}
+
 fn can_receive(pair: Option<Pair>, sender: Partner, token: u64) -> bool {
     pair.is_none_or(|p| p.phase == Phase::Asked && p.partner == sender && p.token != token)
 }
@@ -552,7 +559,8 @@ impl State {
                 let partner = game::player_ped(m)
                     .and_then(|me| nearby(m, v, me, game::coords(m, me)?, from, None));
                 let Some((partner, _)) = partner.filter(|(who, _)| {
-                    can_receive(self.pair, *who, token)
+                    crate::gesture_asks::shows_asks(crate::gesture_asks::on())
+                        && can_receive(self.pair, *who, token)
                         && !list_menu::is_open()
                         && now.saturating_duration_since(received) < GESTURE_WAIT
                 }) else {
@@ -652,7 +660,11 @@ impl State {
             self.dismiss(m);
             let kind = match (action, self.pair) {
                 (GestureAction::Invite(kind), None) => kind,
-                (GestureAction::Accept, Some(pair)) if pair.phase == Phase::Incoming => pair.kind,
+                (GestureAction::Accept, Some(pair))
+                    if pair.phase == Phase::Incoming && crate::gesture_asks::on() =>
+                {
+                    pair.kind
+                }
                 _ => return self.finish(m, Some(c)),
             };
             if !can_reach(here, at) {
@@ -1112,6 +1124,10 @@ pub(crate) fn tick(m: &Mod, c: &Client, v: &View, events: &[Event]) {
             _ => {}
         }
     }
+    if drops_offer(crate::gesture_asks::on(), state.pair) {
+        // Asks were switched off with a prompt up: decline it like a Decline.
+        state.finish(m, Some(c));
+    }
     if state.step(m, c, v, now).is_none() {
         if state.pair.is_some() {
             state.finish(m, Some(c))
@@ -1488,6 +1504,42 @@ mod tests {
                 assert!(!pair.start(7, 5, kind, later));
             }
         }
+    }
+
+    #[test]
+    fn gesture_switching_asks_off_drops_only_a_pending_incoming_offer() {
+        let partner = Partner {
+            id: 7,
+            me: Guid::default(),
+            ped: Guid::default(),
+        };
+        let pair = |phase, asker| {
+            Some(Pair {
+                partner,
+                kind: Gesture::Kiss,
+                token: 1,
+                since: Instant::now(),
+                phase,
+                asker,
+            })
+        };
+        // Switched off after the prompt appeared: declined.
+        assert!(drops_offer(false, pair(Phase::Incoming, false)));
+        // Still on: the prompt stays.
+        assert!(!drops_offer(true, pair(Phase::Incoming, false)));
+        // Our own outgoing ask survives.
+        assert!(!drops_offer(false, pair(Phase::Asked, true)));
+        // Accepted and active gestures survive.
+        for phase in [
+            Phase::Accepted,
+            Phase::Preparing,
+            Phase::Ready,
+            Phase::Playing,
+        ] {
+            assert!(!drops_offer(false, pair(phase, false)));
+            assert!(!drops_offer(false, pair(phase, true)));
+        }
+        assert!(!drops_offer(false, None));
     }
 
     #[test]

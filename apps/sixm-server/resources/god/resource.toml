@@ -1,4 +1,4 @@
-description = "God mode for admins: /god"
-version = "1.0"
+description = "God mode, wanted clearing and never wanted for admins, and /kill: /god, /clearwanted, /neverwanted, /kill"
+version = "1.2"
 server_scripts = ["server.luau"]
 client_scripts = ["client.luau"]

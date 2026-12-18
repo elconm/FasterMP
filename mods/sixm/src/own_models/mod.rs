@@ -3,6 +3,7 @@
 
 mod commands;
 mod fit;
+mod bounds;
 mod format;
 mod grow;
 mod hook;
@@ -139,6 +140,10 @@ fn load(dir: &Path, mut add: impl FnMut(&format::Part, Stock) -> Result<(), Stri
 trait Live: hook::Find {
     fn disable(&self);
     fn status(&self) -> String;
+    /// Grown shapes whose boxes the game must hold ([`bounds`]).
+    fn shapes(&self) -> Vec<bounds::Shape> {
+        Vec::new()
+    }
 }
 impl Live for Swaps {
     fn disable(&self) {
@@ -154,6 +159,9 @@ impl Live for swaps::Lazy {
     }
     fn status(&self) -> String {
         swaps::Lazy::status(self)
+    }
+    fn shapes(&self) -> Vec<bounds::Shape> {
+        swaps::Lazy::shapes(self)
     }
 }
 
@@ -358,6 +366,44 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
                 Ok(()) => m.log("models: watch saved in models folder"),
                 Err(_) => m.log("models: cannot save watch"),
             }
+        }
+    }
+    if allowed(m) && let Some(a) = s.active.clone() {
+        drop(s);
+        fit_bounds(m, a.as_ref());
+    }
+}
+
+/// Every half second: the boxes of models placed by map files grown around their grown parts
+/// ([`bounds`]), for objects the game makes itself. Map objects fit their model right before
+/// they are made ([`fit_model`]): an object keeps the box it was made with.
+fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let shapes = a.shapes();
+    let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() else { return };
+    for key in crate::map_objects::models() {
+        let f = bounds::fit(base, key, &shapes);
+        if f.info_grew || f.drawable_grew || f.buffer_grew {
+            m.log(&format!("models: {key:016x} loaded: {} grown part(s), its boxes grown to hold them", f.parts));
+        }
+    }
+}
+
+/// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
+pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) {
+    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return };
+    let shapes = a.shapes();
+    if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
+        let f = bounds::fit(base, key, &shapes);
+        if f.info_grew || f.drawable_grew || f.buffer_grew {
+            m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
         }
     }
 }

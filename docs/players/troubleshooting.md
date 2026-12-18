@@ -131,6 +131,8 @@ still jumps, report it with their ping and frame rate. To compare with the
 old fixed timing, start the game with the environment variable
 `SIXM_PEER_DELAY=0`.
 
+A copy in a vehicle is also driven at its owner's real-time speed. A game that runs below real time (under about 15 fps, in slow motion) moves its cars less far per second than their velocity says; driven at that velocity as it came, its copies ran ahead of where they were shown, and on a slow game every copy fell behind, until they were put back in place. `SIXM_REAL_TIME=0` turns this off.
+
 ## No sound or microphone
 
 Check Windows' default input and output devices. If you have more than

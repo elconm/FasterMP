@@ -212,6 +212,9 @@ fn a_race_opened_at_its_start_runs_in_its_own_world() {
         vm.eval("return chat()").unwrap(),
         json!(["P2 is starting the airport race! Type /race join in the next 60 seconds to take part."])
     );
+    // The call to join stands out in yellow.
+    let yellow = json!([255, 214, 0]);
+    assert_eq!(vm.eval("return sent_named('chat:add')[1][3].color").unwrap(), yellow);
     assert_eq!(vm.eval("return zones").unwrap(), json!([[2, ZONE + 1]]));
     let track = vm.eval("local t = sent_named('race:track') return {t[1][1], t[1][6], t[1][7], t[1][8]}").unwrap();
     assert_eq!(
@@ -252,6 +255,7 @@ fn a_race_opened_at_its_start_runs_in_its_own_world() {
         vm.eval("local c = chat() return c[#c]").unwrap(),
         json!("The airport race starts in 15 seconds. /race join to take part.")
     );
+    assert_eq!(vm.eval("local c = sent_named('chat:add') return c[#c][3].color").unwrap(), yellow);
     tick(&vm, 60.0);
     assert_eq!(vm.eval("return #sent_named('race:countdown')").unwrap(), json!(2));
     run(&vm, 1, "join");

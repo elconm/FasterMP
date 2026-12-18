@@ -49,10 +49,14 @@ scripts; running client scripts get the next chance, then the server.
 | `/goto` | `#id` | **Admin:** visit a non-admin in main Free Roam. |
 | `/bring` | `#id` | **Admin:** invite a non-admin over. Use only on trusted hosts: scripts can accept for you. |
 | `/god` | `[on/off]` | **Admin:** god mode for yourself: your character can't be hurt, and switching it on heals you to full health. `/god` alone switches it; chat says whether it is on. It goes off when you leave or stop being an admin. |
+| `/kill` | `[player/@s/@a/@p/@r]` | Kills your own character (not in story mode or during a race). **Admins** may name others: a name, the start of one, or `#id`; `@s` is you, `@a` everyone, `@p` the nearest other player, `@r` anyone at random. When an admin kills someone else, chat tells everyone in yellow: "An admin has killed Ann with magic." |
+| `/clearwanted` | none | **Admin:** clears your own wanted level, as a respawn does: police leave you for a few seconds so the chase ends. Free roam only. (Clearing heat too is off for now.) |
+| `/neverwanted` | `[on\|off]` | **Admin:** never wanted for yourself: police ignore you, your stars stay at 0. No value switches it. Held in free roam only; off when you stop being an admin or leave. |
 | `/acceptbring` | `#id code` | Accept the exact invitation in chat. Travel on foot or as a solo driver. |
 | `/zone` | `[#id] [number]` | **Admin:** show your zone or move yourself or a player by number (0–999). Main is 0; 1 is reserved for story players, who cannot switch to other zones here. |
 | `/tp` | nothing, `#id`, `name`, `@p` or `@r` | Nothing: go to your waypoint on the pause map (see [map marker and meeting friends](#map-marker-and-meeting-friends)). Otherwise teleport near a visible player: `@p` is the nearest, `@r` anyone. A server can turn either off. |
 | `/tp` | `who to` | **Admin:** request moves without consent. Both values must be explicit: `#id`, `@p` (nearest, possibly yourself), `@r` (random other player), `@a` (group, first only) or `@s` (you, second only). Examples: `/tp #2 #4`, `/tp @a @s`. Names and `/tp player #5` remain visits. Admins aren't moved unless you add `--force` (`/tp @a @s --force`); both must be alive in main free roam. A moved player in a car gets out first. |
+| `/tp` | `x y z` | **Admin (by default):** go to a place in the game's units. X and Y run across the map and Z is height, as on the map and in scripts. `~` is where you are, and `~10` is 10 more, so `/tp ~ ~ ~100` takes you 100 up and you fall from there. You go at once, with no sky camera, and the car you drive alone comes with you. `/tp 1000 100 30` goes to exactly that spot; you are not put on the ground. Each value must be under 100000. A server can let everyone use it, or nobody. |
 | `/move` | `who to` | **Admin:** the same as `/tp who to`, which runs it. |
 | `/tpwp` | none | Older games: travel to your marker. New games: use `/tp`. |
 | `/meet` | `[#id, go or off]` | Invite everyone in free roam, or one player, to your marker; accept or decline. |
@@ -78,7 +82,6 @@ scripts; running client scripts get the next chance, then the server.
 | `/rebinds` | none | Open the controls page. |
 | `/voice` | none | Open voice settings. |
 | `/voicerange` | `whisper`, `normal` or `shout` | Change speaking range. |
-| `/voicemap` | `[on/off/status]` | Show or hide the voice range map: who is around you, inside your range, and talking. Also F11. Needs the browser UI. |
 | `/bug` | `description` | Save a report on the server (first 300 bytes, one per 20 seconds; admins don't wait); see [privacy](privacy.md). |
 | `/bugs` | none | **Admin:** print up to ten latest reports in the server console, not in chat. |
 

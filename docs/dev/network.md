@@ -34,6 +34,7 @@ An object's zone follows its owner. The server tracks ownership; a client simula
 | Pose / voice payload constants (`MAX_POSE`, `MAX_VOICE`) | 1,100 / 400 bytes |
 | Vehicle appearance parts | 64 |
 | Per-player object, shared NPC and parked-car limits | 16, 96 and 96 respectively |
+| Wanted events (`WantedChanged` / `PedKilled` / `Busted`) | 10/200 ms, 10/200 ms, 2 s cooldown (gated by `world::WANTED` (`16777216`, `1 << 24`) & active `wanted`) |
 | Same resource files sent to one connection | At most 4 times |
 
 See `proto.rs` for encoding limits and `server.rs` for ownership and resource counters. File totals and encoded JSON sizes are different measurements. For compatible extensions, exercise old readers and missing optional fields as in the protocol tests.

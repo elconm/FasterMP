@@ -3763,9 +3763,11 @@ pub mod ped {
     pub fn get_ped_bone_index(m: &Mod, ped: Guid, bonetag: i32) -> Option<i32> {
         m.call(crate::natives::ped::GET_PED_BONE_INDEX, &Args::new().guid(ped).int(bonetag)).map(|r| r.int())
     }
-    /// `Any GET_PED_CAUSE_OF_DEATH(Ped p0)`
-    pub fn get_ped_cause_of_death(m: &Mod, p0: Guid) -> Option<u64> {
-        m.call(crate::natives::ped::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(p0)).map(|r| r.0[0])
+    /// `Any GET_PED_CAUSE_OF_DEATH(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_ped_cause_of_death(m: &Mod, ped: Guid) -> Option<u64> {
+        m.call(crate::natives::ped::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(ped)).map(|r| r.0[0])
     }
     /// `int GET_PED_COMBAT_MOVEMENT(Ped p0)`
     pub fn get_ped_combat_movement(m: &Mod, p0: Guid) -> Option<i32> {
@@ -3830,17 +3832,21 @@ pub mod ped {
     pub fn get_ped_parachute_state(m: &Mod, p0: Guid) -> Option<i32> {
         m.call(crate::natives::ped::GET_PED_PARACHUTE_STATE, &Args::new().guid(p0)).map(|r| r.int())
     }
-    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped p0)`
-    pub fn get_ped_relationship_group_default_hash(m: &Mod, p0: Guid) -> Option<i32> {
-        m.call(crate::natives::ped::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &Args::new().guid(p0)).map(|r| r.int())
+    /// `int GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_ped_relationship_group_default_hash(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::ped::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH, &Args::new().guid(ped)).map(|r| r.int())
     }
     /// `int GET_PED_RELATIONSHIP_GROUP_HASH(Ped p0)`
     pub fn get_ped_relationship_group_hash(m: &Mod, p0: Guid) -> Option<i32> {
         m.call(crate::natives::ped::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(p0)).map(|r| r.int())
     }
-    /// `Ped GET_PED_SOURCE_OF_DEATH(Ped p0)`
-    pub fn get_ped_source_of_death(m: &Mod, p0: Guid) -> Option<Guid> {
-        m.call(crate::natives::ped::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(p0)).map(|r| r.guid())
+    /// `Entity GET_PED_SOURCE_OF_DEATH(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn get_ped_source_of_death(m: &Mod, ped: Guid) -> Option<Guid> {
+        m.call(crate::natives::ped::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(ped)).map(|r| r.guid())
     }
     /// `Any GET_PED_TIME_OF_DEATH(Ped p0)`
     pub fn get_ped_time_of_death(m: &Mod, p0: Guid) -> Option<u64> {
@@ -5179,9 +5185,11 @@ pub mod player {
     pub fn get_wanted_level_threshold(m: &Mod, p0: i32) -> Option<i32> {
         m.call(crate::natives::player::GET_WANTED_LEVEL_THRESHOLD, &Args::new().int(p0)).map(|r| r.int())
     }
-    /// `bool IS_PLAYER_BEING_ARRESTED(Entity p0, int p1)`
-    pub fn is_player_being_arrested(m: &Mod, p0: Guid, p1: i32) -> Option<bool> {
-        m.call(crate::natives::player::IS_PLAYER_BEING_ARRESTED, &Args::new().guid(p0).int(p1)).map(|r| r.bool())
+    /// `bool IS_PLAYER_BEING_ARRESTED(Ped ped, bool p1)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn is_player_being_arrested(m: &Mod, ped: Guid, p1: bool) -> Option<bool> {
+        m.call(crate::natives::player::IS_PLAYER_BEING_ARRESTED, &Args::new().guid(ped).bool(p1)).map(|r| r.bool())
     }
     /// `bool IS_PLAYER_DEAD(bool p0)`
     pub fn is_player_dead(m: &Mod, p0: bool) -> Option<bool> {
@@ -5223,9 +5231,11 @@ pub mod player {
     pub fn report_police_spotted_player(m: &Mod, p0: Guid, p1: i32) -> Option<()> {
         m.call(crate::natives::player::REPORT_POLICE_SPOTTED_PLAYER, &Args::new().guid(p0).int(p1)).map(|_| ())
     }
-    /// `void RESET_PLAYER_ARREST_STATE(Entity p0)`
-    pub fn reset_player_arrest_state(m: &Mod, p0: Guid) -> Option<()> {
-        m.call(crate::natives::player::RESET_PLAYER_ARREST_STATE, &Args::new().guid(p0)).map(|_| ())
+    /// `void RESET_PLAYER_ARREST_STATE(Ped ped)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn reset_player_arrest_state(m: &Mod, ped: Guid) -> Option<()> {
+        m.call(crate::natives::player::RESET_PLAYER_ARREST_STATE, &Args::new().guid(ped)).map(|_| ())
     }
     /// `void RESET_PLAYER_INPUT_GAIT(bool p0)`
     pub fn reset_player_input_gait(m: &Mod, p0: bool) -> Option<()> {
@@ -5335,9 +5345,11 @@ pub mod player {
     pub fn set_ai_player_defense_modifier_against_ai(m: &Mod, p0: bool, p1: f32) -> Option<()> {
         m.call(crate::natives::player::_SET_AI_PLAYER_DEFENSE_MODIFIER_AGAINST_AI, &Args::new().bool(p0).float(p1)).map(|_| ())
     }
-    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Entity p0, int p1)`
-    pub fn set_disable_player_wanted_level(m: &Mod, p0: Guid, p1: i32) -> Option<()> {
-        m.call(crate::natives::player::_SET_DISABLE_PLAYER_WANTED_LEVEL, &Args::new().guid(p0).int(p1)).map(|_| ())
+    /// `void _SET_DISABLE_PLAYER_WANTED_LEVEL(Ped ped, int disable)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_disable_player_wanted_level(m: &Mod, ped: Guid, disable: i32) -> Option<()> {
+        m.call(crate::natives::player::_SET_DISABLE_PLAYER_WANTED_LEVEL, &Args::new().guid(ped).int(disable)).map(|_| ())
     }
     /// `void _SET_MAX_WANTED_LEVEL_2(int p0)`
     pub fn set_max_wanted_level_2(m: &Mod, p0: i32) -> Option<()> {

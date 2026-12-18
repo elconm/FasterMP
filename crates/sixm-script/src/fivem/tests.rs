@@ -247,7 +247,8 @@ fn threads_wait_and_handlers_have_a_source() {
     let quiet = vm.fire_net("hello", Some(3), &[json!({"x": 1, "y": 2, "z": 4}), json!([null, null, "x", 1])]);
     assert!(quiet.is_empty(), "{quiet:?}");
     vm.command("w", 3, &["one".into()], "w one").unwrap().unwrap();
-    vm.fire("player_left", &[json!({"id": 3})]);
+    // A departure with a reason still reaches playerDropped as the fixed "left".
+    vm.fire("player_left", &[json!({"id": 3}), json!("timeout")]);
     let errors = run_for(&vm, 60);
     assert!(errors.len() == 1 && errors[0].contains("broken"), "{errors:?}");
     assert_eq!(vm.eval("return steps").unwrap(), json!([1, 2, 3]));

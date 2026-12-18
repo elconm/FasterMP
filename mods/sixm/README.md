@@ -103,6 +103,8 @@ holds the id 15 s) and joins again at load. Dying never disconnects: the player 
   - A player whose states come late or seldom plays later, by their own measured delay (`peer_delay.rs`,
     100 to 250 ms): their send interval plus room for their late states. On foot the body's pose
     playback keeps its own room. `SIXM_PEER_DELAY=0` turns it off.
+  - In a vehicle a copy is driven at its owner's real-time speed in this game's units: a game below real
+    time moves less far per second than its velocity says (`pace_of`, `local_pace`). `SIXM_REAL_TIME=0` turns it off.
   - On foot it is steered with TASK_GO_STRAIGHT_TO_COORD, aimed ahead of where it should be and at the
     sender's pace (walk 1, run 2, sprint 3). More than 6 m off, it is put in place.
 - **Vehicles are synced by their driver.**

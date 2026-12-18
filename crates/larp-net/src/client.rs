@@ -62,6 +62,10 @@ pub enum Event {
     /// A shared object, new or with a new owner.
     Object(NetObject),
     Removed(u32),
+    /// Server requested setting the local player's wanted level (`0..=MAX_WANTED_LEVEL`).
+    WantedSet(u8),
+    /// Server requested clearing the local player's wanted level.
+    WantedClear,
 }
 
 impl std::fmt::Display for Event {
@@ -92,6 +96,8 @@ impl std::fmt::Display for Event {
             Event::Respawned(id) => write!(f, "#{id} respawned"),
             Event::Object(o) => write!(f, "object {} ({:?} {:x}) owned by #{}", o.id, o.kind, o.model, o.owner),
             Event::Removed(id) => write!(f, "object {id} removed"),
+            Event::WantedSet(level) => write!(f, "wanted level set to {level}"),
+            Event::WantedClear => write!(f, "wanted level cleared"),
         }
     }
 }
@@ -162,8 +168,8 @@ pub struct View {
     /// when it came: what a receiver plays back a little behind.
     pub history: HashMap<u32, std::collections::VecDeque<(PlayerState, Instant)>>,
     /// Voice frames heard and not yet taken ([`Client::take_voice`]), oldest
-    /// first: who, their count, the codec's bytes, when it came.
-    pub voice: std::collections::VecDeque<(u32, u32, std::sync::Arc<[u8]>, Instant)>,
+    /// first: who, their count, the codec's bytes, when it came, and how it is heard.
+    pub voice: std::collections::VecDeque<(u32, u32, std::sync::Arc<[u8]>, Instant, Option<crate::proto::VoiceEffect>)>,
     /// Frames of the server's radio station not yet taken: count, Opus packet, when it came.
     pub station_audio: std::collections::VecDeque<(u32, std::sync::Arc<[u8]>, Instant)>,
     /// Last twelve accepted packets (at most 13,200 payload bytes per
@@ -275,9 +281,9 @@ impl View {
         while self.station_audio.len() > 75 { self.station_audio.pop_front(); }
     }
 
-    fn heard_voice(&mut self, id: u32, seq: u32, frame: &[u8]) {
+    fn heard_voice(&mut self, id: u32, seq: u32, frame: &[u8], effect: Option<crate::proto::VoiceEffect>) {
         if !self.players.contains_key(&id) { return; }
-        self.voice.push_back((id, seq, frame.into(), Instant::now()));
+        self.voice.push_back((id, seq, frame.into(), Instant::now(), effect));
         while self.voice.len() > 512 { self.voice.pop_front(); }
     }
 
@@ -480,10 +486,27 @@ enum Cmd {
     Radio(EntityRef, u32, VehicleRadio),
     /// A frame of voice, and the Radio key held for it, if any.
     Voice(u32, Vec<u8>, Option<crate::proto::VoiceKey>),
+    WantedChanged(u8),
+    Busted([f32; 3], u8),
+    PedKilled {
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    },
     Msg(ClientMsg),
     Object(u32, PlayerState),
     Close,
     Away,
+}
+
+struct HelloOffer {
+    outfits: Option<bool>,
+    street: bool,
+    build: Option<u32>,
+    things: bool,
+    share: bool,
+    mod_v1: Option<u32>,
 }
 
 /// Says goodbye for a game that is ending, from whichever thread ends it, which
@@ -598,21 +621,76 @@ impl Client {
     fn connect_listed_with(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, downloads: Option<Arc<crate::streams::Downloads>>, withheld: u32) -> Result<Client, Error> {
         let share = share && fingerprint.is_some_and(|f| !f.trim().is_empty());
         let held = OFFER_HELD.load(std::sync::atomic::Ordering::Relaxed);
-        let withheld = withheld | if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STATION_AUDIO };
-        let withheld = withheld | if OFFER_SOUNDS.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STREAM_SOUNDS };
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, held, share, withheld), Ways::usual(), downloads)
+        let withheld = withheld
+            | if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                crate::world::STATION_AUDIO
+            };
+        let withheld = withheld
+            | if OFFER_SOUNDS.load(std::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                crate::world::STREAM_SOUNDS
+            };
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            fingerprint,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build,
+                things: held,
+                share,
+                mod_v1: crate::world::offer_without(withheld),
+            },
+            Ways::usual(),
+            downloads,
+        )
     }
 
     /// As [`Client::connect_streaming`], for a game that takes textures alone.
     #[cfg(test)]
     pub(crate) fn connect_streaming_textures(addr: &str, name: &str, identity: Identity, cache: std::path::PathBuf) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::STREAM_SOUNDS), Ways::usual(), Some(crate::streams::Downloads::new(cache)))
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::STREAM_SOUNDS),
+            },
+            Ways::usual(),
+            Some(crate::streams::Downloads::new(cache)),
+        )
     }
 
     /// As [`Client::connect_pinned`], asking `ways` for the way in.
     #[cfg(test)]
     pub(crate) fn connect_ways(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, ways: Ways) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, None, false, false, 0), ways, None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            fingerprint,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer(),
+            },
+            ways,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -622,46 +700,218 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn connect_caps(addr:&str,name:&str,identity:Identity,fingerprint:Option<&str>,outfits:Option<bool>,street:bool)->Result<Client,Error>{
-        Self::connect_by(addr, name, identity, fingerprint, (outfits, street, None, false, false, 0), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            fingerprint,
+            HelloOffer {
+                outfits,
+                street,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer(),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_with_mod_bits(
+        addr: &str,
+        name: &str,
+        identity: Identity,
+        mod_v1: Option<u32>,
+    ) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1,
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before scripts could set a car's looks: it does not offer [`crate::world::CAR_LOOKS`].
     #[cfg(test)]
     pub(crate) fn connect_without_car_looks(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::CAR_LOOKS), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::CAR_LOOKS),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before [`crate::world::PHONE_HELD`].
     #[cfg(test)]
     pub(crate) fn connect_without_phone(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::PHONE_HELD), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::PHONE_HELD),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before [`crate::world::RADIO2_VOICE`]: it has the first Radio key and not the second.
     #[cfg(test)]
     pub(crate) fn connect_without_radio2(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::RADIO2_VOICE), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::RADIO2_VOICE),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
+    /// A game from before [`crate::world::VOICE_EFFECTS`]: it gets every voice frame plain.
+    #[cfg(test)]
+    pub(crate) fn connect_without_voice_effects(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::VOICE_EFFECTS),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
     #[cfg(test)]
     pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::COMPACT_VOICE), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::COMPACT_VOICE),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn connect_without_gesture_ready(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::GESTURE_READY), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::GESTURE_READY),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn connect_without_local_population(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::LOCAL_POPULATION), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::LOCAL_POPULATION),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A bot always asks for held items; the server decides. It plays no voice or radio and cannot accept invitations.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
-        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false,crate::world::CAR_LOOKS|crate::world::COMPACT_VOICE|crate::world::STATION_AUDIO|crate::world::GESTURES|crate::world::GRAPPLE),Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: Some(crate::BUILD),
+                things: true,
+                share: false,
+                mod_v1: crate::world::offer_without(
+                    crate::world::CAR_LOOKS
+                        | crate::world::COMPACT_VOICE
+                        | crate::world::STATION_AUDIO
+                        | crate::world::GESTURES
+                        | crate::world::GRAPPLE,
+                ),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     pub fn thing(&self, action:crate::proto::ThingAction) {
@@ -670,7 +920,15 @@ impl Client {
         }
     }
 
-    fn connect_by(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, hello: (Option<bool>, bool, Option<u32>, bool, bool, u32), ways: Ways, downloads: Option<Arc<crate::streams::Downloads>>) -> Result<Client, Error> {
+    fn connect_by(
+        addr: &str,
+        name: &str,
+        identity: Identity,
+        fingerprint: Option<&str>,
+        hello: HelloOffer,
+        ways: Ways,
+        downloads: Option<Arc<crate::streams::Downloads>>,
+    ) -> Result<Client, Error> {
         // An invite code names the server, not where it is.
         let code = crate::meet::read_code(addr);
         let to = if code.is_some() { None } else { Some(resolve(addr)?) };
@@ -789,7 +1047,7 @@ impl Client {
     }
 
     /// The voice frames that came since the last call.
-    pub fn take_voice(&self) -> Vec<(u32, u32, std::sync::Arc<[u8]>, Instant)> {
+    pub fn take_voice(&self) -> Vec<(u32, u32, std::sync::Arc<[u8]>, Instant, Option<crate::proto::VoiceEffect>)> {
         lock(&self.view).voice.drain(..).collect()
     }
 
@@ -895,6 +1153,29 @@ impl Client {
 
     pub fn respawned(&self) {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Respawned));
+    }
+
+    /// Reports the local player's wanted level (`0..=MAX_WANTED_LEVEL`).
+    /// Silently dropped when the server did not negotiate [`crate::world::WANTED`].
+    pub fn wanted_changed(&self, level: u8) {
+        let _ = self.cmd.send(Cmd::WantedChanged(level));
+    }
+
+    /// Reports that the local player was busted by law enforcement.
+    /// Silently dropped when the server did not negotiate [`crate::world::WANTED`].
+    pub fn busted(&self, pos: [f32; 3], wanted: u8) {
+        let _ = self.cmd.send(Cmd::Busted(pos, wanted));
+    }
+
+    /// Reports that the local player killed an NPC ped.
+    /// Silently dropped when the server did not negotiate [`crate::world::WANTED`].
+    pub fn ped_killed(&self, model: u64, weapon: u64, pos: [f32; 3], is_law: bool) {
+        let _ = self.cmd.send(Cmd::PedKilled {
+            model,
+            weapon,
+            pos,
+            is_law,
+        });
     }
 
     /// Asks for a shared object here; it comes back as [`Event::Object`], ours.
@@ -1100,7 +1381,7 @@ async fn run(
     name: String,
     identity: Identity,
     pin: Option<String>,
-    (outfits, street, build, offer_things, share, withheld): (Option<bool>, bool, Option<u32>, bool, bool, u32),
+    offer: HelloOffer,
     mut cmd: mpsc::UnboundedReceiver<Cmd>,
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
@@ -1152,8 +1433,25 @@ async fn run(
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
     // What we left out of the offer stays off whatever the reply says.
     let streams = crate::world::STREAM_FILES | crate::world::STREAM_SOUNDS;
-    let not_offered = if downloads.is_some() { withheld } else { withheld | streams };
-    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer_without(not_offered), fluxer: None }).await?;
+    let offered_mod_v1 = offer
+        .mod_v1
+        .map(|bits| if downloads.is_some() { bits } else { bits & !streams })
+        .filter(|&bits| bits != 0);
+    write_msg(
+        &mut send,
+        &ClientMsg::Hello {
+            name,
+            key: identity.public_hex(),
+            version: VERSION,
+            build: offer.build,
+            outfits: offer.outfits,
+            street: offer.street.then_some(true),
+            things: offer.things.then_some(true),
+            mod_v1: offered_mod_v1,
+            fluxer: None,
+        },
+    )
+    .await?;
     let (nonce, required, catalogue) = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce, fluxer_required, catalogue }) => (nonce, fluxer_required, catalogue),
         Some(ServerMsg::Refused { reason }) => {
@@ -1168,7 +1466,7 @@ async fn run(
     let nonce: [u8; 32] = tls::unhex(&nonce).and_then(|n| n.try_into().ok())
         .ok_or_else(|| Error::Protocol("bad challenge".into()))?;
     let message = crate::identity::join_message(&conn, &nonce)?;
-    let pass = if share { crate::fluxer::for_proof(true, required, &identity.public_hex()) } else { None };
+    let pass = if offer.share { crate::fluxer::for_proof(true, required, &identity.public_hex()) } else { None };
     write_msg(&mut send, &ClientMsg::Proof {
         signature: identity.sign_hex(&nonce),
         connection_signature: Some(identity.sign_hex(&message)),
@@ -1186,9 +1484,12 @@ async fn run(
             v.same_build = same_build;
             v.console = console;
             v.discord = discord;
-            v.things_enabled = offer_things && things == Some(true);
-            v.street_session = street_session.filter(|_| street);
-            v.mod_bits = crate::world::accepted(mod_v1.map(|bits| bits & !not_offered)).unwrap_or(0);
+            v.things_enabled = offer.things && things == Some(true);
+            v.street_session = street_session.filter(|_| offer.street);
+            v.mod_bits = crate::world::accepted(
+                mod_v1.map(|bits| bits & offered_mod_v1.unwrap_or(0)),
+            )
+            .unwrap_or(0);
             let shove = v.mod_bits & crate::world::SHOVE != 0;
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
@@ -1225,6 +1526,7 @@ async fn run(
     let compact_poses = features & crate::world::COMPACT_POSE != 0;
     let grapple = features & crate::world::GRAPPLE != 0;
     let compact_states = features & crate::world::COMPACT_STATE != 0;
+    let wanted_enabled = features & crate::world::WANTED != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
     let mut pings: HashMap<u64, (u32, Instant)> = HashMap::new();
@@ -1288,9 +1590,35 @@ async fn run(
                     let mut b = b"TH1:".to_vec();
                     if serde_json::to_writer(&mut b, &m).is_ok() { let _ = conn.send_datagram(b.into()); }
                 }
+                Some(Cmd::WantedChanged(level)) => {
+                    if wanted_enabled {
+                        write_msg(&mut send, &ClientMsg::WantedChanged { level }).await?;
+                    }
+                }
+                Some(Cmd::Busted(pos, wanted)) => {
+                    if wanted_enabled && pos.iter().all(|v| v.is_finite()) {
+                        write_msg(&mut send, &ClientMsg::Busted { pos, wanted }).await?;
+                    }
+                }
+                Some(Cmd::PedKilled { model, weapon, pos, is_law }) => {
+                    if wanted_enabled && pos.iter().all(|v| v.is_finite()) {
+                        let msg = ClientMsg::PedKilled { model, weapon, pos, is_law };
+                        write_msg(&mut send, &msg).await?;
+                    }
+                }
                 Some(Cmd::Msg(ClientMsg::ShovePose { .. })) if !shove => continue,
                 Some(Cmd::Msg(ClientMsg::Impact { impact })) if impact.player_push() && !shove => continue,
-                Some(Cmd::Msg(m)) => write_msg(&mut send, &m).await?,
+                Some(Cmd::Msg(m)) => {
+                    if !matches!(
+                        m,
+                        ClientMsg::WantedChanged { .. }
+                            | ClientMsg::Busted { .. }
+                            | ClientMsg::PedKilled { .. }
+                    ) || wanted_enabled
+                    {
+                        write_msg(&mut send, &m).await?;
+                    }
+                }
                 Some(Cmd::Object(id, s)) => {
                     out.send(Kind::State(Thing::Object(id), said(&s)), Datagram::Object { id, state: s }.encode().into());
                 }
@@ -1445,6 +1773,17 @@ async fn run(
                         adjacent.into_iter().filter(|id| v.players.contains_key(id)).collect()
                     } else { Vec::new() };
                 }
+                Some(ServerMsg::WantedSet { level }) => {
+                    if wanted_enabled {
+                        let level = level.min(crate::proto::MAX_WANTED_LEVEL);
+                        let _ = events.send(Event::WantedSet(level));
+                    }
+                }
+                Some(ServerMsg::WantedClear) => {
+                    if wanted_enabled {
+                        let _ = events.send(Event::WantedClear);
+                    }
+                }
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),
             },
@@ -1453,9 +1792,9 @@ async fn run(
                 if let Ok(b) = &d { crate::server::crowd_meter::note(Some(id), b); }
                 d
             } {
-                Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
-                    if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
-                        lock(&view).heard_voice(from, seq, frame);
+                Ok(bytes) if crate::proto::decode_voice_heard(&bytes).is_some() => {
+                    if let Some((from, seq, frame, effect)) = crate::proto::decode_voice_heard(&bytes) {
+                        lock(&view).heard_voice(from, seq, frame, effect);
                     }
                 }
                 Ok(bytes) if grapple && bytes.first() == Some(&crate::grapple::TAG) => {
@@ -1592,7 +1931,7 @@ mod order_tests {
         v.clear_peer_samples(id);
         v.heard_motion(id, high, false);
         v.heard_pose(id, 81, &[1]);
-        v.heard_voice(id, 1, &[1]);
+        v.heard_voice(id, 1, &[1], None);
         assert!(v.voice.is_empty());
         assert!(v.states.is_empty() && v.poses.is_empty());
 

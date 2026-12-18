@@ -49,6 +49,7 @@ ambient = true     # the game's people and traffic
 empty_world = false
 nameplates = true  # players' names, health and armour over their heads; false hides them in every game that can
 wanted = true      # free roam: wanted levels and police (never during races); false: no police, as before
+max_wanted = 6     # free roam: highest wanted level (0 to 6) when wanted is true
 cops = true        # free roam: the game's police cars and officers on the streets; false: no new ones (for servers with player police)
 compact_voice = true # voice: Opus alone to games that agree (about a quarter of the bytes); false: every frame whole, as before
 traffic = 0.6      # free roam: 0 stops new traffic, 1 is normal

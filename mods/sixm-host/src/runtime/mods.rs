@@ -284,8 +284,8 @@ pub fn install(blake3_hex: &str, base: usize, exe: &Path) -> Result<(), String> 
     let sixm = m.loaded.iter().find(|l| l.name.eq_ignore_ascii_case("sixm"));
     match sixm {
         Some(client) if !client.ticks.is_empty() => Ok(()),
-        Some(_) => Err("FasterMP's entry point registered no script ticks; client initialization failed (see preceding log lines)".into()),
-        None => Err(format!("FasterMP did not load from {}; see preceding log lines for the Windows loader/entry-point error", folder.display())),
+        Some(_) => Err("SixM's entry point registered no script ticks; client initialization failed (see preceding log lines)".into()),
+        None => Err(format!("SixM did not load from {}; see preceding log lines for the Windows loader/entry-point error", folder.display())),
     }
 }
 
@@ -294,7 +294,7 @@ pub fn install(blake3_hex: &str, base: usize, exe: &Path) -> Result<(), String> 
 /// native-mod loader of its own (such as VODKA) this is the only way one runs.
 const MODS_SUBFOLDER: &str = "sixm-mods";
 
-/// The FasterMP client, then the native mods in `sixm-mods`. Other DLLs in a
+/// The SixM client, then the native mods in `sixm-mods`. Other DLLs in a
 /// flat folder belong to Neo's own loader.
 fn dlls(folder: &Path) -> Vec<PathBuf> {
     scan(folder).0

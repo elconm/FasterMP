@@ -72,6 +72,33 @@ local function show_ids(): boolean
 	return type(chat) == "table" and type(chat.show_ids) == "function" and chat.show_ids() == true
 end
 
+-- Whether swearing is starred out (the settings), asked as `show_ids` is.
+-- A game that can't star it out filters nothing.
+local function filtering(): boolean
+	return type(chat) == "table" and type(chat.filter_swearing) == "function" and type(chat.masked) == "function"
+		and chat.filter_swearing() == true
+end
+
+-- Texts with their swearing starred out, kept: lines are drawn many times
+-- a second and never change.
+local masks: { [string]: string } = {}
+local mask_count = 0
+local function masked(text: string): string
+	local out = masks[text]
+	if out == nil then
+		if mask_count >= KEEP * 8 then
+			masks, mask_count = {}, 0
+		end
+		out = chat.masked(text)
+		if type(out) ~= "string" then
+			out = text
+		end
+		masks[text] = out
+		mask_count += 1
+	end
+	return out
+end
+
 -- `name` with player `id`'s ID by it, as "Ann #5"; nil if `id` is no player's.
 local function tagged(name: string, id: any): string?
 	if type(id) ~= "number" or id < 1 or id % 1 ~= 0 or name == "#" .. id then
@@ -86,11 +113,13 @@ local function named(before: string, name: string, id: any, after: string, color
 	return { text = before .. name .. after, color = color, with_id = tag and (before .. tag .. after) }
 end
 
--- A line's pieces as shown: with IDs by names when `ids`.
-local function as_shown(pieces: { Piece }, ids: boolean): { Piece }
+-- A line's pieces as shown: with IDs by names when `ids`, swearing
+-- starred out when `filter`.
+local function as_shown(pieces: { Piece }, ids: boolean, filter: boolean): { Piece }
 	local out = {}
 	for _, p in pieces do
-		table.insert(out, { text = if ids and p.with_id then p.with_id else p.text, color = p.color, bold = p.bold })
+		local text = if ids and p.with_id then p.with_id else p.text
+		table.insert(out, { text = if filter then masked(text) else text, color = p.color, bold = p.bold })
 	end
 	return out
 end
@@ -112,6 +141,19 @@ local function tag_piece(tag: any): Piece?
 		end
 	end
 	return { text = tag.text .. " ", color = { c[1], c[2], c[3] }, bold = tag.bold == true }
+end
+
+-- A system line's own colour ({r, g, b}, 0-255), or nil for the usual.
+local function rgb(c: any): { number }?
+	if type(c) ~= "table" then
+		return nil
+	end
+	for i = 1, 3 do
+		if type(c[i]) ~= "number" or c[i] ~= c[i] or c[i] < 0 or c[i] > 255 then
+			return nil
+		end
+	end
+	return { c[1], c[2], c[3] }
 end
 
 -- The pieces given, leaving out those that are nil.
@@ -149,7 +191,7 @@ local function add(m)
 	elseif kind == "server" then
 		push({ { text = "server: " .. m.text, color = "warn" } })
 	else
-		system(m.text)
+		system(m.text, rgb(m.color))
 	end
 end
 net.on("chat:add", add)
@@ -290,7 +332,7 @@ local function known(): { Command }
 end
 
 -- The commands whose first value is a player: show names but insert IDs.
-local NAMED = { tp = true, w = true, whisper = true, msg = true, move = true }
+local NAMED = { tp = true, w = true, whisper = true, msg = true, move = true, kill = true }
 
 -- What Tab gives for `text` (as typed before the first Tab) after `step`
 -- more Tabs, and every match. Unchanged when nothing matches.
@@ -396,9 +438,10 @@ local function complete(text: string, step: number): (string, { string })
 	end
 	local prefix = text:sub(1, #text - #rest) .. before
 	local start = string.lower(part)
-	if travel and start:sub(1, 1) == "@" then
+	if (travel or cmd == "kill") and start:sub(1, 1) == "@" then
 		local selectors = { "@p", "@r" }
-		if before ~= "" then table.insert(selectors, "@s")
+		if cmd == "kill" then selectors = { "@s", "@a", "@p", "@r" }
+		elseif before ~= "" then table.insert(selectors, "@s")
 		elseif admin then table.insert(selectors, "@a") end
 		for _, s in selectors do
 			if s:sub(1, #start) == start then table.insert(matches, s) end
@@ -731,9 +774,10 @@ local function draw()
 	local t = now()
 	local all = {}
 	local ids = show_ids()
+	local filter = filtering()
 	for _, l in lines do
 		if open or t - l.at < FADE then
-			for _, r in rows(as_shown(l.pieces, ids), COLUMNS) do
+			for _, r in rows(as_shown(l.pieces, ids, filter), COLUMNS) do
 				table.insert(all, r)
 			end
 		end
@@ -797,11 +841,12 @@ local function draw_web()
     local interactive = open and web
     local max = interactive and ROWS_OPEN or ROWS_CLOSED
     local ids = show_ids()
+    local filter = filtering()
     for i = #lines, 1, -1 do
         if #view >= max then break end
-        if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids)) end
+        if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids, filter)) end
     end
-    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids)
+    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids) .. ":" .. tostring(filter)
     if key == last_web then return end
     local history, commands = {}, {}
     if interactive then

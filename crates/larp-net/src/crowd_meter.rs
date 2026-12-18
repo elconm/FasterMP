@@ -43,7 +43,7 @@ pub(crate) fn note(receiver: Option<u32>, b: &[u8]) {
         let ms = u32::from_le_bytes(bits[..4].try_into().unwrap());
         if tag(ms) >> 32 != u64::from(bits[4]) { return }
         ("pose", u32::from_le_bytes(b[1..5].try_into().unwrap()), ms)
-    } else if let Some((id, ms, _)) = proto::decode_voice(b) {
+    } else if let Some((id, ms, _, _)) = proto::decode_voice_heard(b) {
         ("voice", id, ms)
     } else {
         match Datagram::decode(crate::compact_state::unpack(b).as_deref().unwrap_or(b)) {

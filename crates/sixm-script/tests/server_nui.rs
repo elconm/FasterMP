@@ -761,6 +761,11 @@ fn tab_completes_commands_players_and_help() {
         "a message isn't a name"
     );
     assert_eq!(tab("/tp @", 0).1, json!(["@a", "@p", "@r"]));
+    // /kill: other players by name, and its four selectors after @.
+    assert_eq!(tab("/kill an", 0).0, "/kill #3 ");
+    assert_eq!(tab("/kill @", 0).1, json!(["@a", "@p", "@r", "@s"]));
+    assert_eq!(tab("/kill @s", 0).0, "/kill @s ");
+    assert_eq!(tab("/kill andy x", 0).0, "/kill andy x", "one value only");
     assert_eq!(tab("/help ti", 0).0, "/help time");
     assert_eq!(tab("/help /me", 0).0, "/help meet");
     assert_eq!(tab("hello", 0).0, "hello");

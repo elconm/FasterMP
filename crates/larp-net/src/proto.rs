@@ -192,6 +192,9 @@ impl Density {
     pub fn value(self) -> f64 { self.0 }
 }
 
+/// Highest wanted level supported by the game and protocol (`0..=6`).
+pub const MAX_WANTED_LEVEL: u8 = 6;
+
 /// The world every player shares, set by the server: the time of day (its
 /// clock runs on, `ms_per_minute` real milliseconds a game minute), the
 /// weather and whether the game's own people and traffic are about.
@@ -221,6 +224,13 @@ pub struct World {
     /// Other players' names, health and armour over their heads: `Some(false)` hides them in every game that reads this (older games still show them). `None` leaves each player's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nameplates: Option<bool>,
+    /// Whether the game's wanted system and police AI may run (`None` on older
+    /// servers: on when [`crate::world::SHARED_WANTED`] is negotiated, off otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<bool>,
+    /// Highest wanted level allowed while `wanted` is enabled (`0..=MAX_WANTED_LEVEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wanted: Option<u8>,
     /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cops: Option<bool>,
@@ -268,11 +278,64 @@ impl World {
 
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None, cops: None }
+        World {
+            hour: 12,
+            minute: 0,
+            second: 0,
+            ms_per_minute: 2000,
+            weather: 0,
+            ambient: true,
+            empty_world: false,
+            empty_parts: None,
+            weather_segment: None,
+            traffic: None,
+            people: None,
+            nameplates: None,
+            wanted: None,
+            max_wanted: None,
+            cops: None,
+        }
     }
 }
 
 impl World {
+    /// Whether the wanted system and police AI are enabled for this world
+    /// (treating an omitted field as disabled).
+    pub fn effective_wanted(&self) -> bool {
+        self.wanted.unwrap_or(false)
+    }
+
+    /// Whether wanted levels are enabled for this world given negotiated
+    /// `mod_bits`: an explicit `World::wanted` value always wins; otherwise
+    /// Build 193 servers that negotiated [`crate::world::SHARED_WANTED`] enable
+    /// police while older servers keep them off.
+    pub fn effective_wanted_with(&self, mod_bits: u32) -> bool {
+        self.wanted
+            .unwrap_or(mod_bits & crate::world::SHARED_WANTED != 0)
+    }
+
+    /// Highest wanted level allowed for this world (`0` when wanted is disabled).
+    pub fn effective_max_wanted(&self) -> u8 {
+        if !self.effective_wanted() {
+            0
+        } else {
+            self.max_wanted
+                .unwrap_or(MAX_WANTED_LEVEL)
+                .min(MAX_WANTED_LEVEL)
+        }
+    }
+
+    /// Highest wanted level allowed for this world given negotiated `mod_bits`.
+    pub fn effective_max_wanted_with(&self, mod_bits: u32) -> u8 {
+        if !self.effective_wanted_with(mod_bits) {
+            0
+        } else {
+            self.max_wanted
+                .unwrap_or(MAX_WANTED_LEVEL)
+                .min(MAX_WANTED_LEVEL)
+        }
+    }
+
     /// The time of day in game seconds since midnight.
     pub fn day_seconds(&self) -> u32 {
         u32::from(self.hour) * 3600 + u32::from(self.minute) * 60 + u32::from(self.second)
@@ -955,6 +1018,22 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<u32>,
     },
+    /// Our player's wanted level changed (gated by [`crate::world::WANTED`]).
+    WantedChanged {
+        level: u8,
+    },
+    /// Our player was busted by law enforcement (gated by [`crate::world::WANTED`]).
+    Busted {
+        pos: [f32; 3],
+        wanted: u8,
+    },
+    /// Our player killed an NPC ped (gated by [`crate::world::WANTED`]).
+    PedKilled {
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    },
     /// Leaving, back in a moment as the same key (sixm reloading): the
     /// server holds the id for [`crate::server::AWAY_HOLD`] before telling
     /// anyone this player left.
@@ -1064,6 +1143,12 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         adjacent: Vec<u32>,
     },
+    /// Set the player's wanted level (gated by [`crate::world::WANTED`]).
+    WantedSet {
+        level: u8,
+    },
+    /// Clear the player's wanted level (gated by [`crate::world::WANTED`]).
+    WantedClear,
 }
 
 /// Real driver control inputs read from a road/bike vehicle's control
@@ -1530,6 +1615,19 @@ pub enum VoiceKey {
     Radio,
     Radio2,
 }
+/// A voice frame as a listener hears it over a channel with a sound of its own: tag 5's
+/// layout with one byte more, the [`VoiceEffect`], before the codec's bytes. Server to
+/// client only, and only to a game that offered [`crate::world::VOICE_EFFECTS`]; any other
+/// game gets the frame as tag 5. A game that does not know the effect byte plays it plain.
+const VOICE_HEARD: u8 = 11;
+/// The sound a listener gives a voice frame, from the channel that carried it to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceEffect {
+    /// A `"radio"` or `"radio2"` channel, the talker holding its key.
+    Radio = 1,
+    /// A `"phone"` channel.
+    Phone = 2,
+}
 pub const MAX_VOICE: usize = 400;
 pub const LEGACY_VOICE_LEN: usize = 161;
 pub const LEGACY_VOICE_MARKER: u8 = 0x61;
@@ -1573,6 +1671,33 @@ pub fn encode_voice_radio2(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
     b
 }
 
+/// A frame of player `from`'s voice for a listener who hears it with `effect`: tag 5 for
+/// none, else [`VOICE_HEARD`].
+pub fn encode_voice_heard(from: u32, seq: u32, frame: &[u8], effect: Option<VoiceEffect>) -> Vec<u8> {
+    let Some(effect) = effect else { return encode_voice(from, seq, frame) };
+    let mut b = Vec::with_capacity(10 + frame.len());
+    b.push(VOICE_HEARD);
+    b.extend_from_slice(&from.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(effect as u8);
+    b.extend_from_slice(frame);
+    b
+}
+
+/// `(from, seq, frame, effect)` of a voice datagram a server sent: tag 5 (no effect) or
+/// [`VOICE_HEARD`]. An effect byte this game does not know is none.
+pub fn decode_voice_heard(b: &[u8]) -> Option<(u32, u32, &[u8], Option<VoiceEffect>)> {
+    if b.first() != Some(&VOICE_HEARD) {
+        return decode_voice(b).map(|(from, seq, frame)| (from, seq, frame, None));
+    }
+    let effect = match *b.get(9)? {
+        1 => Some(VoiceEffect::Radio),
+        2 => Some(VoiceEffect::Phone),
+        _ => None,
+    };
+    voice_tagged(b, VOICE_HEARD, 10).map(|(from, seq, frame)| (from, seq, frame, effect))
+}
+
 /// `(key, seq, frame)` of a voice datagram a client sent: `key` is the Radio key
 /// it was sent with, none for a plain frame. What [`decode_voice`] reads is never radio.
 pub fn decode_voice_marked(b: &[u8]) -> Option<(Option<VoiceKey>, u32, &[u8])> {
@@ -1581,20 +1706,22 @@ pub fn decode_voice_marked(b: &[u8]) -> Option<(Option<VoiceKey>, u32, &[u8])> {
         VOICE_RADIO2 => (Some(VoiceKey::Radio2), VOICE_RADIO2),
         _ => (None, VOICE),
     };
-    voice_tagged(b, tag).map(|(_, seq, frame)| (key, seq, frame))
+    voice_tagged(b, tag, 9).map(|(_, seq, frame)| (key, seq, frame))
 }
 
 /// `(from, seq, frame)` of a voice datagram.
 pub fn decode_voice(b: &[u8]) -> Option<(u32, u32, &[u8])> {
-    voice_tagged(b, VOICE)
+    voice_tagged(b, VOICE, 9)
 }
 
-fn voice_tagged(b: &[u8], tag: u8) -> Option<(u32, u32, &[u8])> {
-    if *b.first()? != tag || b.len() > 9 + MAX_VOICE {
+/// Who, count and codec's bytes of a voice datagram whose header (tag, who, count, and any
+/// more) is `head` bytes long.
+fn voice_tagged(b: &[u8], tag: u8, head: usize) -> Option<(u32, u32, &[u8])> {
+    if *b.first()? != tag || b.len() > head + MAX_VOICE {
         return None;
     }
     let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
-    Some((u32_at(1)?, u32_at(5)?, &b[9..]))
+    Some((u32_at(1)?, u32_at(5)?, b.get(head..)?))
 }
 
 const STATE: u8 = 1;
@@ -2120,6 +2247,28 @@ mod tests {
         assert!(decode_voice_marked(&radio2[..8]).is_none());
         assert!(decode_voice_marked(&encode_voice_radio2(0, 1, &[0; MAX_VOICE + 1])).is_none());
         assert!(decode_voice_marked(&encode_voice_radio2(0, 1, &[0; MAX_VOICE])).is_some());
+    }
+
+    #[test]
+    fn a_voice_frame_heard_with_an_effect_carries_it_and_a_plain_one_stays_tag_5() {
+        let frame = [0x62, 1, 2, 3];
+        assert_eq!(encode_voice_heard(7, 9, &frame, None), encode_voice(7, 9, &frame));
+        assert_eq!(decode_voice_heard(&encode_voice(7, 9, &frame)), Some((7, 9, &frame[..], None)));
+        for effect in [VoiceEffect::Radio, VoiceEffect::Phone] {
+            let b = encode_voice_heard(7, 9, &frame, Some(effect));
+            assert_eq!(decode_voice_heard(&b), Some((7, 9, &frame[..], Some(effect))));
+            // A game from before it, and the server's own readers, drop it.
+            assert!(decode_voice(&b).is_none() && decode_voice_marked(&b).is_none());
+            assert!(decode_station_audio(&b).is_none() && decode_pose(&b).is_none());
+            assert!(Datagram::decode(&b).is_none());
+        }
+        let mut unknown = encode_voice_heard(7, 9, &frame, Some(VoiceEffect::Radio));
+        unknown[9] = 200;
+        assert_eq!(decode_voice_heard(&unknown), Some((7, 9, &frame[..], None)), "played plain");
+        assert!(decode_voice_heard(&unknown[..9]).is_none());
+        let longest = encode_voice_heard(0, 1, &[0; MAX_VOICE], Some(VoiceEffect::Phone));
+        assert!(decode_voice_heard(&longest).is_some());
+        assert!(decode_voice_heard(&encode_voice_heard(0, 1, &[0; MAX_VOICE + 1], Some(VoiceEffect::Phone))).is_none());
     }
 
     #[test]
@@ -3332,4 +3481,128 @@ fn console_access_is_open_by_default_and_admin_only_when_set() {
     assert!(serde_json::from_str::<ConsoleAccess>(r#"{"car":"admin"}"#).is_err(), "a misspelt family is an error");
     assert!(serde_json::from_str::<ConsoleAccess>(r#"{"cars":"admins"}"#).is_err());
     fn toml_like(s: &str) -> ConsoleAccess { serde_json::from_str(s).unwrap() }
+}
+
+#[cfg(test)]
+mod wanted_compat {
+    use super::*;
+
+    #[test]
+    fn world_wanted_fields_are_optional_and_backward_compatible() {
+        #[derive(Deserialize)]
+        struct OldWorld {
+            hour: u8,
+            minute: u8,
+            second: u8,
+            ms_per_minute: u32,
+            weather: u32,
+            ambient: bool,
+        }
+
+        // Old World JSON without wanted/max_wanted leaves both None.
+        let old =
+            r#"{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true}"#;
+        let parsed: World = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.wanted, None);
+        assert_eq!(parsed.max_wanted, None);
+        assert!(!parsed.effective_wanted());
+        assert_eq!(parsed.effective_max_wanted(), 0);
+        // With Build 193's SHARED_WANTED negotiated and no explicit World.wanted, police are enabled.
+        assert!(parsed.effective_wanted_with(crate::world::SHARED_WANTED));
+        assert_eq!(
+            parsed.effective_max_wanted_with(crate::world::SHARED_WANTED),
+            MAX_WANTED_LEVEL
+        );
+        // Without SHARED_WANTED (Build 192 or wanted = false), police stay off.
+        assert!(!parsed.effective_wanted_with(0));
+        assert_eq!(parsed.effective_max_wanted_with(0), 0);
+
+        // Default World omits wanted and max_wanted (identical wire output to Build 192/193).
+        let default_wire = serde_json::to_string(&World::default()).unwrap();
+        assert_eq!(default_wire, old);
+        assert!(!default_wire.contains("wanted"));
+        assert!(!default_wire.contains("max_wanted"));
+
+        // Enabled World roundtrips and older structs ignore the extra fields.
+        let enabled = World {
+            wanted: Some(true),
+            max_wanted: Some(3),
+            ..World::default()
+        };
+        assert!(enabled.effective_wanted());
+        assert_eq!(enabled.effective_max_wanted(), 3);
+        let wire = serde_json::to_string(&enabled).unwrap();
+        assert_eq!(serde_json::from_str::<World>(&wire).unwrap(), enabled);
+        let legacy: OldWorld = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            (
+                legacy.hour,
+                legacy.minute,
+                legacy.second,
+                legacy.ms_per_minute,
+                legacy.weather,
+                legacy.ambient,
+            ),
+            (12, 0, 0, 2000, 0, true),
+        );
+
+        // Effective max_wanted clamping and explicit disabled override semantics
+        // (even if SHARED_WANTED was negotiated at welcome time).
+        let default_cap = World {
+            wanted: Some(true),
+            max_wanted: None,
+            ..World::default()
+        };
+        assert_eq!(default_cap.effective_max_wanted(), MAX_WANTED_LEVEL);
+        let over_cap = World {
+            wanted: Some(true),
+            max_wanted: Some(9),
+            ..World::default()
+        };
+        assert_eq!(over_cap.effective_max_wanted(), MAX_WANTED_LEVEL);
+        let zero_cap = World {
+            wanted: Some(true),
+            max_wanted: Some(0),
+            ..World::default()
+        };
+        assert_eq!(zero_cap.effective_max_wanted(), 0);
+        let disabled = World {
+            wanted: Some(false),
+            max_wanted: Some(4),
+            ..World::default()
+        };
+        assert_eq!(disabled.effective_max_wanted(), 0);
+        assert!(!disabled.effective_wanted_with(crate::world::SHARED_WANTED));
+        assert_eq!(
+            disabled.effective_max_wanted_with(crate::world::SHARED_WANTED),
+            0
+        );
+    }
+
+    #[test]
+    fn wanted_messages_round_trip() {
+        let client_msgs = [
+            ClientMsg::WantedChanged { level: 3 },
+            ClientMsg::Busted {
+                pos: [10.5, -20.25, 3.0],
+                wanted: 4,
+            },
+            ClientMsg::PedKilled {
+                model: 0x1234_5678_9abc_def0,
+                weapon: 0xdead_beef,
+                pos: [1.0, 2.0, 3.0],
+                is_law: true,
+            },
+        ];
+        for msg in client_msgs {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<ClientMsg>(&json).unwrap(), msg);
+        }
+
+        let server_msgs = [ServerMsg::WantedSet { level: 5 }, ServerMsg::WantedClear];
+        for msg in server_msgs {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), msg);
+        }
+    }
 }

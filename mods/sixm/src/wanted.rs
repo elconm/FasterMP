@@ -4,7 +4,46 @@
 use crate::{objects, puppets, world};
 use larp_mod_api::{Guid, Mod, script};
 use larp_net::{Client, PlayerState, View, flags, world::SHARED_WANTED};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// `/clearwanted` (the god resource, for admins): taken on the next tick.
+static CLEAR: AtomicBool = AtomicBool::new(false);
+/// How long police leave us after `/clearwanted`: longer than a respawn's,
+/// as the chase is still around us rather than left behind.
+const CLEAR_FOR: Duration = Duration::from_secs(3);
+
+/// `/neverwanted` (the god resource, for admins): held while set.
+static NEVER: AtomicBool = AtomicBool::new(false);
+/// Heat is cleared at most this often while never wanted: each clear walks
+/// the title's memory for seconds.
+const HEAT_EVERY: Duration = Duration::from_secs(10);
+
+/// Never wanted on or off: stars held at 0 in free roam until it is off.
+pub(crate) fn set_never(on: bool) {
+    NEVER.store(on, Ordering::Release);
+}
+
+/// The god resource stopped or the connection ended: nothing it asked for
+/// carries over, not a clear still to come nor a hold.
+pub(crate) fn cancel() {
+    CLEAR.store(false, Ordering::Release);
+    NEVER.store(false, Ordering::Release);
+}
+
+fn heat_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= HEAT_EVERY)
+}
+
+/// Asks for our stars and the chase to be cleared, if we are in free roam
+/// with a character; false when there is nothing to clear them on.
+pub(crate) fn ask_clear(m: &Mod) -> bool {
+    let ok = crate::story::free(m) && larp_mod_api::game::player_ped(m).is_some();
+    if ok {
+        CLEAR.store(true, Ordering::Release);
+    }
+    ok
+}
 
 struct Ride {
     object: u32,
@@ -73,9 +112,17 @@ impl PursuitReset {
     }
 }
 
+/// Never wanted, held on one character: the cap it had, and when heat was
+/// last cleared.
+struct Never {
+    hold: PursuitReset,
+    heat: Option<Instant>,
+}
+
 pub(crate) struct Sharing {
     chased: bool,
     reset: Option<PursuitReset>,
+    never: Option<Never>,
     checked: Option<Instant>,
     sent: Option<(u32, i32, Instant)>,
     handled: Option<Instant>,
@@ -86,6 +133,7 @@ impl Sharing {
         Self {
             chased: false,
             reset: None,
+            never: None,
             checked: None,
             sent: None,
             handled: None,
@@ -129,21 +177,105 @@ impl Sharing {
         }
     }
 
+    pub(crate) fn is_resetting(&self) -> bool {
+        self.reset.is_some() || self.never.is_some()
+    }
+
     pub(crate) fn stop(&mut self, m: &Mod) {
         self.finish(m);
+        self.release_never(m);
         *self = Self::new();
+    }
+
+    /// Clears our stars, as a respawn does: police leave us for a moment so
+    /// a pursuit under way doesn't raise them again at once.
+    fn clear(&mut self, m: &Mod, now: Instant) {
+        let Some(player) = larp_mod_api::game::player_ped(m) else {
+            return;
+        };
+        if !crate::story::free(m) {
+            return;
+        }
+        // An earlier reset gives its cap back first, so it is read right.
+        self.finish(m);
+        self.sent = None;
+        let stars = script::player::get_player_wanted_level(m, player);
+        let score = script::law::get_wanted_score(m, player);
+        m.log(&format!("clearwanted: stars {stars:?}, score {score:?}"));
+        let reset = PursuitReset {
+            player,
+            cap: script::player::get_max_wanted_level(m).filter(|n| (1..=6).contains(n)),
+            until: now + CLEAR_FOR,
+        };
+        reset.apply(m);
+        self.reset = Some(reset);
+        // The search police keep up once the stars are gone.
+        crate::heat::clear();
     }
 
     // Run before teleports and other early returns can skip the sharing tick.
     pub(crate) fn maintain(&mut self, m: &Mod, now: Instant) {
-        let Some(reset) = &self.reset else { return };
-        if now >= reset.until
-            || !crate::story::free(m)
-            || larp_mod_api::game::player_ped(m) != Some(reset.player)
-        {
+        if CLEAR.swap(false, Ordering::AcqRel) {
+            self.clear(m, now);
+        }
+        crate::heat::report(m);
+        if let Some(reset) = &self.reset {
+            if now >= reset.until
+                || !crate::story::free(m)
+                || larp_mod_api::game::player_ped(m) != Some(reset.player)
+            {
+                self.finish(m);
+            } else {
+                reset.apply(m);
+            }
+        }
+        // After a reset's end, which gives the stars back to the title.
+        self.hold_never(m, now);
+    }
+
+    fn release_never(&mut self, m: &Mod) {
+        if let Some(never) = self.never.take() {
+            never.hold.restore(m);
+        }
+    }
+
+    /// Never wanted: in free roam, with a character, police ignore us and
+    /// the stars stay at 0. A crime that still shows clears heat too.
+    fn hold_never(&mut self, m: &Mod, now: Instant) {
+        let player = (NEVER.load(Ordering::Acquire) && crate::story::free(m))
+            .then(|| larp_mod_api::game::player_ped(m))
+            .flatten();
+        let Some(player) = player else {
+            self.release_never(m);
+            return;
+        };
+        if self.never.as_ref().is_none_or(|n| n.hold.player != player) {
+            self.release_never(m);
+            // A reset under way gives the cap back first, so it is read right.
             self.finish(m);
-        } else {
-            reset.apply(m);
+            self.sent = None;
+            let cap = script::player::get_max_wanted_level(m).filter(|n| (1..=6).contains(n));
+            self.never = Some(Never {
+                hold: PursuitReset {
+                    player,
+                    cap,
+                    until: now,
+                },
+                heat: None,
+            });
+        }
+        let Some(never) = self.never.as_mut() else {
+            return;
+        };
+        let stars = script::player::get_player_wanted_level(m, player).unwrap_or(0);
+        let score = script::law::get_wanted_score(m, player).unwrap_or(0);
+        never.hold.apply(m);
+        if (stars > 0 || score > 0) && heat_due(never.heat, now) {
+            never.heat = Some(now);
+            m.log(&format!(
+                "neverwanted: stars {stars}, score {score} cleared"
+            ));
+            crate::heat::clear();
         }
     }
 
@@ -152,7 +284,11 @@ impl Sharing {
             self.handled = view.shared_wanted.map(|(_, _, _, at)| at);
             return;
         }
-        if view.mod_bits & SHARED_WANTED == 0 {
+        if view.mod_bits & SHARED_WANTED == 0
+            || !crate::combat::police_allowed_for(view, crate::race::current_lock().is_some())
+        {
+            self.sent = None;
+            self.handled = view.shared_wanted.map(|(_, _, _, at)| at);
             return;
         }
         let now = Instant::now();
@@ -258,6 +394,14 @@ mod tests {
     }
 
     #[test]
+    fn heat_is_cleared_at_most_every_ten_seconds() {
+        let now = Instant::now();
+        assert!(heat_due(None, now));
+        assert!(!heat_due(Some(now), now + Duration::from_secs(9)));
+        assert!(heat_due(Some(now), now + HEAT_EVERY));
+    }
+
+    #[test]
     fn inherit_never_lowers_reapplies_or_overrides_the_titles_limit() {
         assert_eq!(raise_to(0, 3, 5), Some(3));
         assert_eq!(raise_to(2, 6, 5), Some(5));
@@ -265,5 +409,31 @@ mod tests {
         for (now, requested, cap) in [(4, 3, 5), (3, 3, 5), (0, 7, 5), (0, 5, 0), (1, -1, 5)] {
             assert_eq!(raise_to(now, requested, cap), None);
         }
+    }
+
+    #[test]
+    fn is_resetting_covers_both_pursuit_reset_and_neverwanted_hold() {
+        let now = Instant::now();
+        let mut s = Sharing::new();
+        assert!(!s.is_resetting());
+        s.reset = Some(PursuitReset {
+            player: Guid { low: 1, high: 0 },
+            cap: Some(6),
+            until: now + CLEAR_FOR,
+        });
+        assert!(s.is_resetting());
+        s.reset = None;
+        assert!(!s.is_resetting());
+        s.never = Some(Never {
+            hold: PursuitReset {
+                player: Guid { low: 1, high: 0 },
+                cap: Some(6),
+                until: now,
+            },
+            heat: None,
+        });
+        assert!(s.is_resetting());
+        s.never = None;
+        assert!(!s.is_resetting());
     }
 }

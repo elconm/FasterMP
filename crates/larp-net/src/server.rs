@@ -173,7 +173,12 @@ pub trait Scripts: Send + Sync {
     /// Player `player` is in (after their welcome).
     fn joined(&self, player: &PlayerInfo);
     /// Player `player` left for good (not a reload, not a takeover).
-    fn left(&self, player: &PlayerInfo);
+    /// `reason` is why, as far as the server can tell: `"quit"` (their game
+    /// said goodbye), `"crashed"` (their game said it crashed), `"timeout"`
+    /// (nothing came from them for too long), `"kicked"` (the server closed
+    /// it: a kick, a ban or the anticheat), `"stopped"` (the server is
+    /// stopping) or `"lost"` (any other end without a goodbye).
+    fn left(&self, player: &PlayerInfo, reason: &'static str);
     /// Player `from` sent event `name` (`net.emit` in a client script).
     fn event(&self, from: u32, name: String, args: Vec<serde_json::Value>);
     /// Player `from` sent a command line (`name args...`).
@@ -198,6 +203,42 @@ pub trait Scripts: Send + Sync {
     fn respawned(&self, player: &PlayerInfo) {
         let _ = player;
     }
+    /// Player `player`'s wanted level changed from `previous` to `level`.
+    fn wanted_changed(&self, player: &PlayerInfo, level: u8, previous: u8) {
+        let _ = (player, level, previous);
+    }
+    /// Player `player` was busted at `pos` with wanted level `wanted`.
+    fn busted(&self, player: &PlayerInfo, pos: [f32; 3], wanted: u8) {
+        let _ = (player, pos, wanted);
+    }
+    /// Atomic arrest batch: optional pre-bust `wanted_changed`, `busted`, and
+    /// post-bust `wanted_changed(0 <- previous)`. Keeps the entire accepted
+    /// arrest together so resource queues cannot split or drop half of it.
+    fn arrest(
+        &self,
+        player: &PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    ) {
+        if let Some((level, before)) = pre_bust {
+            self.wanted_changed(player, level, before);
+        }
+        self.busted(player, pos, wanted);
+        self.wanted_changed(player, 0, previous);
+    }
+    /// Player `player` killed an NPC ped of `model` with `weapon` at `pos`.
+    fn ped_killed(
+        &self,
+        player: &PlayerInfo,
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    ) {
+        let _ = (player, model, weapon, pos, is_law);
+    }
 }
 
 /// How long an impact waits for the resources' verdict.
@@ -210,6 +251,12 @@ pub const RELEVANT: f32 = 400.0;
 pub const FAR_EVERY: Duration = Duration::from_secs(1);
 /// Impacts a player may send at once, and how fast more come back (30 a second).
 pub const IMPACT_LIMIT: Limit = Limit { burst: 30.0, every: Duration::from_millis(33) };
+const WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
+const PED_KILLED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
+const SCRIPT_WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(100) };
+const BUSTED_COOLDOWN: Duration = Duration::from_secs(2);
+const BUSTED_REACH: f32 = 50.0;
+const PED_KILLED_REACH: f32 = 150.0;
 
 /// How far (m) from its target an impact of `kind` may come from: the
 /// sender's last place against the target's.
@@ -309,15 +356,26 @@ pub const HANDOVER_NEAR: f32 = 100.0;
 pub const TAKE_WITHIN: f32 = 15.0;
 /// How often the world is sent again, so clocks don't drift apart.
 const WORLD_EVERY: Duration = Duration::from_secs(60);
-/// Why a client that said goodbye went, for the log: the game's exit code says
-/// whether it was closed or crashed.
-fn goodbye(code: Option<u32>) -> String {
+/// Why a client that said goodbye went, for the scripts ([`Scripts::left`])
+/// and the log: the game's exit code says whether it was closed or crashed.
+fn goodbye(code: Option<u32>) -> (&'static str, String) {
     match code {
-        None => "said bye".to_owned(),
-        Some(0) => "closed the game".to_owned(),
+        None => ("quit", "said bye".to_owned()),
+        Some(0) => ("quit", "closed the game".to_owned()),
         // DXGI_ERROR_DEVICE_*: what larp ends with when the graphics card is gone.
-        Some(code @ 0x887A_0005..=0x887A_0020) => format!("the graphics card stopped ({code:08x})"),
-        Some(code) => format!("the game crashed ({code:08x})"),
+        Some(code @ 0x887A_0005..=0x887A_0020) => ("crashed", format!("the graphics card stopped ({code:08x})")),
+        Some(code) => ("crashed", format!("the game crashed ({code:08x})")),
+    }
+}
+
+/// Why a connection that ended without a goodbye went, for the scripts.
+/// Only the server closes a player's connection while they are in: a kick, a
+/// ban, the anticheat, or the server stopping (told apart by the caller).
+fn cut(e: &quinn::ConnectionError) -> &'static str {
+    match e {
+        quinn::ConnectionError::TimedOut => "timeout",
+        quinn::ConnectionError::LocallyClosed => "kicked",
+        _ => "lost",
     }
 }
 
@@ -332,12 +390,12 @@ fn lost(error: &str, still: Option<Duration>) -> String {
 
 /// What a client whose connection just went had still said: a goodbye and the
 /// end of the connection can come together, and either may be seen first.
-async fn last_words(incoming: &mut mpsc::Receiver<Result<Option<ClientMsg>, Error>>) -> Option<String> {
+async fn last_words(incoming: &mut mpsc::Receiver<Result<Option<ClientMsg>, Error>>) -> Option<(&'static str, String)> {
     let words = async {
         while let Some(Ok(Some(msg))) = incoming.recv().await {
             match msg {
                 ClientMsg::Bye { code } => return Some(goodbye(code)),
-                ClientMsg::Away => return Some("away for a moment".to_owned()),
+                ClientMsg::Away => return Some(("lost", "away for a moment".to_owned())),
                 _ => {}
             }
         }
@@ -440,6 +498,12 @@ struct Peer {
     /// By their last state here; not before the first one.
     alive: bool,
     map_seq: u64,
+    wanted_level: u8,
+    pending_wanted_level: Option<u8>,
+    wanted_limit: Allowance,
+    ped_killed_limit: Allowance,
+    script_wanted_allowance: Allowance,
+    busted_at: Option<Instant>,
     /// Server-side god mode detector.
     anticheat: anticheat::GodModeGuard,
 }
@@ -487,16 +551,20 @@ pub enum VoiceHow {
     Radio2,
     /// The channel never hears them.
     Listen,
+    /// As [`Self::Talk`], and the channel's members hear them as over a phone
+    /// ([`crate::proto::VoiceEffect::Phone`]).
+    Phone,
 }
 
 impl VoiceHow {
-    /// The word a script says: `"talk"`, `"radio"`, `"radio2"` or `"listen"`.
+    /// The word a script says: `"talk"`, `"radio"`, `"radio2"`, `"listen"` or `"phone"`.
     pub fn parse(word: &str) -> Option<Self> {
         match word {
             "talk" => Some(Self::Talk),
             "radio" => Some(Self::Radio),
             "radio2" => Some(Self::Radio2),
             "listen" => Some(Self::Listen),
+            "phone" => Some(Self::Phone),
             _ => None,
         }
     }
@@ -506,7 +574,7 @@ impl VoiceHow {
         match self {
             Self::Radio => Some(VoiceKey::Radio),
             Self::Radio2 => Some(VoiceKey::Radio2),
-            Self::Talk | Self::Listen => None,
+            Self::Talk | Self::Listen | Self::Phone => None,
         }
     }
 }
@@ -521,9 +589,29 @@ fn channel_carries(
     key: Option<VoiceKey>,
 ) -> bool {
     talker.iter().any(|(channel, how)| {
-        (*how == VoiceHow::Talk || (key.is_some() && how.key() == key))
+        (matches!(how, VoiceHow::Talk | VoiceHow::Phone) || (key.is_some() && how.key() == key))
             && listener.iter().any(|(c, _)| c == channel)
     })
+}
+
+/// How a listener hears a frame: over the radio when a channel they share is open to it by
+/// the frame's Radio key, else over the phone when they share a `"phone"` channel of the
+/// talker's, else plain. Near or far alike, as in pma-voice: each frame is heard once.
+fn heard_over(
+    talker: &[(u32, VoiceHow)],
+    listener: &[(u32, VoiceHow)],
+    key: Option<VoiceKey>,
+) -> Option<crate::proto::VoiceEffect> {
+    let shared = |word: &dyn Fn(VoiceHow) -> bool| {
+        talker.iter().any(|(channel, how)| word(*how) && listener.iter().any(|(c, _)| c == channel))
+    };
+    if key.is_some() && shared(&|how| how.key() == key) {
+        Some(crate::proto::VoiceEffect::Radio)
+    } else if shared(&|how| how == VoiceHow::Phone) {
+        Some(crate::proto::VoiceEffect::Phone)
+    } else {
+        None
+    }
 }
 
 fn on_radio(channels: &[(u32, VoiceHow)], key: VoiceKey) -> bool {
@@ -588,6 +676,27 @@ impl Peer {
                 args: vec![serde_json::Value::Bool(on), serde_json::Value::Bool(on2)],
             });
         }
+    }
+
+    /// Enforces an effective wanted policy (`enabled`, `max`) on this peer's
+    /// tracked wanted level and any throttled pending level, returning
+    /// `Some((level, previous))` when the committed `wanted_level` changed.
+    fn clamp_wanted_policy(&mut self, enabled: bool, max: u8) -> Option<(u8, u8)> {
+        let previous = self.wanted_level;
+        if !enabled || max == 0 {
+            self.wanted_level = 0;
+            self.pending_wanted_level = None;
+            self.wanted = None;
+        } else {
+            if self.wanted_level > max {
+                self.wanted_level = max;
+            }
+            if let Some(pending) = self.pending_wanted_level {
+                let clamped = pending.min(max);
+                self.pending_wanted_level = (clamped != self.wanted_level).then_some(clamped);
+            }
+        }
+        (self.wanted_level != previous).then_some((self.wanted_level, previous))
     }
 }
 
@@ -795,6 +904,8 @@ struct Hub {
     streams: Arc<crate::streams::Store>,
     voice_policy: Option<VoicePolicy>,
     scripts: Option<Arc<dyn Scripts>>,
+    /// The server is stopping: its own close of a connection is no kick.
+    stopping: bool,
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
     /// Per NPC, the games that culled it lately, and until when they aren't
@@ -808,10 +919,118 @@ struct Hub {
     quiet_zones: std::collections::BTreeSet<u32>,
     /// Where a new player starts, as the last script to set it asked.
     start_zone: Option<StartZone>,
+    /// Per-zone wanted/police AI overrides (`None` inherits the server world).
+    zone_wanted: BTreeMap<u32, bool>,
+    /// Wanted/arrest/ped-kill script notifications sequenced in hub commit order
+    /// before unlocking and drained outside the hub lock under `wanted_drain`.
+    wanted_events: VecDeque<WantedScriptEvent>,
+    wanted_drain: Arc<WantedDrainGate>,
     /// The server's own radio station: its name and the cars that play it.
     station: crate::station::Station,
     /// Who hears the station, and since when ([`crate::station::AUDIENCE_EVERY`]).
     station_audience: Option<(Instant, Vec<(quinn::Connection, Outbox)>)>,
+}
+
+/// Wanted/arrest/ped-kill script callback queued under the hub lock so
+/// concurrent writers cannot publish out of commit order after unlocking.
+enum WantedScriptEvent {
+    WantedChanged {
+        scripts: Arc<dyn Scripts>,
+        player: PlayerInfo,
+        level: u8,
+        previous: u8,
+    },
+    Arrest {
+        scripts: Arc<dyn Scripts>,
+        player: PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    },
+    PedKilled {
+        scripts: Arc<dyn Scripts>,
+        player: PlayerInfo,
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    },
+}
+
+impl WantedScriptEvent {
+    fn dispatch(self) {
+        match self {
+            Self::WantedChanged { scripts, player, level, previous } => {
+                scripts.wanted_changed(&player, level, previous);
+            }
+            Self::Arrest { scripts, player, pre_bust, pos, wanted, previous } => {
+                scripts.arrest(&player, pre_bust, pos, wanted, previous);
+            }
+            Self::PedKilled { scripts, player, model, weapon, pos, is_law } => {
+                scripts.ped_killed(&player, model, weapon, pos, is_law);
+            }
+        }
+    }
+}
+
+/// Serializes threads draining [`Hub::wanted_events`] outside the hub lock.
+/// Re-entrant calls from the same thread return immediately so a synchronous
+/// [`Scripts`] callback invoking a [`Handle`] method never deadlocks; the outer
+/// drain loop picks up whatever the callback queued.
+#[derive(Default)]
+struct WantedDrainGate {
+    owner: Mutex<Option<std::thread::ThreadId>>,
+    ready: std::sync::Condvar,
+}
+
+impl WantedDrainGate {
+    fn enter(&self) -> Option<WantedDrainGuard<'_>> {
+        let me = std::thread::current().id();
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *owner == Some(me) {
+            return None;
+        }
+        while owner.is_some() {
+            owner = self.ready.wait(owner).unwrap_or_else(|e| e.into_inner());
+        }
+        *owner = Some(me);
+        Some(WantedDrainGuard { gate: self })
+    }
+}
+
+struct WantedDrainGuard<'a> {
+    gate: &'a WantedDrainGate,
+}
+
+impl Drop for WantedDrainGuard<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.gate.owner.lock().unwrap_or_else(|e| e.into_inner());
+        *owner = None;
+        self.gate.ready.notify_one();
+    }
+}
+
+/// Drains queued wanted/arrest/ped-kill notifications in exact commit order
+/// without holding the hub lock while invoking [`Scripts`].
+///
+/// Lock order is strictly `gate` -> `hub`: callers must release `hub` first.
+fn drain_wanted_events(shared: &Shared, gate: &Arc<WantedDrainGate>) {
+    let Some(_guard) = gate.enter() else {
+        return;
+    };
+    loop {
+        let batch: Vec<WantedScriptEvent> = {
+            let mut h = hub(shared);
+            h.wanted_events.drain(..).collect()
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for event in batch {
+            event.dispatch();
+        }
+    }
 }
 
 /// A server script's choice of the zone new players start in. `holder` is
@@ -823,26 +1042,166 @@ struct StartZone {
 }
 
 impl Hub {
+    fn queue_wanted_changed(&mut self, player: PlayerInfo, level: u8, previous: u8) {
+        if let Some(scripts) = self.scripts.clone() {
+            self.wanted_events.push_back(WantedScriptEvent::WantedChanged {
+                scripts,
+                player,
+                level,
+                previous,
+            });
+        }
+    }
+
+    fn queue_arrest(
+        &mut self,
+        player: PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    ) {
+        if let Some(scripts) = self.scripts.clone() {
+            self.wanted_events.push_back(WantedScriptEvent::Arrest {
+                scripts,
+                player,
+                pre_bust,
+                pos,
+                wanted,
+                previous,
+            });
+        }
+    }
+
+    fn queue_ped_killed(
+        &mut self,
+        player: PlayerInfo,
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    ) {
+        if let Some(scripts) = self.scripts.clone() {
+            self.wanted_events.push_back(WantedScriptEvent::PedKilled {
+                scripts,
+                player,
+                model,
+                weapon,
+                pos,
+                is_law,
+            });
+        }
+    }
+
+    fn wanted_drain_if_pending(&self) -> Option<Arc<WantedDrainGate>> {
+        (!self.wanted_events.is_empty()).then(|| self.wanted_drain.clone())
+    }
+
     /// Whether the games in `zone` share their own people, traffic and
     /// parked cars (they do unless told otherwise). Turned off, what was
     /// shared there goes (a parked car someone sits in stays): its ids.
     fn set_zone_ambient(&mut self, zone: u32, on: bool) -> Vec<u32> {
-        if on {
-            self.quiet_zones.remove(&zone);
+        let changed = if on {
+            self.quiet_zones.remove(&zone)
+        } else {
+            self.quiet_zones.insert(zone)
+        };
+        if !changed {
             return Vec::new();
         }
-        if !self.quiet_zones.insert(zone) {
-            return Vec::new();
-        }
-        let gone: Vec<u32> = self.objects.values()
-            .filter(|o| ambient(o) && self.zone_of(o.owner) == zone && !occupied_parked(self, o))
-            .map(|o| o.id)
-            .collect();
-        for object in &gone {
-            if let Some(o) = self.remove_object(*object) { bump(&mut self.object_window.removed, o.kind); }
-            self.tell_zone(zone, 0, &ServerMsg::Removed { object: *object });
+        let gone = if on {
+            Vec::new()
+        } else {
+            let gone: Vec<u32> = self
+                .objects
+                .values()
+                .filter(|o| {
+                    ambient(o) && self.zone_of(o.owner) == zone && !occupied_parked(self, o)
+                })
+                .map(|o| o.id)
+                .collect();
+            for object in &gone {
+                if let Some(o) = self.remove_object(*object) {
+                    bump(&mut self.object_window.removed, o.kind);
+                }
+                self.tell_zone(zone, 0, &ServerMsg::Removed { object: *object });
+            }
+            gone
+        };
+        if self.zone_wanted.get(&zone) != Some(&true) {
+            let world = self.world_for_zone(zone, self.world_now());
+            let enabled = world.effective_wanted();
+            let max = world.effective_max_wanted();
+            let scripts = self.scripts.clone();
+            for p in self.peers.values_mut() {
+                if p.zone != zone {
+                    continue;
+                }
+                let _ = p.tx.send(ServerMsg::World {
+                    world: world_for_peer(world, p.mod_bits),
+                });
+                if !on {
+                    if let Some((level, previous)) = p.clamp_wanted_policy(enabled, max)
+                        && let Some(scripts) = scripts.clone()
+                    {
+                        self.wanted_events.push_back(WantedScriptEvent::WantedChanged {
+                            scripts,
+                            player: p.info.clone(),
+                            level,
+                            previous,
+                        });
+                    }
+                    if p.mod_bits & crate::world::WANTED != 0 {
+                        let _ = p.tx.send(ServerMsg::WantedClear);
+                    }
+                }
+            }
         }
         gone
+    }
+
+    /// Applies any latest throttled `WantedChanged` level once a peer's
+    /// allowance refills, sequencing script notifications on `wanted_events`
+    /// to be drained outside the hub lock.
+    fn flush_pending_wanted(&mut self) {
+        if !self.peers.values().any(|p| p.pending_wanted_level.is_some()) {
+            return;
+        }
+        let world_now = self.world_now();
+        let pending_ids: Vec<(u32, u32)> = self
+            .peers
+            .iter()
+            .filter_map(|(&id, p)| p.pending_wanted_level.map(|_| (id, p.zone)))
+            .collect();
+        for (id, zone) in pending_ids {
+            let max_wanted = self.world_for_zone(zone, world_now).effective_max_wanted();
+            let change = {
+                let Some(p) = self.peers.get_mut(&id) else {
+                    continue;
+                };
+                let Some(pending) = p.pending_wanted_level else {
+                    continue;
+                };
+                let clamped = pending.min(max_wanted);
+                if clamped == p.wanted_level {
+                    p.pending_wanted_level = None;
+                    None
+                } else if !p.wanted_limit.take() {
+                    None
+                } else {
+                    let previous = p.wanted_level;
+                    p.pending_wanted_level = None;
+                    p.wanted_level = clamped;
+                    if clamped == 0 {
+                        p.wanted = None;
+                    }
+                    Some((p.info.clone(), clamped, previous))
+                }
+            };
+            if let Some((info, clamped, previous)) = change {
+                self.queue_wanted_changed(info, clamped, previous);
+            }
+        }
     }
 
     fn spawn_object(&mut self, id: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, auto_place: bool) -> (String, Option<ServerMsg>) {
@@ -886,11 +1245,36 @@ impl Hub {
         (w, run % second)
     }
 
+    fn world_for_zone(&self, zone: u32, mut w: World) -> World {
+        match self.zone_wanted.get(&zone).copied() {
+            Some(false) => {
+                w.wanted = Some(false);
+                w.max_wanted = Some(0);
+            }
+            Some(true) => {
+                w.wanted = Some(true);
+            }
+            None if self.quiet_zones.contains(&zone) => {
+                w.wanted = Some(false);
+                w.max_wanted = Some(0);
+            }
+            None => {}
+        }
+        w
+    }
+
+    pub(super) fn wanted_enabled_in(&self, zone: u32) -> bool {
+        let w = self.world_for_zone(zone, self.world_now());
+        w.effective_wanted() && w.effective_max_wanted() > 0
+    }
+
     /// Tells everyone `world`. Read and told under one lock, so that an older
     /// world never arrives after a newer one.
     fn tell_world(&self, world: World) {
         for p in self.peers.values() {
-            let _ = p.tx.send(ServerMsg::World { world: world_for_peer(world, p.mod_bits) });
+            let _ = p.tx.send(ServerMsg::World {
+                world: world_for_peer(self.world_for_zone(p.zone, world), p.mod_bits),
+            });
         }
     }
 
@@ -966,11 +1350,14 @@ impl Hub {
         let Some(me) = self.peers.get(&id) else { return false };
         if !me.announced { return false; }
         let modern=me.street_session.is_some();
-        let (old, info, tx, look, receives_looks) = (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks);
+        let (old, info, tx, look, receives_looks, mod_bits) =
+            (me.zone, me.info.clone(), me.tx.clone(), me.look.clone(), me.receives_looks, me.mod_bits);
         if old == zone {
             return true;
         }
-        let Some(next_view)=me.mod_view.checked_add(1) else {return false};
+        let Some(next_view) = me.mod_view.checked_add(1) else {
+            return false;
+        };
         self.end_gesture(id);
         self.retire_things(id);
         if let Some(view)=self.peers.get_mut(&id).and_then(|p|p.things.as_mut()) {
@@ -993,6 +1380,11 @@ impl Hub {
         for object in removed {
             self.tell_zone(old, id, &ServerMsg::Removed { object });
         }
+        let base_world = self.world_now();
+        let old_world = world_for_peer(self.world_for_zone(old, base_world), mod_bits);
+        let new_world = world_for_peer(self.world_for_zone(zone, base_world), mod_bits);
+        let mut clear_wanted = false;
+        let mut wanted_change = None;
         if let Some(p) = self.peers.get_mut(&id) {
             p.mod_view=next_view;
             p.alive=false;
@@ -1007,6 +1399,23 @@ impl Hub {
             p.population = None;
             p.population_source = None;
             p.population_adjacent.clear();
+            let enabled = new_world.effective_wanted();
+            let max_wanted = new_world.effective_max_wanted();
+            let had_wanted = p.wanted_level > 0;
+            wanted_change = p.clamp_wanted_policy(enabled, max_wanted);
+            if !enabled || max_wanted == 0 {
+                clear_wanted = mod_bits & crate::world::WANTED != 0
+                    && (had_wanted || old_world.effective_max_wanted() > 0);
+            }
+        }
+        if let Some((level, previous)) = wanted_change {
+            self.queue_wanted_changed(info.clone(), level, previous);
+        }
+        if new_world != old_world {
+            let _ = tx.send(ServerMsg::World { world: new_world });
+        }
+        if clear_wanted {
+            let _ = tx.send(ServerMsg::WantedClear);
         }
         for (other, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == zone) {
             let _ = p.tx.send(ServerMsg::Joined { player: info.clone() });
@@ -1094,7 +1503,9 @@ impl Hub {
     /// with, which opens its channels of that word too), each hearing at most
     /// [`VOICE_TALKERS`], the nearest. None for one who sends too fast or
     /// has not said where they are (nor does a listener who has not).
-    fn listeners(&mut self, id: u32, key: Option<VoiceKey>, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm)> {
+    /// Each listener also gets how they hear it ([`heard_over`]) when their game takes
+    /// [`crate::world::VOICE_EFFECTS`].
+    fn listeners(&mut self, id: u32, key: Option<VoiceKey>, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm, Option<crate::proto::VoiceEffect>)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
         let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
         let (since, count) = match talker.voice_sent {
@@ -1125,7 +1536,10 @@ impl Hub {
                 continue;
             }
             if take_talker_slot(&mut p.voice_heard, id, far, now) {
-                out.push((p.conn.clone(), p.out.clone(), VoiceForm::of(p.voice_wideband, p.mod_bits)));
+                let effect = (p.mod_bits & crate::world::VOICE_EFFECTS != 0)
+                    .then(|| heard_over(&channels, &p.voice_channels, key))
+                    .flatten();
+                out.push((p.conn.clone(), p.out.clone(), VoiceForm::of(p.voice_wideband, p.mod_bits), effect));
             }
         }
         out
@@ -1889,9 +2303,48 @@ impl Handle {
 
     /// Changes the world (from now) and tells everyone, if it did change.
     pub fn set_world(&self, change: impl FnOnce(&mut World)) -> World {
-        let mut h = hub(&self.hub);
-        let Some(world) = h.change_world(Instant::now(), change) else { return h.world_now() };
-        h.tell_world(world);
+        let (world, drain) = {
+            let mut h = hub(&self.hub);
+            let now = Instant::now();
+            let before = h.world_then(now).0;
+            let Some(world) = h.change_world(now, change) else {
+                return h.world_now();
+            };
+            h.wanted = world.effective_wanted();
+            h.tell_world(world);
+            let peers: Vec<(u32, u32, u32)> = h
+                .peers
+                .iter()
+                .map(|(&id, p)| (id, p.zone, p.mod_bits))
+                .collect();
+            for (id, zone, mod_bits) in peers {
+                let prev_eff = h.world_for_zone(zone, before);
+                let next_eff = h.world_for_zone(zone, world);
+                let enabled = next_eff.effective_wanted();
+                let max = next_eff.effective_max_wanted();
+                let change = {
+                    let Some(p) = h.peers.get_mut(&id) else {
+                        continue;
+                    };
+                    let prev_level = p.wanted_level;
+                    let clamped = p.clamp_wanted_policy(enabled, max).map(|(l, prev)| (p.info.clone(), l, prev));
+                    if (!enabled || max == 0)
+                        && mod_bits & crate::world::WANTED != 0
+                        && (prev_level > 0 || prev_eff.effective_max_wanted() > 0)
+                    {
+                        let _ = p.tx.send(ServerMsg::WantedClear);
+                    }
+                    clamped
+                };
+                if let Some((info, level, previous)) = change {
+                    h.queue_wanted_changed(info, level, previous);
+                }
+            }
+            (world, h.wanted_drain_if_pending())
+        };
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
+        }
         world
     }
 
@@ -1954,10 +2407,15 @@ impl Handle {
 
     /// Moves player `id` to `zone`. Their shared cars stay behind.
     pub fn set_zone(&self, id: u32, zone: u32) -> bool {
-        let (before, moved) = {
+        let (before, moved, drain) = {
             let mut h = hub(&self.hub);
-            (h.zone_of(id), h.set_zone(id, zone))
+            let before = h.zone_of(id);
+            let moved = h.set_zone(id, zone);
+            (before, moved, h.wanted_drain_if_pending())
         };
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
+        }
         if moved && before != zone {
             (self.log)(format!("#{id} is in zone {zone}"));
         }
@@ -2010,7 +2468,14 @@ impl Handle {
     /// is not filled with every racer's street life. What was shared there
     /// goes when it is turned off.
     pub fn set_zone_ambient(&self, zone: u32, on: bool) {
-        let gone = hub(&self.hub).set_zone_ambient(zone, on);
+        let (gone, drain) = {
+            let mut h = hub(&self.hub);
+            let gone = h.set_zone_ambient(zone, on);
+            (gone, h.wanted_drain_if_pending())
+        };
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
+        }
         (self.log)(format!("zone {zone}: the games' own people and cars are {}{}", if on { "shared" } else { "not shared" },
             if gone.is_empty() { String::new() } else { format!(" ({} taken away)", gone.len()) }));
     }
@@ -2018,6 +2483,116 @@ impl Handle {
     /// `[console]`: who may use the F9 console's tools here.
     pub fn console(&self) -> crate::proto::ConsoleAccess {
         hub(&self.hub).console
+    }
+
+    /// Requests that player `id`'s game set its wanted level (`0` clears it).
+    /// Returns `false` if the player is not online, did not negotiate
+    /// [`crate::world::WANTED`], `level > 0` while wanted is disabled in their
+    /// zone, or the per-player script rate limit is exceeded. The server's
+    /// cached [`Self::wanted_level`] updates when the client confirms the new
+    /// level, so a race lock or stricter client `wanted.set_max` never drifts
+    /// server state.
+    pub fn set_wanted(&self, id: u32, level: u8) -> bool {
+        if level == 0 {
+            return self.clear_wanted(id);
+        }
+        let mut h = hub(&self.hub);
+        let Some(zone) = h
+            .peers
+            .get(&id)
+            .filter(|p| p.mod_bits & crate::world::WANTED != 0)
+            .map(|p| p.zone)
+        else {
+            return false;
+        };
+        let world = h.world_for_zone(zone, h.world_now());
+        let max = world.effective_max_wanted();
+        if !world.effective_wanted() || max == 0 {
+            return false;
+        }
+        let clamped = level.min(max);
+        let Some(p) = h.peers.get_mut(&id) else {
+            return false;
+        };
+        if !p.script_wanted_allowance.take() {
+            return false;
+        }
+        p.tx.send(ServerMsg::WantedSet { level: clamped }).is_ok()
+    }
+
+    /// Requests that player `id`'s game clear its wanted level. Returns `false`
+    /// if the player is not online, did not negotiate [`crate::world::WANTED`],
+    /// or the per-player script rate limit is exceeded.
+    pub fn clear_wanted(&self, id: u32) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(p) = h.peers.get_mut(&id) else {
+            return false;
+        };
+        if p.mod_bits & crate::world::WANTED == 0 {
+            return false;
+        }
+        if !p.script_wanted_allowance.take() {
+            return false;
+        }
+        p.tx.send(ServerMsg::WantedClear).is_ok()
+    }
+
+    /// Player `id`'s last known wanted level, or `None` if not online.
+    pub fn wanted_level(&self, id: u32) -> Option<u8> {
+        hub(&self.hub).peers.get(&id).map(|p| p.wanted_level)
+    }
+
+    /// Overrides wanted/police AI for `zone` (`None` inherits the server world).
+    pub fn set_zone_wanted(&self, zone: u32, enabled: Option<bool>) {
+        let drain = {
+            let mut h = hub(&self.hub);
+            if h.zone_wanted.get(&zone).copied() == enabled {
+                return;
+            }
+            match enabled {
+                Some(v) => {
+                    h.zone_wanted.insert(zone, v);
+                }
+                None => {
+                    h.zone_wanted.remove(&zone);
+                }
+            }
+            let world = h.world_for_zone(zone, h.world_now());
+            let allowed = world.effective_wanted();
+            let max = world.effective_max_wanted();
+            let scripts = h.scripts.clone();
+            let Hub { peers, wanted_events, .. } = &mut *h;
+            for p in peers.values_mut() {
+                if p.zone != zone {
+                    continue;
+                }
+                let _ = p.tx.send(ServerMsg::World {
+                    world: world_for_peer(world, p.mod_bits),
+                });
+                if let Some((level, previous)) = p.clamp_wanted_policy(allowed, max)
+                    && let Some(scripts) = scripts.clone()
+                {
+                    wanted_events.push_back(WantedScriptEvent::WantedChanged {
+                        scripts,
+                        player: p.info.clone(),
+                        level,
+                        previous,
+                    });
+                }
+                if (!allowed || max == 0) && p.mod_bits & crate::world::WANTED != 0 {
+                    let _ = p.tx.send(ServerMsg::WantedClear);
+                }
+            }
+            h.wanted_drain_if_pending()
+        };
+        if let Some(gate) = drain {
+            drain_wanted_events(&self.hub, &gate);
+        }
+    }
+
+    /// The wanted/police AI override for `zone` (`None` inherits the server world).
+    pub fn zone_wanted(&self, zone: u32) -> Option<bool> {
+        hub(&self.hub).zone_wanted.get(&zone).copied()
     }
 
     /// A shared car `ahead` metres in front of player `owner`, theirs to
@@ -2227,6 +2802,12 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
     let introducer = options.introduce.clone();
     let addr = endpoint.local_addr().map_err(|e| Error::Io(e.to_string()))?;
     let character_names = options.character_names.as_deref().map(Claims::open).transpose().map_err(|e| Error::Io(e.to_string()))?;
+    let wanted_enabled = options.world.wanted.unwrap_or(options.wanted);
+    let mut initial_world = options.world;
+    initial_world.wanted = Some(wanted_enabled);
+    if let Some(m) = initial_world.max_wanted {
+        initial_world.max_wanted = Some(m.min(crate::proto::MAX_WANTED_LEVEL));
+    }
     let shared: Shared = Arc::new(Mutex::new(Hub {
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
@@ -2235,7 +2816,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         next_id: 1,
         ids: std::collections::HashMap::new(),
         peers: BTreeMap::new(),
-        world: options.world,
+        world: initial_world,
         world_at: Instant::now(),
         world_rest: 0,
         next_object: 1,
@@ -2247,6 +2828,9 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
         start_zone: None,
+        zone_wanted: BTreeMap::new(),
+        wanted_events: VecDeque::new(),
+        wanted_drain: Arc::default(),
         station: crate::station::Station::default(),
         station_audience: None,
         event_limit: options.event_limit,
@@ -2257,13 +2841,14 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         console: options.console,
         discord: options.discord,
         script_cars: Default::default(),
-        wanted: options.wanted,
+        wanted: wanted_enabled,
         idle: options.idle,
         compact_voice: options.compact_voice,
         things: Default::default(),
         streams: Arc::default(),
         voice_policy: None,
         scripts: None,
+        stopping: false,
     }));
     let log: Log = Arc::new(log);
     let hub2 = shared.clone();
@@ -2279,6 +2864,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
             let incoming = tokio::select! {
                 biased;
                 () = stopped.notified() => {
+                    hub(&hub2).stopping = true;
                     endpoint.close(4u32.into(), STOPPED);
                     endpoint.wait_idle().await;
                     None
@@ -2341,7 +2927,7 @@ async fn keep(shared: Shared, log: Log) {
     loop {
         tick.tick().await;
         // Populations.
-        let told = {
+        let (told, drain) = {
             let mut h = hub(&shared);
             // One bounded zone-wide batch per second, even after a late
             // keeper tick. An object appears once and carries its latest set.
@@ -2356,6 +2942,7 @@ async fn keep(shared: Shared, log: Log) {
                 }
             }
             h.sync_things();
+            h.flush_pending_wanted();
             let now = Instant::now();
             for p in h.peers.values_mut() { p.sync_radio(now); }
             h.tell_station();
@@ -2411,8 +2998,11 @@ async fn keep(shared: Shared, log: Log) {
                     }
                 }
             }
-            told
+            (told, h.wanted_drain_if_pending())
         };
+        if let Some(gate) = drain {
+            drain_wanted_events(&shared, &gate);
+        }
         for (id, other) in told {
             log(format!("#{id} shows #{other}'s population"));
         }
@@ -2778,6 +3368,33 @@ fn relay_encodes_once_only_with_listeners() {
         let legacy = crate::compact_state::unpack(&bytes).unwrap_or(bytes.to_vec());
         assert_eq!(Datagram::decode(&legacy), Some(state));
     });
+}
+
+/// A `"phone"` channel always hears its members, as `"talk"` does, and they hear one
+/// another as over a phone. A frame its Radio key opens to a shared radio channel is heard
+/// over the radio; a `"talk"` channel and those only near hear it plain.
+#[test]
+fn a_frame_is_heard_over_the_channel_that_carries_it() {
+    use crate::proto::VoiceEffect::{Phone as OverPhone, Radio as OverRadio};
+    use VoiceHow::{Listen, Phone, Radio, Talk};
+    assert_eq!(VoiceHow::parse("phone"), Some(Phone));
+    let (net, call, room) = (1, 2, 3);
+    let caller = [(net, Radio), (call, Phone), (room, Talk)];
+    let (on_net, on_call, in_room) = ([(net, Listen)], [(call, Phone)], [(room, Talk)]);
+    assert!(channel_carries(&caller, &on_call, None), "a call hears without a key");
+    assert_eq!(heard_over(&caller, &on_call, None), Some(OverPhone));
+    assert_eq!(heard_over(&caller, &on_call, Some(VoiceKey::Radio)), Some(OverPhone), "not on the net");
+    assert_eq!(heard_over(&caller, &on_net, Some(VoiceKey::Radio)), Some(OverRadio));
+    assert_eq!(heard_over(&caller, &on_net, Some(VoiceKey::Radio2)), None, "another key's net");
+    assert_eq!(heard_over(&caller, &on_net, None), None, "no key: near only, plain");
+    assert_eq!(heard_over(&caller, &in_room, None), None);
+    assert_eq!(heard_over(&caller, &[], Some(VoiceKey::Radio)), None, "near only");
+    // On the net and the call both: the key held, the radio is the one that carries it.
+    let both = [(net, Listen), (call, Phone)];
+    assert_eq!(heard_over(&caller, &both, Some(VoiceKey::Radio)), Some(OverRadio));
+    assert_eq!(heard_over(&caller, &both, None), Some(OverPhone));
+    // The listener's own word does not matter, only the talker's.
+    assert_eq!(heard_over(&[(call, Talk)], &[(call, Phone)], None), None);
 }
 
 /// The pattern the docs give for several radios on one Radio key: the chosen
@@ -3951,11 +4568,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
-        let bits = welcome_bits(mod_v1, h.wanted, h.compact_voice);
+        let zone_world = h.world_for_zone(zone, h.world_now());
+        let bits = welcome_bits(mod_v1, zone_world.effective_wanted(), h.compact_voice);
         let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
-            id: next_id, players: others, world: world_for_peer(h.world_now(), bits.unwrap_or(0)),
+            id: next_id, players: others, world: world_for_peer(zone_world, bits.unwrap_or(0)),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
             discord: h.discord,
@@ -4052,6 +4670,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             on_foot: false,
             alive: false,
             map_seq: 0,
+            wanted_level: 0,
+            pending_wanted_level: None,
+            wanted_limit: Allowance::new(Some(WANTED_LIMIT)),
+            ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
+            script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
+            busted_at: None,
             anticheat: anticheat::GodModeGuard::new(admitted_at),
         });
         // Serialize the tail and initial looks with all later zone updates.
@@ -4097,7 +4721,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let sent = write_msg(&mut send, &welcome).await;
     drop(welcome);
     if let Err(e) = sent {
-        depart(&shared, &me, conn.stable_id(), &log);
+        depart(&shared, &me, conn.stable_id(), "lost", &log);
         return Err(e);
     }
     {
@@ -4178,7 +4802,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     // The last compact pose this player sent, for crate::pose_change.
     let mut last_pose: Option<bytes::Bytes> = None;
     let mut heard = Instant::now();
-    let ended = loop {
+    let (left, ended) = loop {
         tokio::select! {
             msg = incoming.recv() => match msg.unwrap_or(Ok(None)) {
                 Ok(Some(msg)) => match msg {
@@ -4496,15 +5120,165 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             log(said);
                         }
                     }
+                    ClientMsg::WantedChanged { level } => {
+                        let drain = {
+                            let mut h = hub(&shared);
+                            let Some(zone) = h
+                                .peers
+                                .get(&id)
+                                .filter(|p| {
+                                    p.session == session
+                                        && p.mod_bits & crate::world::WANTED != 0
+                                })
+                                .map(|p| p.zone)
+                            else {
+                                continue;
+                            };
+                            let max_wanted =
+                                h.world_for_zone(zone, h.world_now()).effective_max_wanted();
+                            let clamped = level.min(max_wanted);
+                            let change = {
+                                let Some(p) = h.peers.get_mut(&id) else {
+                                    continue;
+                                };
+                                if clamped == p.wanted_level {
+                                    p.pending_wanted_level = None;
+                                    None
+                                } else if !p.wanted_limit.take() {
+                                    p.pending_wanted_level = Some(clamped);
+                                    None
+                                } else {
+                                    let previous = p.wanted_level;
+                                    p.pending_wanted_level = None;
+                                    p.wanted_level = clamped;
+                                    if clamped == 0 {
+                                        p.wanted = None;
+                                    }
+                                    Some((p.info.clone(), clamped, previous))
+                                }
+                            };
+                            if let Some((info, level, previous)) = change {
+                                h.queue_wanted_changed(info, level, previous);
+                            }
+                            h.wanted_drain_if_pending()
+                        };
+                        if let Some(gate) = drain {
+                            drain_wanted_events(&shared, &gate);
+                        }
+                    }
+                    ClientMsg::Busted { pos, wanted } => {
+                        if !pos.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0) {
+                            continue;
+                        }
+                        let drain = {
+                            let mut h = hub(&shared);
+                            let Some(zone) = h
+                                .peers
+                                .get(&id)
+                                .filter(|p| {
+                                    p.session == session
+                                        && p.mod_bits & crate::world::WANTED != 0
+                                })
+                                .map(|p| p.zone)
+                            else {
+                                continue;
+                            };
+                            let zone_world = h.world_for_zone(zone, h.world_now());
+                            let zone_max_wanted = zone_world.effective_max_wanted();
+                            if !zone_world.effective_wanted() || zone_max_wanted == 0 {
+                                continue;
+                            }
+                            let now = Instant::now();
+                            let arrest = {
+                                let Some(p) = h.peers.get_mut(&id) else {
+                                    continue;
+                                };
+                                if !p.pos.is_some_and(|at| dist(at, pos) <= BUSTED_REACH) {
+                                    continue;
+                                }
+                                // Apply any throttled pending wanted level (clamped to the zone
+                                // policy) so an arrest ordered after a throttled raise is validated
+                                // against the player's actual wanted state rather than a stale 0.
+                                let committed = p
+                                    .pending_wanted_level
+                                    .map_or(p.wanted_level, |lvl| lvl.min(zone_max_wanted))
+                                    .min(zone_max_wanted);
+                                if committed == 0 {
+                                    continue;
+                                }
+                                let wanted = wanted.min(committed);
+                                if wanted == 0 {
+                                    continue;
+                                }
+                                if p.busted_at
+                                    .is_some_and(|t| now.saturating_duration_since(t) < BUSTED_COOLDOWN)
+                                {
+                                    continue;
+                                }
+                                let before_pending = p.wanted_level;
+                                let pre_bust = (committed != before_pending)
+                                    .then_some((committed, before_pending));
+                                p.busted_at = Some(now);
+                                p.wanted_level = 0;
+                                p.pending_wanted_level = None;
+                                p.wanted = None;
+                                (p.info.clone(), pre_bust, wanted, committed)
+                            };
+                            h.queue_arrest(arrest.0, arrest.1, pos, arrest.2, arrest.3);
+                            h.wanted_drain_if_pending()
+                        };
+                        if let Some(gate) = drain {
+                            drain_wanted_events(&shared, &gate);
+                        }
+                    }
+                    ClientMsg::PedKilled { model, weapon, pos, is_law } => {
+                        if model == 0 || !pos.iter().all(|v| v.is_finite() && v.abs() <= 100_000.0) {
+                            continue;
+                        }
+                        let drain = {
+                            let mut h = hub(&shared);
+                            let Some(zone) = h
+                                .peers
+                                .get(&id)
+                                .filter(|p| {
+                                    p.session == session
+                                        && p.mod_bits & crate::world::WANTED != 0
+                                })
+                                .map(|p| p.zone)
+                            else {
+                                continue;
+                            };
+                            if !h.wanted_enabled_in(zone) {
+                                continue;
+                            }
+                            let info = {
+                                let Some(p) = h.peers.get_mut(&id) else {
+                                    continue;
+                                };
+                                if !p.pos.is_some_and(|at| dist(at, pos) <= PED_KILLED_REACH) {
+                                    continue;
+                                }
+                                if !p.ped_killed_limit.take() {
+                                    continue;
+                                }
+                                p.info.clone()
+                            };
+                            h.queue_ped_killed(info, model, weapon, pos, is_law);
+                            h.wanted_drain_if_pending()
+                        };
+                        if let Some(gate) = drain {
+                            drain_wanted_events(&shared, &gate);
+                        }
+                    }
                     ClientMsg::Bye { code } => break goodbye(code),
-                    ClientMsg::Away => break "away for a moment".to_owned(),
-                    other => break format!("out of turn: {other:?}"),
+                    ClientMsg::Away => break ("lost", "away for a moment".to_owned()),
+                    other => break ("lost", format!("out of turn: {other:?}")),
                 },
-                Ok(None) => break "closed its stream".to_owned(),
+                Ok(None) => break ("lost", "closed its stream".to_owned()),
                 // Either reader may be the first to see the connection go: both say why the same way.
                 Err(e) => break match conn.close_reason() {
-                    Some(why) => lost(&why.to_string(), moved.map(|at| heard.saturating_duration_since(at))),
-                    None => e.to_string(),
+                    Some(why) => (cut(&why), lost(&why.to_string(), moved.map(|at| heard.saturating_duration_since(at)))),
+                    None => ("lost", e.to_string()),
                 },
             },
             datagram = conn.read_datagram() => { if datagram.is_ok() { heard = Instant::now(); } match datagram {
@@ -4522,13 +5296,20 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let others = hub(&shared).listeners(id, key, Instant::now());
                         if others.is_empty() { continue; }
                         let forms = voice_forms(frame);
-                        let packets = [VoiceForm::Legacy, VoiceForm::Dual, VoiceForm::Compact].map(|f|
-                            others.iter().any(|o| o.2 == f).then(|| bytes::Bytes::from(crate::proto::encode_voice(id, seq, forms[f as usize]))));
-                        for (c, outbox, form) in others {
-                            let Some(packet) = &packets[form as usize] else { continue };
+                        // Each form and effect is encoded once, for the first listener who needs it.
+                        let mut packets: Vec<((VoiceForm, Option<crate::proto::VoiceEffect>), bytes::Bytes)> = Vec::new();
+                        for (c, outbox, form, effect) in others {
+                            let packet = match packets.iter().find(|(k, _)| *k == (form, effect)) {
+                                Some((_, p)) => p.clone(),
+                                None => {
+                                    let p = bytes::Bytes::from(crate::proto::encode_voice_heard(id, seq, forms[form as usize], effect));
+                                    packets.push(((form, effect), p.clone()));
+                                    p
+                                }
+                            };
                             #[cfg(test)]
-                            crowd_meter::note(None,packet);
-                            outbox.direct(&c, Lane::Voice, packet.clone());
+                            crowd_meter::note(None,&packet);
+                            outbox.direct(&c, Lane::Voice, packet);
                         }
                     }
                 }
@@ -4803,7 +5584,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 },
                 Err(e) => break match last_words(&mut incoming).await {
                     Some(said) => said,
-                    None => lost(&e.to_string(), moved.map(|at| heard.saturating_duration_since(at))),
+                    None => (cut(&e), lost(&e.to_string(), moved.map(|at| heard.saturating_duration_since(at)))),
                 },
             } },
         }
@@ -4821,8 +5602,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+    let left = if left == "kicked" && hub(&shared).stopping { "stopped" } else { left };
     // Taken over by the same player's new connection: they are still in.
-    let old = if depart(&shared, &me, conn.stable_id(), &log) { "" } else { "old connection " };
+    let old = if depart(&shared, &me, conn.stable_id(), left, &log) { "" } else { "old connection " };
     log(format!("#{id} {} {old}out: {ended}", me.name));
     conn.close(0u32.into(), b"bye");
     Ok(())
@@ -4894,12 +5676,20 @@ fn empty_world_parts_go_only_with_an_empty_world() {
 }
 
 /// The optional features this server takes up with a game that offered
-/// `offered`. Without wanted levels it leaves out SHARED_WANTED: the game
-/// then keeps the police away, as on a server from before them. Without compact
-/// voice it leaves out COMPACT_VOICE: wideband games get each voice frame whole.
+/// `offered`. For legacy games without `WANTED` (Build 193), without wanted
+/// levels it leaves out `SHARED_WANTED`: the game then keeps the police away,
+/// as on a server from before them. Games that negotiate `WANTED` follow
+/// `World::wanted` dynamically, so `SHARED_WANTED` stays negotiated and works
+/// whenever wanted is enabled later or after moving out of a quiet start zone.
+/// Without compact voice it leaves out `COMPACT_VOICE`: wideband games get each
+/// voice frame whole.
 fn welcome_bits(offered: Option<u32>, wanted: bool, compact_voice: bool) -> Option<u32> {
     let bits = crate::world::accepted(offered)?;
-    let bits = if wanted { bits } else { bits & !crate::world::SHARED_WANTED };
+    let bits = if wanted || bits & crate::world::WANTED != 0 {
+        bits
+    } else {
+        bits & !crate::world::SHARED_WANTED
+    };
     let bits = if compact_voice { bits } else { bits & !crate::world::COMPACT_VOICE };
     (bits != 0).then_some(bits)
 }
@@ -4928,9 +5718,9 @@ fn take_if_current<T>(peers: &mut BTreeMap<u32,T>, id: u32, current: impl FnOnce
 
 /// Takes a player out, with what was theirs: false if `connection` is not
 /// theirs any more.
-fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> bool {
+fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, reason: &'static str, log: &Log) -> bool {
     let id = me.id;
-    let (handed, removed, scripts) = {
+    let (handed, removed, scripts, drain) = {
         let mut h = hub(shared);
         if h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection) {
             h.end_gesture(id);
@@ -4947,10 +5737,14 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
         for &object in &removed { h.tell_zone(zone, 0, &ServerMsg::Removed { object }); }
         let scripts = if peer.announced { h.scripts.clone() } else { None };
-        (handed, removed, scripts)
+        let drain = h.wanted_drain_if_pending();
+        (handed, removed, scripts, drain)
     };
     // External callbacks and logs must not run with the hub locked.
-    if let Some(s) = scripts { s.left(me); }
+    if let Some(gate) = drain {
+        drain_wanted_events(shared, &gate);
+    }
+    if let Some(s) = scripts { s.left(me, reason); }
     for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
     for oid in removed { log(format!("object {oid} removed (no one left)")); }
     true
@@ -4958,11 +5752,41 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 
 #[test]
 fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
-    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, RADIO_VOICE, SHARED_WANTED, SHOVE, offer};
+    use crate::world::{
+        CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, COMPACT_VOICE, EMPTY_WORLD, LARGE_LOOKS,
+        PHONE_HELD, RADIO_VOICE, SHARED_WANTED, SHOVE, STATION_AUDIO, STREAM_FILES, WANTED, offer,
+    };
     let all = offer();
+    let legacy = all.map(|b| b & !WANTED);
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::GRAPPLE_RENEW | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
+    // Clients offering WANTED follow World::wanted dynamically, so SHARED_WANTED stays negotiated.
+    assert_eq!(welcome_bits(all, false, true), all);
+    // Legacy Build 193 clients without WANTED still have SHARED_WANTED stripped when wanted is off.
+    assert_eq!(
+        welcome_bits(legacy, false, true),
+        Some(
+            SHOVE
+                | COMPACT_POSE
+                | COMPACT_STATE
+                | CAR_LOOKS
+                | LARGE_LOOKS
+                | COMPACT_VOICE
+                | RADIO_VOICE
+                | crate::world::RADIO2_VOICE
+                | EMPTY_WORLD
+                | STREAM_FILES
+                | STATION_AUDIO
+                | PHONE_HELD
+                | crate::world::LOCAL_POPULATION
+                | crate::world::GRAPPLE
+                | crate::world::GRAPPLE_RENEW
+                | crate::world::STREAM_SOUNDS
+                | crate::world::GESTURES
+                | crate::world::GESTURE_READY
+                | crate::world::VOICE_EFFECTS
+        )
+    );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);
@@ -4971,11 +5795,16 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
 
 #[test]
 fn a_server_without_compact_voice_leaves_it_out() {
-    use crate::world::{COMPACT_VOICE, SHARED_WANTED, offer};
+    use crate::world::{COMPACT_VOICE, SHARED_WANTED, WANTED, offer};
     let all = offer();
+    let legacy = all.map(|b| b & !WANTED);
     assert_ne!(welcome_bits(all, true, true).unwrap() & COMPACT_VOICE, 0);
     assert_eq!(welcome_bits(all, true, false), all.map(|b| b & !COMPACT_VOICE), "only that bit");
-    assert_eq!(welcome_bits(all, false, false), all.map(|b| b & !COMPACT_VOICE & !SHARED_WANTED));
+    assert_eq!(welcome_bits(all, false, false), all.map(|b| b & !COMPACT_VOICE));
+    assert_eq!(
+        welcome_bits(legacy, false, false),
+        legacy.map(|b| b & !COMPACT_VOICE & !SHARED_WANTED)
+    );
     assert_eq!(welcome_bits(Some(COMPACT_VOICE), true, false), None, "nothing left: as an old server");
     assert!(ServerOptions::default().compact_voice, "on by default");
 }
@@ -5111,14 +5940,15 @@ mod last_words_tests {
                 tx.try_send(s).unwrap();
             }
             drop(tx);
-            rt.block_on(last_words(&mut rx))
+            rt.block_on(last_words(&mut rx)).map(|(reason, words)| format!("{reason}: {words}"))
         };
         let gone = || Err(Error::Io("connection lost".into()));
         let ping = || Ok(Some(ClientMsg::Ping { to: 1, nonce: 2 }));
-        assert_eq!(after(vec![ping(), Ok(Some(ClientMsg::Bye { code: Some(0) })), Ok(None)]).as_deref(), Some("closed the game"));
-        assert_eq!(after(vec![Ok(Some(ClientMsg::Bye { code: None })), gone()]).as_deref(), Some("said bye"));
+        assert_eq!(after(vec![ping(), Ok(Some(ClientMsg::Bye { code: Some(0) })), Ok(None)]).as_deref(), Some("quit: closed the game"));
+        assert_eq!(after(vec![Ok(Some(ClientMsg::Bye { code: None })), gone()]).as_deref(), Some("quit: said bye"));
+        assert_eq!(after(vec![Ok(Some(ClientMsg::Bye { code: Some(0xC000_0005) })), gone()]).as_deref(), Some("crashed: the game crashed (c0000005)"));
         // Keeps their place, as when it is read in time.
-        assert_eq!(after(vec![Ok(Some(ClientMsg::Away)), gone()]).as_deref(), Some("away for a moment"));
+        assert_eq!(after(vec![Ok(Some(ClientMsg::Away)), gone()]).as_deref(), Some("lost: away for a moment"));
         // Gone without a word.
         assert_eq!(after(vec![ping(), gone()]), None);
         assert_eq!(after(vec![Ok(None)]), None);
@@ -5290,5 +6120,591 @@ mod car_looks_tests {
         look.version = 3;
         assert_eq!(object.cache_looks(2, look.clone()), LooksCacheResult::Rejected);
         assert_eq!(object.cache_peer_looks(3, look, bits), LooksCacheResult::Updated);
+    }
+}
+
+#[cfg(test)]
+mod wanted_policy_tests {
+    use super::*;
+    use crate::{Client, Identity};
+
+    struct WantedRecorder {
+        handle: Handle,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl WantedRecorder {
+        fn new(handle: Handle) -> Arc<Self> {
+            Arc::new(Self {
+                handle,
+                events: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    impl Scripts for WantedRecorder {
+        fn joined(&self, _: &PlayerInfo) {}
+        fn left(&self, _: &PlayerInfo, _: &'static str) {}
+        fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+        fn command(&self, _: u32, line: String) {
+            self.events.lock().unwrap().push(format!("cmd {line}"));
+        }
+        fn wanted_changed(&self, player: &PlayerInfo, level: u8, previous: u8) {
+            // Re-entering Handle proves the hub lock was dropped before dispatch.
+            let _ = self.handle.wanted_level(player.id);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("wanted {} {level}<-{previous}", player.id));
+        }
+        fn busted(&self, player: &PlayerInfo, pos: [f32; 3], wanted: u8) {
+            let _ = self.handle.wanted_level(player.id);
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("busted {} {pos:?} {wanted}", player.id));
+        }
+    }
+
+    fn until(mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < end, "condition never met");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn id_of(c: &Client) -> u32 {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(id) = c.view().id {
+                return id;
+            }
+            assert!(Instant::now() < end, "client never joined");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_wanted(rec: &WantedRecorder, handle: &Handle, id: u32, level: u8, previous: u8) {
+        let expected = format!("wanted {id} {level}<-{previous}");
+        until(|| {
+            handle.wanted_level(id) == Some(level)
+                && rec.events.lock().unwrap().iter().any(|e| e == &expected)
+        });
+    }
+
+    fn set_pos(c: &Client, handle: &Handle, id: u32, pos: [f32; 3]) {
+        let mut seq = 1u32;
+        until(|| {
+            if handle.player(id).is_some_and(|(_, at)| at == Some(pos)) {
+                return true;
+            }
+            c.send_state(PlayerState {
+                seq,
+                pos,
+                ..PlayerState::default()
+            });
+            seq += 1;
+            false
+        });
+    }
+
+    #[test]
+    fn policy_changes_and_zone_moves_dispatch_wanted_changed_once() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let rec = WantedRecorder::new(handle.clone());
+        server.set_scripts(rec.clone());
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let (ia, ib) = (id_of(&a), id_of(&b));
+        until(|| handle.players().len() == 2);
+
+        let zero_limit = Limit {
+            burst: 0.0,
+            every: Duration::from_secs(60),
+        };
+
+        // 1. set_world lowering max_wanted dispatches once for capped peers, never for unchanged
+        //    peers, and clamps/clears any throttled pending_wanted_level consistently.
+        a.wanted_changed(5);
+        b.wanted_changed(2);
+        wait_wanted(&rec, &handle, ia, 5, 0);
+        wait_wanted(&rec, &handle, ib, 2, 0);
+        rec.take();
+
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(6);
+        }
+        handle.set_world(|w| w.max_wanted = Some(3));
+        assert_eq!(handle.wanted_level(ia), Some(3));
+        assert_eq!(handle.wanted_level(ib), Some(2));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 3<-5")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Client confirming the already-stored capped level must not emit a duplicate edge.
+        a.wanted_changed(3);
+        a.command("after_cap");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd after_cap"));
+        assert_eq!(rec.take(), vec!["cmd after_cap".to_owned()]);
+
+        // Lowering max_wanted again preserves a still-differing lower pending level while
+        // dispatching once for the committed drop.
+        b.wanted_changed(0);
+        wait_wanted(&rec, &handle, ib, 0, 2);
+        rec.take();
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(1);
+        }
+        handle.set_world(|w| w.max_wanted = Some(2));
+        assert_eq!(handle.wanted_level(ia), Some(2));
+        assert_eq!(handle.wanted_level(ib), Some(0));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, Some(1));
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 2<-3")]);
+
+        // 2. set_world disabling wanted clears stars + pending level and dispatches once per
+        //    active peer (never for peers already at 0).
+        handle.set_world(|w| w.wanted = Some(false));
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(handle.wanted_level(ib), Some(0));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-2")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        a.wanted_changed(0);
+        a.command("after_disable");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd after_disable"));
+        assert_eq!(rec.take(), vec!["cmd after_disable".to_owned()]);
+
+        // Re-enabling wanted never dispatches spurious edges.
+        handle.set_world(|w| {
+            w.wanted = Some(true);
+            w.max_wanted = Some(5);
+        });
+        assert!(rec.take().is_empty());
+
+        // 3. set_zone_wanted(zone, Some(false)) dispatches once for peers in that zone only.
+        assert!(handle.set_zone(ia, 7));
+        a.wanted_changed(4);
+        b.wanted_changed(4);
+        wait_wanted(&rec, &handle, ia, 4, 0);
+        wait_wanted(&rec, &handle, ib, 4, 0);
+        rec.take();
+
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(5);
+        }
+        handle.set_zone_wanted(7, Some(false));
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(handle.wanted_level(ib), Some(4));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-4")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Repeating or toggling while at 0 stars dispatches nothing.
+        handle.set_zone_wanted(7, Some(false));
+        handle.set_zone_wanted(7, Some(true));
+        handle.set_zone_wanted(7, Some(false));
+        handle.set_zone_wanted(7, None);
+        assert!(rec.take().is_empty());
+
+        // 4. set_zone_ambient(zone, false) clears stars in that quiet zone and dispatches once.
+        a.wanted_changed(3);
+        wait_wanted(&rec, &handle, ia, 3, 0);
+        rec.take();
+
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(4);
+        }
+        handle.set_zone_ambient(7, false);
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(handle.wanted_level(ib), Some(4));
+        assert_eq!(hub(&server.hub).peers[&ia].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-3")]);
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Repeating or toggling while at 0 stars dispatches nothing.
+        handle.set_zone_ambient(7, false);
+        handle.set_zone_ambient(7, true);
+        handle.set_zone_ambient(7, false);
+        assert!(rec.take().is_empty());
+
+        // 5. set_zone moving a wanted player into a quiet zone or a wanted-disabled zone
+        //    dispatches once (and never when moving with 0 stars).
+        assert_eq!(handle.wanted_level(ib), Some(4));
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ib).unwrap();
+            p.wanted_limit = Allowance::new(Some(zero_limit));
+            p.pending_wanted_level = Some(5);
+        }
+        assert!(handle.set_zone(ib, 7));
+        assert_eq!(handle.wanted_level(ib), Some(0));
+        assert_eq!(hub(&server.hub).peers[&ib].pending_wanted_level, None);
+        assert_eq!(rec.take(), vec![format!("wanted {ib} 0<-4")]);
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+
+        // Moving back and forth at 0 stars dispatches nothing.
+        assert!(handle.set_zone(ib, 0));
+        assert!(handle.set_zone(ib, 7));
+        assert!(rec.take().is_empty());
+
+        // Moving into a zone disabled via set_zone_wanted also dispatches once, and a
+        // subsequent client confirmation of 0 does not duplicate the edge.
+        handle.set_zone_wanted(8, Some(false));
+        assert!(handle.set_zone(ia, 0));
+        a.wanted_changed(3);
+        wait_wanted(&rec, &handle, ia, 3, 0);
+        rec.take();
+
+        assert!(handle.set_zone(ia, 8));
+        assert_eq!(handle.wanted_level(ia), Some(0));
+        assert_eq!(rec.take(), vec![format!("wanted {ia} 0<-3")]);
+
+        a.wanted_changed(0);
+        a.command("after_zone_move");
+        until(|| {
+            rec.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "cmd after_zone_move")
+        });
+        assert_eq!(rec.take(), vec!["cmd after_zone_move".to_owned()]);
+
+        drop((a, b, server));
+    }
+
+    #[test]
+    fn throttled_wanted_raise_before_busted_admits_arrest_in_order() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(4),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let rec = WantedRecorder::new(handle.clone());
+        server.set_scripts(rec.clone());
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let (ia, ib) = (id_of(&a), id_of(&b));
+        until(|| handle.players().len() == 2);
+
+        for (c, id) in [(&a, ia), (&b, ib)] {
+            set_pos(c, &handle, id, [10.0, 20.0, 30.0]);
+        }
+
+        let zero_limit = Limit {
+            burst: 0.0,
+            every: Duration::from_secs(60),
+        };
+
+        // Deterministic case: wanted_limit is exhausted while committed wanted_level == 0,
+        // so WantedChanged(5) is throttled into pending_wanted_level = Some(4).
+        hub(&server.hub).peers.get_mut(&ia).unwrap().wanted_limit =
+            Allowance::new(Some(zero_limit));
+
+        a.wanted_changed(5);
+        a.command("throttled");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd throttled"));
+        assert_eq!(rec.take(), vec!["cmd throttled".to_owned()]);
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ia];
+            assert_eq!(p.wanted_level, 0);
+            assert_eq!(p.pending_wanted_level, Some(4));
+        }
+
+        // Ordered Busted + trailing WantedChanged(0) must admit the arrest with the validated
+        // pending stars, dispatching wanted_changed(4<-0), busted(4), wanted_changed(0<-4) once.
+        a.busted([10.0, 20.0, 30.0], 5);
+        a.wanted_changed(0);
+        a.command("busted_done");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd busted_done"));
+        assert_eq!(
+            rec.take(),
+            vec![
+                format!("wanted {ia} 4<-0"),
+                format!("busted {ia} [10.0, 20.0, 30.0] 4"),
+                format!("wanted {ia} 0<-4"),
+                "cmd busted_done".to_owned(),
+            ],
+        );
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ia];
+            assert_eq!(p.wanted_level, 0);
+            assert_eq!(p.pending_wanted_level, None);
+        }
+
+        // Rejected Busted (out of reach) must not flush pending_wanted_level or bypass the limit.
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(zero_limit));
+        b.wanted_changed(3);
+        b.busted([200.0, 20.0, 30.0], 3);
+        b.command("out_of_reach");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd out_of_reach"));
+        assert_eq!(rec.take(), vec!["cmd out_of_reach".to_owned()]);
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ib];
+            assert_eq!(p.wanted_level, 0);
+            assert_eq!(p.pending_wanted_level, Some(3));
+        }
+
+        // Commit 3 stars on b, then throttle a drop to 0: Busted arriving after WantedChanged(0)
+        // must be rejected because the validated pending state is 0.
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(WANTED_LIMIT));
+        b.wanted_changed(3);
+        b.command("committed_3");
+        wait_wanted(&rec, &handle, ib, 3, 0);
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd committed_3"));
+        rec.take();
+
+        hub(&server.hub).peers.get_mut(&ib).unwrap().wanted_limit =
+            Allowance::new(Some(zero_limit));
+        b.wanted_changed(0);
+        b.busted([10.0, 20.0, 30.0], 3);
+        b.command("after_pending_zero");
+        until(|| {
+            rec.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "cmd after_pending_zero")
+        });
+        assert_eq!(rec.take(), vec!["cmd after_pending_zero".to_owned()]);
+        {
+            let h = hub(&server.hub);
+            let p = &h.peers[&ib];
+            assert_eq!(p.wanted_level, 3);
+            assert_eq!(p.pending_wanted_level, Some(0));
+        }
+
+        // Real unmocked WANTED_LIMIT burst exhaustion ending at 0 stars followed immediately by
+        // WantedChanged(3), Busted, and WantedChanged(0) on the same ordered stream.
+        let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+        let ic = id_of(&c);
+        set_pos(&c, &handle, ic, [10.0, 20.0, 30.0]);
+        rec.take();
+
+        for i in 0..10 {
+            c.wanted_changed(if i % 2 == 0 { 1 } else { 0 });
+        }
+        c.wanted_changed(3);
+        c.busted([10.0, 20.0, 30.0], 3);
+        c.wanted_changed(0);
+        c.command("burst_done");
+        until(|| rec.events.lock().unwrap().iter().any(|e| e == "cmd burst_done"));
+        let seen = rec.take();
+        assert_eq!(
+            &seen[seen.len().saturating_sub(4)..],
+            [
+                format!("wanted {ic} 3<-0"),
+                format!("busted {ic} [10.0, 20.0, 30.0] 3"),
+                format!("wanted {ic} 0<-3"),
+                "cmd burst_done".to_owned(),
+            ]
+            .as_slice(),
+            "unexpected burst event log: {seen:?}",
+        );
+        assert_eq!(handle.wanted_level(ic), Some(0));
+
+        drop((a, b, c, server));
+    }
+
+    #[test]
+    fn wanted_events_publish_in_commit_order_across_concurrent_writers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let rec = WantedRecorder::new(handle.clone());
+        server.set_scripts(rec.clone());
+        let addr = server.addr.to_string();
+
+        let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        fn until(cond: impl Fn() -> bool) {
+            let by = Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(Instant::now() < by, "timed out waiting for server state");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        until(|| a.with_view(|v| v.id).is_some());
+        let ia = a.with_view(|v| v.id).unwrap();
+        until(|| handle.wanted_level(ia) == Some(0));
+
+        // 1. Preemption right after hub unlock: Thread A commits 0->4 and unlocks
+        // before draining; Thread B calls set_world(wanted=false) committing 4->0
+        // and drains first. Publication order must still match commit order (4<-0, 0<-4).
+        let delayed_gate = {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_level = 4;
+            let info = p.info.clone();
+            h.queue_wanted_changed(info, 4, 0);
+            h.wanted_drain_if_pending().unwrap()
+        };
+        handle.set_world(|w| w.wanted = Some(false));
+        drain_wanted_events(&server.hub, &delayed_gate);
+        assert_eq!(
+            rec.take(),
+            vec![format!("wanted {ia} 4<-0"), format!("wanted {ia} 0<-4")],
+        );
+        assert_eq!(handle.wanted_level(ia), Some(0));
+
+        // Re-enable wanted for the next two checks.
+        handle.set_world(|w| w.wanted = Some(true));
+
+        // 2. Concurrent drain serialization without holding hub lock during Scripts:
+        // Thread 1 pauses inside Scripts::wanted_changed(4<-0); Thread 2 acquires hub,
+        // commits 4->0 via set_world, and waits for Thread 1's drain to finish.
+        struct BlockingScripts {
+            events: Mutex<Vec<String>>,
+            entered: std::sync::mpsc::SyncSender<()>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            reentrant: Option<(Handle, u32)>,
+        }
+        impl Scripts for BlockingScripts {
+            fn joined(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo, _: &'static str) {}
+            fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+            fn command(&self, _: u32, _: String) {}
+            fn wanted_changed(&self, player: &PlayerInfo, level: u8, previous: u8) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("wanted {} {level}<-{previous}", player.id));
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = self.entered.send(());
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                if let Some((ref h, zone)) = self.reentrant
+                    && level == 3
+                {
+                    h.set_zone_wanted(zone, Some(false));
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let blocking = Arc::new(BlockingScripts {
+            events: Mutex::default(),
+            entered: entered_tx,
+            release: Mutex::new(Some(release_rx)),
+            reentrant: None,
+        });
+        server.set_scripts(blocking.clone());
+
+        let shared_t1 = server.hub.clone();
+        let t1 = std::thread::spawn(move || {
+            let gate = {
+                let mut h = hub(&shared_t1);
+                let p = h.peers.get_mut(&ia).unwrap();
+                p.wanted_level = 4;
+                let info = p.info.clone();
+                h.queue_wanted_changed(info, 4, 0);
+                h.wanted_drain_if_pending().unwrap()
+            };
+            drain_wanted_events(&shared_t1, &gate);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t1 entered first wanted_changed");
+
+        let handle_t2 = handle.clone();
+        let t2 = std::thread::spawn(move || {
+            handle_t2.set_world(|w| w.wanted = Some(false));
+        });
+        // Wait until Thread 2 commits wanted_level = 0 under hub (proving hub is
+        // unlocked while Thread 1 is inside Scripts::wanted_changed).
+        until(|| handle.wanted_level(ia) == Some(0));
+        release_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(
+            *blocking.events.lock().unwrap(),
+            vec![format!("wanted {ia} 4<-0"), format!("wanted {ia} 0<-4")],
+        );
+
+        // 3. Re-entrant Scripts callback invoking Handle::set_zone_wanted on the
+        // same thread must not deadlock and still publishes in commit order.
+        handle.set_world(|w| w.wanted = Some(true));
+        assert!(handle.set_zone(ia, 9));
+        let (dummy_tx, _) = std::sync::mpsc::sync_channel(1);
+        let reentrant = Arc::new(BlockingScripts {
+            events: Mutex::default(),
+            entered: dummy_tx,
+            release: Mutex::new(None),
+            reentrant: Some((handle.clone(), 9)),
+        });
+        server.set_scripts(reentrant.clone());
+        let gate = {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ia).unwrap();
+            p.wanted_level = 3;
+            let info = p.info.clone();
+            h.queue_wanted_changed(info, 3, 0);
+            h.wanted_drain_if_pending().unwrap()
+        };
+        drain_wanted_events(&server.hub, &gate);
+        assert_eq!(
+            *reentrant.events.lock().unwrap(),
+            vec![format!("wanted {ia} 3<-0"), format!("wanted {ia} 0<-3")],
+        );
+        assert_eq!(handle.wanted_level(ia), Some(0));
+
+        drop((a, server));
     }
 }

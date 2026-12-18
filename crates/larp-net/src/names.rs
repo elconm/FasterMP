@@ -15,6 +15,11 @@
 //! standing alone, and words that are also names (`Dick`) only with another
 //! that makes them crude. Nothing like this catches everything; it keeps
 //! the obvious out.
+//!
+//! Chat lines are read the same way, a word at a time ([`masked`]), for
+//! players who would rather not see swearing.
+
+use std::borrow::Cow;
 
 /// Why a server refuses such a name. It starts as other refusals of a
 /// name do, so a player's game asks for another.
@@ -173,7 +178,7 @@ pub fn offensive(name: &str) -> bool {
         return true;
     }
     words.windows(2).any(|pair| {
-        across(&pair[0], &pair[1])
+        across(&pair[0], &pair[1], |_| true)
             || swaps(&pair[0], &pair[1])
                 .into_iter()
                 .any(|(a, b)| whole(&a) || whole(&b))
@@ -309,21 +314,173 @@ fn whole(word: &str) -> bool {
     })
 }
 
-/// Whether a word of [`JOINED`] starts in `a` and runs on into `b`.
-fn across(a: &str, b: &str) -> bool {
+/// Whether a word of [`JOINED`], of those that `count`, starts in `a` and
+/// runs on into `b`.
+fn across(a: &str, b: &str, count: fn(&str) -> bool) -> bool {
     [(a.to_owned(), b.to_owned()), (once(a), once(b))]
         .iter()
         .any(|(a, b)| {
             let joined = format!("{a}{b}");
-            JOINED.iter().any(|bad| {
+            JOINED.iter().filter(|bad| count(bad)).any(|bad| {
                 bad.len() > a.len() && bad.starts_with(a.as_str()) && joined.starts_with(bad)
             })
         })
 }
 
+/// A chat line with its swearing starred out but for the first letter
+/// (`f***`), and slurs and hate starred out whole. As it is if it has
+/// none.
+///
+/// Each word of the line is read as [`offensive`] reads a name. Words are
+/// not swapped round (`Shy Fit`): a line has far more pairs of words than
+/// a name, and most would be harmless. They are only joined where a word
+/// runs on into the next (`blow job`), or the letters stand alone
+/// (`f u c k`).
+pub fn masked(line: &str) -> Cow<'_, str> {
+    // The line's words as typed: runs of anything but spaces.
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (at, c) in line.char_indices().chain([(line.len(), ' ')]) {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(at),
+            (true, Some(from)) => {
+                spans.push((from, at));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let read: Vec<Vec<String>> = spans.iter().map(|&(a, b)| words(&line[a..b])).collect();
+    let bad = |w: &str, count: fn(&str) -> bool| inside(w, count) || alone(w, count);
+    // Per word: none, or whether it is starred out whole.
+    let mut marks: Vec<Option<bool>> = vec![None; spans.len()];
+    let mark = |marks: &mut Vec<Option<bool>>, i: usize, whole: bool| {
+        marks[i] = Some(marks[i].unwrap_or(false) || whole);
+    };
+    for (i, words) in read.iter().enumerate() {
+        if words.iter().any(|w| bad(w, refused)) {
+            mark(&mut marks, i, true);
+        } else if words.iter().any(|w| bad(w, |_| true)) {
+            mark(&mut marks, i, false);
+        }
+    }
+    for i in 1..spans.len() {
+        let (Some(a), Some(b)) = (read[i - 1].last(), read[i].first()) else {
+            continue;
+        };
+        if across(a, b, |_| true) {
+            let whole = across(a, b, refused);
+            mark(&mut marks, i - 1, whole);
+            mark(&mut marks, i, whole);
+        }
+    }
+    // Letters typed one at a time: the first kept, as in a word.
+    let single = |i: usize| matches!(read[i].as_slice(), [w] if w.len() == 1);
+    let mut i = 0;
+    while i < spans.len() {
+        let run = (i..spans.len()).take_while(|&j| single(j)).count();
+        if run >= 3 {
+            let joined: String = read[i..i + run].iter().map(|w| w[0].as_str()).collect();
+            if bad(&joined, |_| true) {
+                mark(&mut marks, i, bad(&joined, refused));
+                (i + 1..i + run).for_each(|j| mark(&mut marks, j, true));
+            }
+        }
+        i += run.max(1);
+    }
+    if marks.iter().all(Option::is_none) {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut last = 0;
+    for (&(a, b), mark) in spans.iter().zip(&marks) {
+        out.push_str(&line[last..a]);
+        match mark {
+            Some(whole) => out.push_str(&starred(&line[a..b], *whole)),
+            None => out.push_str(&line[a..b]),
+        }
+        last = b;
+    }
+    out.push_str(&line[last..]);
+    Cow::Owned(out)
+}
+
+/// A word starred out from its first letter or digit to its last, keeping
+/// the first unless `whole`. What is round it (`"`, `!!`) stays.
+fn starred(word: &str, whole: bool) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let Some(first) = chars.iter().position(|c| c.is_alphanumeric()) else {
+        return word.to_owned();
+    };
+    let last = chars
+        .iter()
+        .rposition(|c| c.is_alphanumeric())
+        .unwrap_or(first);
+    let keep = |i: usize| i < first || i > last || (i == first && !whole);
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if keep(i) { *c } else { '*' })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swearing_in_chat_is_starred_out() {
+        for (line, shown) in [
+            ("what the fuck", "what the f***"),
+            ("FUCK!!!", "F***!!!"),
+            ("you are 5h1t", "you are 5***"),
+            ("fuuuuck off", "f****** off"),
+            ("Shit's broken", "S***** broken"),
+            ("f_u_c_k this", "f****** this"),
+            ("f u c k you", "f * * * you"),
+            ("nice blow job", "nice b*** j**"),
+            ("bad ass car", "bad a** car"),
+            ("\"bitch\", he said", "\"b****\", he said"),
+            ("  two  spaces  shit  ", "  two  spaces  s***  "),
+            ("fuck 😀 ok", "f*** 😀 ok"),
+        ] {
+            assert_eq!(masked(line), shown, "{line}");
+        }
+    }
+
+    #[test]
+    fn slurs_in_chat_are_starred_out_whole() {
+        for (line, shown) in [
+            ("you n1gg3r", "you ******"),
+            ("sieg heil", "**** ****"),
+            ("Hitler99 was here", "******** was here"),
+        ] {
+            assert_eq!(masked(line), shown, "{line}");
+        }
+    }
+
+    #[test]
+    fn ordinary_chat_is_left_alone() {
+        for line in [
+            "",
+            "hi all, anyone up for a race?",
+            "Scunthorpe is lovely in spring",
+            "the assassin had a classic peacock",
+            "my therapist likes shiitake",
+            "a b c d e",
+            "I was shy, fit and happy",
+            "Push it to the limit",
+            "Dick Tracy is on at 8",
+            "torpedo the pedestrian crossing",
+            "Cocktail at the Titan bar, Sussex",
+        ] {
+            assert!(
+                matches!(masked(line), Cow::Borrowed(_)),
+                "{line}: {}",
+                masked(line)
+            );
+        }
+    }
 
     #[test]
     fn plain_and_disguised_words_are_caught() {

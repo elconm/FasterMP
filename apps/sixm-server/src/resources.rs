@@ -49,7 +49,7 @@
 //!   resource, usage, details}`), for suggestions and `/help <command>`;
 //! - `execute(line)`: runs a command as the console;
 //! - `emit(name, ...)` reaches every resource (after the running handler);
-//! - events `player_joined(player)`, `player_left(player)`,
+//! - events `player_joined(player)`, `player_left(player, reason)`,
 //!   `player_died(player, death)`, `player_respawned(player)`,
 //!   `resource_started(name)`, and `impact(from, impact)` when a player hits,
 //!   shoots or shoves someone else's entity (returning `false` cancels it),
@@ -306,9 +306,41 @@ fn log_event_name(name: &str) -> String {
 /// What reaches the scripts' thread.
 enum In {
     Joined(PlayerInfo),
-    Left(PlayerInfo),
+    Left(PlayerInfo, &'static str),
     Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
     Respawned(PlayerInfo),
+    WantedChanged {
+        player: PlayerInfo,
+        level: u8,
+        previous: u8,
+        _queued: PlayerQueuePermit,
+    },
+    /// Bounded O(1)-per-player coalesced wanted reconciliation queued when
+    /// `player_queue` is full so committed wanted edges are never lost.
+    WantedReconcile(Arc<Mutex<Option<CoalescedWanted>>>),
+    /// Atomic accepted arrest batch (`pre_bust` + `player_busted` + clear to 0).
+    Arrest {
+        player: PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+        _queued: Option<PlayerQueuePermit>,
+    },
+    Busted {
+        player: PlayerInfo,
+        pos: [f32; 3],
+        wanted: u8,
+        _queued: Option<PlayerQueuePermit>,
+    },
+    PedKilled {
+        player: PlayerInfo,
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+        _queued: PlayerQueuePermit,
+    },
     Event {
         from: u32,
         name: String,
@@ -335,11 +367,21 @@ enum In {
     },
 }
 
+struct CoalescedWanted {
+    player: PlayerInfo,
+    previous: u8,
+    level: u8,
+}
+
 /// The server's side of [`Scripts`]: hands everything to the scripts'
 /// thread.
 struct ToThread {
     tx: mpsc::Sender<In>,
     player_queue: Arc<PlayerQueueBudget>,
+    /// One active tail reconciliation slot per player when `wanted_changed`
+    /// hits the player queue budget, keeping memory O(1) per player while
+    /// reconciling final committed wanted state in FIFO channel order.
+    pending_wanted: Mutex<BTreeMap<u32, Arc<Mutex<Option<CoalescedWanted>>>>>,
 }
 
 impl Scripts for ToThread {
@@ -347,15 +389,114 @@ impl Scripts for ToThread {
         if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
         let _ = self.tx.send(In::Joined(player.clone()));
     }
-    fn left(&self, player: &PlayerInfo) {
+    fn left(&self, player: &PlayerInfo, reason: &'static str) {
         self.player_queue.charges().guests.remove(&player.id);
-        let _ = self.tx.send(In::Left(player.clone()));
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&player.id);
+        let _ = self.tx.send(In::Left(player.clone(), reason));
     }
     fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
         let _ = self.tx.send(In::Died { player: player.clone(), killer, weapon });
     }
     fn respawned(&self, player: &PlayerInfo) {
         let _ = self.tx.send(In::Respawned(player.clone()));
+    }
+    fn wanted_changed(&self, player: &PlayerInfo, level: u8, previous: u8) {
+        if let Some(queued) = self
+            .player_queue
+            .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES)
+        {
+            // Seal any prior coalesced slot before sending so it stays strictly
+            // ahead of this admitted edge in channel order.
+            let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&player.id);
+            let _ = self.tx.send(In::WantedChanged {
+                player: player.clone(),
+                level,
+                previous,
+                _queued: queued,
+            });
+            return;
+        }
+        // Budget full: coalesce into at most one tail reconciliation slot per
+        // player so queue memory stays bounded while final state never drifts.
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = pending.get(&player.id) {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(coalesced) = guard.as_mut() {
+                coalesced.player = player.clone();
+                coalesced.level = level;
+                return;
+            }
+        }
+        let slot = Arc::new(Mutex::new(Some(CoalescedWanted {
+            player: player.clone(),
+            previous,
+            level,
+        })));
+        pending.insert(player.id, slot.clone());
+        let _ = self.tx.send(In::WantedReconcile(slot));
+    }
+    fn arrest(
+        &self,
+        player: &PlayerInfo,
+        pre_bust: Option<(u8, u8)>,
+        pos: [f32; 3],
+        wanted: u8,
+        previous: u8,
+    ) {
+        // Charge the player budget when room exists, but keep the entire
+        // accepted arrest batch together (never drop or split it; larp-net
+        // already bounds accepted arrests via BUSTED_COOLDOWN).
+        let queued = self
+            .player_queue
+            .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES);
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&player.id);
+        let _ = self.tx.send(In::Arrest {
+            player: player.clone(),
+            pre_bust,
+            pos,
+            wanted,
+            previous,
+            _queued: queued,
+        });
+    }
+    fn busted(&self, player: &PlayerInfo, pos: [f32; 3], wanted: u8) {
+        let queued = self
+            .player_queue
+            .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES);
+        let mut pending = self.pending_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(&player.id);
+        let _ = self.tx.send(In::Busted {
+            player: player.clone(),
+            pos,
+            wanted,
+            _queued: queued,
+        });
+    }
+    fn ped_killed(
+        &self,
+        player: &PlayerInfo,
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    ) {
+        let Some(queued) = self
+            .player_queue
+            .reserve(player.id, PLAYER_QUEUE_ITEM_BYTES)
+        else {
+            return;
+        };
+        let _ = self.tx.send(In::PedKilled {
+            player: player.clone(),
+            model,
+            weapon,
+            pos,
+            is_law,
+            _queued: queued,
+        });
     }
     fn event(&self, from: u32, name: String, args: Vec<Json>) {
         let Some(queued) = self.player_queue.reserve(from, event_queue_bytes(&name, &args)) else {
@@ -426,6 +567,7 @@ impl Resources {
         server.set_scripts(Arc::new(ToThread {
             tx: tx.clone(),
             player_queue,
+            pending_wanted: Mutex::default(),
         }));
         let handle = server.handle();
         std::thread::Builder::new()
@@ -940,9 +1082,9 @@ impl Host {
                 }
                 self.db.settle(done);
             }
-            In::Left(p) => {
+            In::Left(p, reason) => {
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
-                self.fire_all("player_left", &[player]);
+                self.fire_all("player_left", &[player, Json::from(reason)]);
                 let _ = self.unknown_events.remove(&p.id);
                 self.send_player_data();
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
@@ -960,6 +1102,106 @@ impl Host {
             In::Respawned(player) => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
                 self.fire_all("player_respawned", &[p]);
+            }
+            In::WantedChanged {
+                player,
+                level,
+                previous,
+                ..
+            } => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                self.fire_all(
+                    "wanted_changed",
+                    &[p, serde_json::json!({"level": level, "previous": previous})],
+                );
+            }
+            In::WantedReconcile(slot) => {
+                // Take and drop the slot guard before running script handlers:
+                // a `wanted_changed` callback can change wanted policy while
+                // the player's queue is still full and re-enter `ToThread`.
+                let coalesced = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(coalesced) = coalesced
+                    && coalesced.level != coalesced.previous
+                {
+                    let p = player_json(
+                        &coalesced.player,
+                        None,
+                        self.handle.zone(coalesced.player.id),
+                        None,
+                        None,
+                    );
+                    self.fire_all(
+                        "wanted_changed",
+                        &[
+                            p,
+                            serde_json::json!({
+                                "level": coalesced.level,
+                                "previous": coalesced.previous,
+                            }),
+                        ],
+                    );
+                }
+            }
+            In::Arrest {
+                player,
+                pre_bust,
+                pos,
+                wanted,
+                previous,
+                ..
+            } => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                if let Some((level, before)) = pre_bust {
+                    self.fire_all(
+                        "wanted_changed",
+                        &[
+                            p.clone(),
+                            serde_json::json!({"level": level, "previous": before}),
+                        ],
+                    );
+                }
+                let info =
+                    serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "wanted": wanted});
+                self.fire_all("player_busted", &[p.clone(), info]);
+                self.fire_all(
+                    "wanted_changed",
+                    &[p, serde_json::json!({"level": 0, "previous": previous})],
+                );
+            }
+            In::Busted {
+                player,
+                pos,
+                wanted,
+                ..
+            } => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                let info =
+                    serde_json::json!({"x": pos[0], "y": pos[1], "z": pos[2], "wanted": wanted});
+                self.fire_all("player_busted", &[p, info]);
+            }
+            In::PedKilled {
+                player,
+                model,
+                weapon,
+                pos,
+                is_law,
+                ..
+            } => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                self.fire_all(
+                    "ped_killed",
+                    &[
+                        p,
+                        serde_json::json!({
+                            "model": format!("{model:016x}"),
+                            "weapon": weapon,
+                            "x": pos[0],
+                            "y": pos[1],
+                            "z": pos[2],
+                            "is_law": is_law,
+                        }),
+                    ],
+                );
             }
             In::Event { from, name, args, .. } => {
                 // Dropped before any resource hears it; not a kick.
@@ -1591,6 +1833,15 @@ impl Host {
         vm.function("", "set_join_zone", move |_, (zone, own): (u32, Option<bool>)| Ok(h.set_join_zone(&holder, zone, own.unwrap_or(false))))?;
         let h = self.handle.clone();
         vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
+        let h = self.handle.clone();
+        vm.function(
+            "",
+            "set_zone_wanted",
+            move |_, (zone, on): (u32, Option<bool>)| {
+                h.set_zone_wanted(zone, on);
+                Ok(())
+            },
+        )?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
         let h = self.handle.clone();
@@ -1625,6 +1876,9 @@ impl Host {
                 "traffic": w.traffic.map_or(1.0, |v| v.value()),
                 "people": w.people.map_or(1.0, |v| v.value()),
                 "nameplates": w.nameplates != Some(false),
+                "wanted": w.effective_wanted(),
+                "wanted_ai": w.effective_wanted(),
+                "max_wanted": w.max_wanted.unwrap_or(larp_net::MAX_WANTED_LEVEL).min(larp_net::MAX_WANTED_LEVEL),
                 "cops": w.cops != Some(false),
             }))
         })?;
@@ -1668,6 +1922,38 @@ impl Host {
                 Err(e) => (false, Some(e)),
             })
         })?;
+        let h = self.handle.clone();
+        vm.function("world", "set_wanted_ai", move |_, on: bool| {
+            h.set_world(|w| {
+                w.wanted = Some(on);
+                if on && w.max_wanted.is_none() {
+                    w.max_wanted = Some(larp_net::MAX_WANTED_LEVEL);
+                }
+            });
+            Ok(true)
+        })?;
+        let h = self.handle.clone();
+        vm.function("world", "set_max_wanted", move |_, level: Value| {
+            let Some(n) = parse_wanted_level(&level) else {
+                return Ok((false, Some("expected a whole number from 0 to 6")));
+            };
+            h.set_world(|w| w.max_wanted = Some(n));
+            Ok((true, None))
+        })?;
+        let h = self.handle.clone();
+        vm.function("wanted", "get", move |_, id: u32| Ok(h.wanted_level(id)))?;
+        let h = self.handle.clone();
+        vm.function("wanted", "set", move |_, (id, level): (u32, Value)| {
+            let Some(n) = parse_wanted_level(&level) else {
+                return Err(mlua::Error::runtime(format!(
+                    "wanted level must be between 0 and {}",
+                    larp_net::MAX_WANTED_LEVEL,
+                )));
+            };
+            Ok(h.set_wanted(id, n))
+        })?;
+        let h = self.handle.clone();
+        vm.function("wanted", "clear", move |_, id: u32| Ok(h.clear_wanted(id)))?;
         let commands = self.commands.clone();
         vm.function("", "commands", move |lua: &Lua, ()| {
             let list: Vec<Json> = commands
@@ -1796,6 +2082,17 @@ fn set_density(
     (true, None)
 }
 
+/// Parses a Luau value as a whole wanted level from `0` to [`larp_net::MAX_WANTED_LEVEL`].
+fn parse_wanted_level(value: &Value) -> Option<u8> {
+    let n = match *value {
+        Value::Integer(i) => i as f64,
+        Value::Number(x) if x.is_finite() => x,
+        _ => return None,
+    };
+    (n.fract() == 0.0 && (0.0..=f64::from(larp_net::MAX_WANTED_LEVEL)).contains(&n))
+        .then_some(n as u8)
+}
+
 /// What a resource keeps between runs: `store.get(key)` and
 /// `store.set(key, value)` (nil removes), in `store.json` in its folder.
 fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
@@ -1890,4 +2187,550 @@ pub(crate) fn database_fixture(dir: &Path) -> Result<Vec<String>, String> {
     let (manifest, fx) = fivem::load(dir, "fxmanifest.lua")?;
     assert!(fx.notes.is_empty(), "{:?}", fx.notes);
     Ok(manifest.server_scripts)
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::*;
+    use larp_net::server::{ServerOptions, start};
+    use larp_net::{Client, Identity};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_resource(tag: &str, script: &str) -> TempDir {
+        let root = std::env::temp_dir().join(format!("sixm-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("resources").join("police");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "server_scripts = [\"server.luau\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("server.luau"), script).unwrap();
+        TempDir(root)
+    }
+
+    #[test]
+    fn wanted_script_apis_control_world_zones_and_players() {
+        let script = r#"
+register_command("check_world", function()
+    local w = world.get()
+    assert(w.wanted == true and w.wanted_ai == true, "default wanted")
+    assert(w.max_wanted == 6, "default max_wanted")
+
+    assert(world.set_wanted_ai(false) == true)
+    w = world.get()
+    assert(w.wanted == false and w.wanted_ai == false, "disabled wanted")
+    assert(w.max_wanted == 6, "default max_wanted preserved")
+
+    assert(world.set_wanted_ai(true) == true)
+    w = world.get()
+    assert(w.wanted == true and w.wanted_ai == true, "re-enabled wanted")
+    assert(w.max_wanted == 6, "default max_wanted preserved")
+
+    local ok, err = world.set_max_wanted(3)
+    assert(ok == true and err == nil, "set_max_wanted(3)")
+    assert(world.get().max_wanted == 3, "updated max_wanted")
+
+    ok, err = world.set_max_wanted(0)
+    assert(ok == true and err == nil, "set_max_wanted(0)")
+    assert(world.get().max_wanted == 0)
+
+    ok, err = world.set_max_wanted(6)
+    assert(ok == true and err == nil, "set_max_wanted(6)")
+    assert(world.get().max_wanted == 6)
+
+    for _, bad in ipairs({ -1, 7, 2.5, 0/0, math.huge, "3", true }) do
+        ok, err = world.set_max_wanted(bad)
+        assert(ok == false and err == "expected a whole number from 0 to 6", "reject " .. tostring(bad))
+    end
+    ok, err = world.set_max_wanted(nil)
+    assert(ok == false and err == "expected a whole number from 0 to 6", "reject nil")
+    assert(world.get().max_wanted == 6, "invalid calls keep max_wanted")
+
+    assert(world.set_max_wanted(4) == true)
+    assert(world.set_wanted_ai(false) == true)
+    w = world.get()
+    assert(w.wanted_ai == false and w.max_wanted == 4, "disabling keeps max_wanted")
+    assert(world.set_wanted_ai(true) == true)
+    assert(world.get().max_wanted == 4, "re-enabling keeps explicit max_wanted")
+    assert(world.set_max_wanted(6) == true)
+end)
+
+register_command("check_zone", function(_, args)
+    local zone = tonumber(args[1])
+    local mode = args[2]
+    if mode == "on" then
+        set_zone_wanted(zone, true)
+    elseif mode == "off" then
+        set_zone_wanted(zone, false)
+    else
+        set_zone_wanted(zone, nil)
+    end
+end)
+
+register_command("check_player", function(_, args)
+    local id = tonumber(args[1])
+    assert(wanted.get(99999) == nil, "absent player get")
+    assert(wanted.set(99999, 2) == false, "absent player set")
+    assert(wanted.clear(99999) == false, "absent player clear")
+
+    assert(wanted.get(id) == 0, "initial wanted level")
+    assert(wanted.set(id, 6) == true, "set wanted level")
+    assert(wanted.get(id) == 0, "waits for client report without optimistic drift")
+    assert(wanted.clear(id) == true, "clear wanted level")
+    assert(wanted.get(id) == 0, "cleared wanted level")
+
+    for _, bad in ipairs({ -1, 7, 2.5 }) do
+        local ok, err = pcall(wanted.set, id, bad)
+        assert(
+            ok == false and string.find(tostring(err), "wanted level must be between 0 and 6", 1, true),
+            "reject " .. tostring(bad)
+        )
+    end
+end)
+"#;
+        let root = temp_resource("wanted-api", script);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_sink = logs.clone();
+        let resources = Resources::start(
+            &server,
+            root.0.join("resources"),
+            Admins::default(),
+            move |line| log_sink.lock().unwrap().push(line),
+        );
+        assert!(resources.console("resources").contains("police"));
+
+        let out = resources.console("check_world");
+        assert_eq!(out, "", "logs: {:?}", logs.lock().unwrap());
+        assert_eq!(server.world().wanted, Some(true));
+        assert_eq!(server.world().max_wanted, Some(6));
+
+        let handle = server.handle();
+        assert_eq!(handle.zone_wanted(7), None);
+        assert_eq!(resources.console("check_zone 7 on"), "");
+        assert_eq!(handle.zone_wanted(7), Some(true));
+        assert_eq!(resources.console("check_zone 7 off"), "");
+        assert_eq!(handle.zone_wanted(7), Some(false));
+        assert_eq!(resources.console("check_zone 7 inherit"), "");
+        assert_eq!(handle.zone_wanted(7), None);
+
+        let addr = server.addr.to_string();
+        let client = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while server.players().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let id = server
+            .players()
+            .into_iter()
+            .next()
+            .expect("player joined")
+            .id;
+
+        let out = resources.console(&format!("check_player {id}"));
+        assert_eq!(out, "", "logs: {:?}", logs.lock().unwrap());
+        // Once the client reports the new wanted level, wanted.get reflects it.
+        client.wanted_changed(4);
+        let until = Instant::now() + Duration::from_secs(5);
+        while handle.wanted_level(id) != Some(4) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.wanted_level(id), Some(4));
+        client.wanted_changed(0);
+        let until = Instant::now() + Duration::from_secs(5);
+        while handle.wanted_level(id) != Some(0) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.wanted_level(id), Some(0));
+        assert!(resources.settle(Duration::from_secs(2)));
+        drop((client, resources, server));
+    }
+
+    #[test]
+    fn wanted_events_reach_server_resources() {
+        let script = r#"
+local got = {}
+on("wanted_changed", function(p, info)
+    table.insert(got, {
+        kind = "wanted_changed",
+        id = p.id,
+        name = p.name,
+        zone = p.zone,
+        level = info.level,
+        previous = info.previous,
+    })
+end)
+on("player_busted", function(p, info)
+    table.insert(got, {
+        kind = "player_busted",
+        id = p.id,
+        name = p.name,
+        zone = p.zone,
+        x = info.x,
+        y = info.y,
+        z = info.z,
+        wanted = info.wanted,
+    })
+end)
+on("ped_killed", function(p, info)
+    table.insert(got, {
+        kind = "ped_killed",
+        id = p.id,
+        name = p.name,
+        zone = p.zone,
+        model = info.model,
+        weapon = info.weapon,
+        x = info.x,
+        y = info.y,
+        z = info.z,
+        is_law = info.is_law,
+    })
+end)
+register_command("dump", function()
+    print("DUMP:" .. json.encode(got))
+end)
+"#;
+        let root = temp_resource("wanted-events", script);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_sink = logs.clone();
+        let resources = Resources::start(
+            &server,
+            root.0.join("resources"),
+            Admins::default(),
+            move |line| log_sink.lock().unwrap().push(line),
+        );
+        assert!(resources.console("resources").contains("police"));
+
+        let addr = server.addr.to_string();
+        let client = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while server.players().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let player = server.players().into_iter().next().expect("player joined");
+        assert!(server.handle().set_zone(player.id, 4));
+
+        // Report a state near the bust and ped-kill coordinates so reach checks pass.
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut seq = 1u32;
+        while server
+            .handle()
+            .player(player.id)
+            .and_then(|(_, pos)| pos)
+            .is_none()
+            && Instant::now() < until
+        {
+            client.send_state(larp_net::PlayerState {
+                seq,
+                pos: [10.0, 20.0, 30.0],
+                ..Default::default()
+            });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            server
+                .handle()
+                .player(player.id)
+                .and_then(|(_, pos)| pos)
+                .is_some(),
+            "server received player state",
+        );
+
+        client.wanted_changed(3);
+        client.busted([10.0, 20.0, 30.0], 3);
+        client.ped_killed(0x0011_2233_4455_6677, 0x4567, [1.5, -2.5, 3.25], true);
+        client.ped_killed(0xabcd, 0, [0.0, 0.0, 0.0], false);
+        client.command("dump");
+
+        let until = Instant::now() + Duration::from_secs(10);
+        let dump_line = loop {
+            if let Some(json) = logs
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|line| line.split_once("DUMP:").map(|(_, json)| json.to_owned()))
+            {
+                break json;
+            }
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for dump output: {:?}",
+                logs.lock().unwrap(),
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let parsed: Json = serde_json::from_str(&dump_line).unwrap();
+        let events = parsed.as_array().expect("events array");
+        assert_eq!(events.len(), 5);
+
+        assert_eq!(events[0]["kind"], "wanted_changed");
+        assert_eq!(events[0]["id"].as_f64(), Some(f64::from(player.id)));
+        assert_eq!(events[0]["name"], "alice");
+        assert_eq!(events[0]["zone"].as_f64(), Some(4.0));
+        assert_eq!(events[0]["level"].as_f64(), Some(3.0));
+        assert_eq!(events[0]["previous"].as_f64(), Some(0.0));
+
+        assert_eq!(events[1]["kind"], "player_busted");
+        assert_eq!(events[1]["id"].as_f64(), Some(f64::from(player.id)));
+        assert_eq!(events[1]["name"], "alice");
+        assert_eq!(events[1]["zone"].as_f64(), Some(4.0));
+        assert_eq!(events[1]["x"].as_f64(), Some(10.0));
+        assert_eq!(events[1]["y"].as_f64(), Some(20.0));
+        assert_eq!(events[1]["z"].as_f64(), Some(30.0));
+        assert_eq!(events[1]["wanted"].as_f64(), Some(3.0));
+
+        assert_eq!(events[2]["kind"], "wanted_changed");
+        assert_eq!(events[2]["id"].as_f64(), Some(f64::from(player.id)));
+        assert_eq!(events[2]["level"].as_f64(), Some(0.0));
+        assert_eq!(events[2]["previous"].as_f64(), Some(3.0));
+
+        assert_eq!(events[3]["kind"], "ped_killed");
+        assert_eq!(events[3]["id"].as_f64(), Some(f64::from(player.id)));
+        assert_eq!(events[3]["name"], "alice");
+        assert_eq!(events[3]["zone"].as_f64(), Some(4.0));
+        assert_eq!(events[3]["model"], "0011223344556677");
+        assert_eq!(events[3]["weapon"].as_f64(), Some(f64::from(0x4567u32)));
+        assert_eq!(events[3]["x"].as_f64(), Some(1.5));
+        assert_eq!(events[3]["y"].as_f64(), Some(-2.5));
+        assert_eq!(events[3]["z"].as_f64(), Some(3.25));
+        assert_eq!(events[3]["is_law"], true);
+
+        assert_eq!(events[4]["kind"], "ped_killed");
+        assert_eq!(events[4]["model"], "000000000000abcd");
+        assert_eq!(events[4]["weapon"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["x"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["y"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["z"].as_f64(), Some(0.0));
+        assert_eq!(events[4]["is_law"], false);
+
+        assert!(resources.settle(Duration::from_secs(2)));
+        drop((client, resources, server));
+    }
+
+    #[test]
+    fn wanted_callbacks_respect_player_queue_budget() {
+        let (player_queue, warnings) = PlayerQueueBudget::new();
+        let (tx, rx) = mpsc::channel();
+        let scripts = ToThread {
+            tx,
+            player_queue,
+            pending_wanted: Mutex::default(),
+        };
+        let p1 = PlayerInfo {
+            id: 1,
+            name: "alice".into(),
+            key: "k1".into(),
+            fluxer: None,
+        };
+        let p2 = PlayerInfo {
+            id: 2,
+            name: "bob".into(),
+            key: "k2".into(),
+            fluxer: None,
+        };
+
+        let held = scripts.player_queue.reserve(p1.id, PLAYER_SHARE).unwrap();
+        // Stateless ped_killed drops when the player's queue budget is full.
+        scripts.ped_killed(&p1, 1, 2, [1.0, 2.0, 3.0], true);
+        assert_eq!(warnings.try_iter().collect::<Vec<_>>(), [p1.id]);
+        assert!(rx.try_recv().is_err());
+
+        // Committed wanted edges under a full budget coalesce into one bounded
+        // reconciliation item (never dropped and never growing unboundedly).
+        scripts.wanted_changed(&p1, 2, 0);
+        scripts.wanted_changed(&p1, 5, 2);
+        scripts.wanted_changed(&p1, 3, 5);
+        // An accepted arrest batch stays together atomically even at 0 free
+        // budget and seals the prior reconciliation slot strictly before it.
+        scripts.arrest(&p1, Some((4, 3)), [1.0, 2.0, 3.0], 4, 4);
+
+        match rx.try_recv() {
+            Ok(In::WantedReconcile(slot)) => {
+                let c = slot.lock().unwrap().take().expect("coalesced state");
+                assert_eq!((c.player.id, c.level, c.previous), (1, 3, 0));
+            }
+            Ok(_) => panic!("expected coalesced WantedReconcile first"),
+            Err(e) => panic!("missing coalesced WantedReconcile: {e}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(In::Arrest {
+                player,
+                pre_bust: Some((4, 3)),
+                wanted: 4,
+                previous: 4,
+                ..
+            }) if player.id == 1
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Coalesced round-trip (0 -> 4 -> 0) reconciles to a no-op (level == previous).
+        scripts.wanted_changed(&p1, 4, 0);
+        scripts.wanted_changed(&p1, 0, 4);
+        match rx.try_recv() {
+            Ok(In::WantedReconcile(slot)) => {
+                let c = slot.lock().unwrap().take().expect("coalesced round-trip");
+                assert_eq!((c.level, c.previous), (0, 0));
+            }
+            Ok(_) => panic!("expected WantedReconcile"),
+            Err(e) => panic!("missing WantedReconcile: {e}"),
+        }
+        assert!(rx.try_recv().is_err());
+
+        // A coalesced drop followed by an admitted edge once budget frees up
+        // keeps exact FIFO order: reconcile(2<-0) then WantedChanged(3<-2).
+        scripts.wanted_changed(&p1, 2, 0);
+        drop(held);
+        scripts.wanted_changed(&p1, 3, 2);
+        match rx.try_recv() {
+            Ok(In::WantedReconcile(slot)) => {
+                let c = slot.lock().unwrap().take().expect("sealed reconcile");
+                assert_eq!((c.level, c.previous), (2, 0));
+            }
+            Ok(_) => panic!("expected sealed WantedReconcile before admitted edge"),
+            Err(e) => panic!("missing sealed WantedReconcile: {e}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(In::WantedChanged { player, level: 3, previous: 2, .. }) if player.id == 1
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Another player's queue budget remains completely independent.
+        scripts.wanted_changed(&p2, 2, 0);
+        scripts.arrest(&p2, None, [4.0, 5.0, 6.0], 2, 2);
+        scripts.ped_killed(&p2, 3, 4, [4.0, 5.0, 6.0], false);
+        assert!(matches!(rx.try_recv(), Ok(In::WantedChanged { player, .. }) if player.id == 2));
+        assert!(matches!(rx.try_recv(), Ok(In::Arrest { player, .. }) if player.id == 2));
+        assert!(matches!(rx.try_recv(), Ok(In::PedKilled { player, .. }) if player.id == 2));
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(scripts.player_queue.charges().total, 0);
+    }
+
+    #[test]
+    fn wanted_reconcile_handler_can_change_policy_while_queue_is_full() {
+        let script = r#"
+local seen = {}
+on("wanted_changed", function(_p, info)
+    table.insert(seen, tostring(info.previous) .. "->" .. tostring(info.level))
+    if info.level == 3 then
+        world.set_wanted_ai(false)
+    end
+end)
+register_command("dump_reconcile", function()
+    print("RECONCILE:" .. table.concat(seen, ","))
+end)
+"#;
+        let root = temp_resource("wanted-reconcile-reentrant", script);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_sink = logs.clone();
+
+        let (tx, rx) = mpsc::channel();
+        let (player_queue, warnings) = PlayerQueueBudget::new();
+        server.set_scripts(Arc::new(ToThread {
+            tx: tx.clone(),
+            player_queue: player_queue.clone(),
+            pending_wanted: Mutex::default(),
+        }));
+        let handle = server.handle();
+        let dir = root.0.join("resources");
+        let thread = std::thread::Builder::new()
+            .name("test-reconcile-resources".into())
+            .spawn(move || {
+                Host::new(
+                    crate::database::Engine::new(dir.join("../data"), Default::default()),
+                    handle,
+                    dir,
+                    Admins::default(),
+                    Default::default(),
+                    false,
+                    Box::new(move |line| log_sink.lock().unwrap().push(line)),
+                )
+                .run(rx, warnings)
+            })
+            .expect("test resources thread");
+        let resources = Resources { tx };
+        assert!(resources.console("resources").contains("police"));
+
+        let addr = server.addr.to_string();
+        let client = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while server.players().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let player = server.players().into_iter().next().expect("player joined");
+
+        // Hold alice's entire queue budget so both the initial wanted raise (0->3)
+        // and the re-entrant policy clear (3->0) from inside the `wanted_changed`
+        // handler take the `In::WantedReconcile` path on the same thread.
+        let held = player_queue.reserve(player.id, PLAYER_SHARE).unwrap();
+        assert!(server.world().effective_wanted());
+        client.wanted_changed(3);
+
+        // `world.set_wanted_ai(false)` runs only inside the Luau handler for `0->3`,
+        // proving `In::WantedReconcile` fired and re-entered `ToThread` while `held`
+        // still occupied 100% of alice's queue budget.
+        let until = Instant::now() + Duration::from_secs(5);
+        while server.world().effective_wanted() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!server.world().effective_wanted());
+        assert_eq!(server.handle().wanted_level(player.id), Some(0));
+
+        // `dump_reconcile` queues behind `In::WantedReconcile(3->0)` on `tx`.
+        let _ = resources.console("dump_reconcile");
+        drop(held);
+        let until = Instant::now() + Duration::from_secs(5);
+        let line = loop {
+            if let Some(found) = logs
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|l| l.split_once("RECONCILE:").map(|(_, v)| v.to_owned()))
+            {
+                break found;
+            }
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for reconcile output (deadlock?): {:?}",
+                logs.lock().unwrap(),
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(line, "0->3,3->0");
+
+        assert!(resources.settle(Duration::from_secs(2)));
+        drop((client, resources, server));
+        thread.join().unwrap();
+    }
 }

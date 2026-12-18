@@ -9,7 +9,7 @@
 | 1D4867B52FB3052E | GET_MAX_WANTED_LEVEL | int GET_MAX_WANTED_LEVEL() | db | title+0x3e86760 |
 | 708270F8E4E5C4CA | GET_WANTED_LEVEL_THRESHOLD | int GET_WANTED_LEVEL_THRESHOLD(int p0) | db | title+0x3e88540 |
 | F6740262543ACD06 | GET_PLAYER_WANTED_LEVEL | int GET_PLAYER_WANTED_LEVEL(Entity p0) | db | title+0x3e885a0 |
-| 9C3A7C8B37E7C516 | IS_PLAYER_BEING_ARRESTED | bool IS_PLAYER_BEING_ARRESTED(Entity p0, int p1) | db | title+0x3e8bb00 |
+| 9C3A7C8B37E7C516 | IS_PLAYER_BEING_ARRESTED | bool IS_PLAYER_BEING_ARRESTED(Ped ped, bool p1) | untested | title+0x3e8bb00 (catalog slots q q i -> q, real handler). Community DB name; takes the 128-bit player ped guid (two slots) and a flag (world::being_arrested passes false). Not yet live-tested. |
 | DBCDB3C91E3F52B3 | IS_PLAYER_WANTED_LEVEL_GREATER | bool IS_PLAYER_WANTED_LEVEL_GREATER(Entity p0, int p1) | db | title+0x3e8c860 |
 | 9E97248D209BAC99 |  | slots `-` -> `q` |  | title+0x3e8c8e0 |
 | 05963394343308C0 | REPORT_POLICE_SPOTTED_PLAYER | void REPORT_POLICE_SPOTTED_PLAYER(Entity p0, int p1) | db | title+0x3e8f3c0 |
@@ -24,7 +24,7 @@
 | F2713A2FA9ED06EC |  | slots `i` -> `q` |  | title+0x3e8f780 |
 | 40EE23F48CCDCC65 |  | slots `v v i q q i i` -> `q` |  | title+0x3e8f7f0 |
 | B97DFBC724BFCF47 |  | slots `i` -> `-` |  | title+0x3e8f8b0 |
-| 3CE0E8AFED6E86CE | RESET_PLAYER_ARREST_STATE | void RESET_PLAYER_ARREST_STATE(Entity p0) | db | title+0x3e8f900 |
+| 3CE0E8AFED6E86CE | RESET_PLAYER_ARREST_STATE | void RESET_PLAYER_ARREST_STATE(Ped ped) | untested | title+0x3e8f900 (catalog slots q q -> void, real handler). Community DB name; takes the 128-bit player ped guid (two slots). Used by world::reset_arrest_state; not yet live-tested. |
 | 5BAF165C48306867 |  | slots `-` -> `-` |  | title+0x3e8f970 |
 | D887F29B1E4B71CB |  | slots `-` -> `-` |  | title+0x3e8f9b0 |
 | 3A33291F0FB70F9A |  | slots `-` -> `-` |  | title+0x3e8f9f0 |
@@ -63,7 +63,7 @@
 | EA51341D15921F32 | _SET_MAX_WANTED_LEVEL_2 | void _SET_MAX_WANTED_LEVEL_2(int p0) | db | title+0x3e90bc0 |
 | 1DE2344762D1AE35 |  | slots `v i` -> `-` |  | title+0x3e90c10 |
 | D7E57470B7F6F964 |  | slots `i i` -> `-` |  | title+0x3e90c70 |
-| C6E004E4798B2EC7 | _SET_DISABLE_PLAYER_WANTED_LEVEL | void _SET_DISABLE_PLAYER_WANTED_LEVEL(Entity p0, int p1) | db | title+0x3e91860 |
+| C6E004E4798B2EC7 | _SET_DISABLE_PLAYER_WANTED_LEVEL | void _SET_DISABLE_PLAYER_WANTED_LEVEL(Ped ped, int disable) | untested | title+0x3e91860 (catalog slots q q i -> void, real handler). Community DB name; takes the 128-bit player ped guid (two slots) and an int flag (1 to disable, 0 to restore). Called alongside SET_POLICE_IGNORE_PLAYER in wanted.rs and combat.rs; not independently live-tested. |
 | B6D3463D3684A7C8 |  | slots `q q i` -> `-` |  | title+0x3e918e0 |
 | F7A9FC33FE08B0FA |  | slots `i i` -> `-` |  | title+0x3e91960 |
 | C359E06DA2A87B62 |  | slots `i i` -> `-` |  | title+0x3e919b0 |

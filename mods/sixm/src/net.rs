@@ -817,6 +817,8 @@ fn clear_replicas(m: &Mod) {
     crate::ipl_probe::clear_scan();
     crate::ride::reset(m);
     crate::radio::reset();
+    // A /clearwanted or /neverwanted from this server ends with it.
+    crate::wanted::cancel();
     // Neither Radio key stays armed past the connection that armed it: the
     // next server has to say so again before the mic is taken for radio.
     crate::voice::set_radio_armed(false);

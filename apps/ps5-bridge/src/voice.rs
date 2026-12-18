@@ -625,9 +625,10 @@ impl Voice {
                 self.sent += 1;
             }
         }
-        for frame in c.take_voice() {
+        // shortcut: plays radio and phone voices plain; add the sound if the bridge wants it.
+        for (id, seq, frame, at, _) in c.take_voice() {
             self.heard += 1;
-            let _ = a.play.try_send(frame);
+            let _ = a.play.try_send((id, seq, frame, at));
         }
     }
 

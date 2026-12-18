@@ -53,6 +53,14 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
 pub const GESTURE_READY: u32 = 1 << 23;
+/// Extended wanted/police AI controls, arrest interception, and ped-kill events.
+pub const WANTED: u32 = 1 << 24;
+/// Voice frames a server marks with how the listener hears them, over a radio or a phone
+/// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
+pub const VOICE_EFFECTS: u32 = 1 << 25;
+/// Bits that work not yet on main has taken, so no feature here takes one too.
+/// `1 << 20` stream models (branch feat/stream-models), `1 << 30` law tags (#505).
+const CLAIMED: u32 = 1 << 20 | 1 << 30;
 
 /// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
 /// The separate leave distance keeps the source stable near the boundary.
@@ -72,9 +80,53 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | GRAPPLE_RENEW | STREAM_SOUNDS | GESTURES | GESTURE_READY; // MAP stays off
+const ENABLED: u32 = SHOVE
+    | COMPACT_POSE
+    | COMPACT_STATE
+    | SHARED_WANTED
+    | CAR_LOOKS
+    | LARGE_LOOKS
+    | COMPACT_VOICE
+    | RADIO_VOICE
+    | RADIO2_VOICE
+    | EMPTY_WORLD
+    | STREAM_FILES
+    | STATION_AUDIO
+    | PHONE_HELD
+    | LOCAL_POPULATION
+    | GRAPPLE
+    | GRAPPLE_RENEW
+    | STREAM_SOUNDS
+    | GESTURES
+    | GESTURE_READY
+    | WANTED | VOICE_EFFECTS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 22] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, RADIO2_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE, GRAPPLE_RENEW, STREAM_SOUNDS, GESTURES, GESTURE_READY];
+const FEATURES: [u32; 24] = [
+    MAP,
+    SHOVE,
+    COMPACT_POSE,
+    COMPACT_STATE,
+    SHARED_WANTED,
+    CAR_LOOKS,
+    LARGE_LOOKS,
+    COMPACT_VOICE,
+    RADIO_VOICE,
+    RADIO2_VOICE,
+    EMPTY_WORLD,
+    STREAM_FILES,
+    STATION_AUDIO,
+    PHONE_HELD,
+    LOCAL_POPULATION,
+    PATROL_RETURN,
+    EMERGENCY_VEHICLES,
+    GRAPPLE,
+    GRAPPLE_RENEW,
+    STREAM_SOUNDS,
+    GESTURES,
+    GESTURE_READY,
+    WANTED,
+    VOICE_EFFECTS,
+];
 
 /// The Police category also contains story characters. Only the dispatch
 /// models in the bundled list can be linked to parked patrol cars.
@@ -130,7 +182,6 @@ pub fn rescue_driver(model: u64, vehicle: u64) -> bool {
     crew(model).is_some_and(|service| fleet(vehicle) == Some(service))
 }
 pub fn responder_model(model: u64) -> bool { dispatch_model(model) || rescue_model(model) }
-
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -141,6 +192,7 @@ const _: () = {
         i += 1;
     }
     assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
+    assert!(all & CLAIMED == 0, "a feature on a bit other work has taken");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
@@ -216,13 +268,40 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | GRAPPLE_RENEW | STREAM_SOUNDS | GESTURES | GESTURE_READY));
+        assert_eq!(
+            offer(),
+            Some(
+                SHOVE
+                    | COMPACT_POSE
+                    | COMPACT_STATE
+                    | SHARED_WANTED
+                    | CAR_LOOKS
+                    | LARGE_LOOKS
+                    | COMPACT_VOICE
+                    | RADIO_VOICE
+                    | RADIO2_VOICE
+                    | EMPTY_WORLD
+                    | STREAM_FILES
+                    | STATION_AUDIO
+                    | PHONE_HELD
+                    | LOCAL_POPULATION
+                    | GRAPPLE
+                    | GRAPPLE_RENEW
+                    | STREAM_SOUNDS
+                    | GESTURES
+                    | GESTURE_READY
+                    | WANTED | VOICE_EFFECTS
+            )
+        );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
         assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
         assert_eq!(accepted(Some(SHARED_WANTED)), Some(SHARED_WANTED));
+        assert_eq!(accepted(Some(WANTED)), Some(WANTED));
+        assert_eq!(negotiate(WANTED, None), None);
+        assert_eq!(negotiate(WANTED, Some(WANTED)), Some(WANTED));
         assert_eq!(accepted(Some(COMPACT_STATE | SHOVE)), Some(COMPACT_STATE | SHOVE));
         assert_eq!(accepted(None), None);
         assert_eq!(accepted(Some(MAP)), None);
@@ -274,7 +353,29 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | GRAPPLE_RENEW | STREAM_SOUNDS | GESTURES | GESTURE_READY));
+        assert_eq!(
+            offer_without(CAR_LOOKS),
+            Some(
+                before
+                    | SHARED_WANTED
+                    | SHOVE
+                    | LARGE_LOOKS
+                    | COMPACT_VOICE
+                    | RADIO_VOICE
+                    | RADIO2_VOICE
+                    | EMPTY_WORLD
+                    | STREAM_FILES
+                    | STATION_AUDIO
+                    | PHONE_HELD
+                    | LOCAL_POPULATION
+                    | GRAPPLE
+                    | GRAPPLE_RENEW
+                    | STREAM_SOUNDS
+                    | GESTURES
+                    | GESTURE_READY
+                    | WANTED | VOICE_EFFECTS
+            )
+        );
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {
@@ -399,6 +500,35 @@ mod tests {
         assert_eq!(negotiate(COMPACT_POSE | COMPACT_STATE, offer()).unwrap() & STATION_AUDIO, 0);
         assert_eq!(accepted(offer()).unwrap() & STATION_AUDIO, STATION_AUDIO);
         assert_eq!(accepted(Some(STATION_AUDIO)), Some(STATION_AUDIO), "a bit of its own: it does not ride on another");
+    }
+    #[test]
+    fn wanted_needs_both_sides() {
+        let b193 = SHOVE
+            | COMPACT_POSE
+            | COMPACT_STATE
+            | SHARED_WANTED
+            | CAR_LOOKS
+            | LARGE_LOOKS
+            | COMPACT_VOICE
+            | RADIO_VOICE;
+        let b194 = b193
+            | EMPTY_WORLD
+            | STREAM_FILES
+            | STATION_AUDIO
+            | PHONE_HELD
+            | RADIO2_VOICE
+            | LOCAL_POPULATION
+            | GRAPPLE
+            | STREAM_SOUNDS
+            | GESTURES
+            | GESTURE_READY;
+        assert_eq!(accepted(Some(b193)), Some(b193));
+        assert_eq!(accepted(Some(b194)), Some(b194));
+        assert_eq!(negotiate(b193, offer()).unwrap() & WANTED, 0);
+        assert_eq!(negotiate(b194, offer()).unwrap() & WANTED, 0);
+        assert_eq!(accepted(offer()).unwrap() & WANTED, WANTED);
+        assert_eq!(offer_without(WANTED).unwrap() & WANTED, 0);
+        assert_eq!(WANTED & (MAP | b194), 0);
     }
     #[test]
     fn gestures_require_both_peers_and_never_alias_world_or_stream_features() {

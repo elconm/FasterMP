@@ -6,7 +6,7 @@ use std::path::Path;
 
 const MAX_MAPS: usize = sixm_script::content::MAX_MAPS;
 const MAX_BYTES: usize = sixm_script::content::MAX_MAP_BYTES;
-const MAX_ENTRIES: usize = 2048;
+const MAX_ENTRIES: usize = sixm_script::content::MAX_MAP_ENTRIES;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +108,7 @@ pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>,
     let mut remaining = MAX_BYTES;
     let mut entries = MAX_ENTRIES;
     for p in &m.maps {
-        let bytes = super::bounded_file(dir, p, remaining, "maps exceed 512 KiB per resource")
+        let bytes = super::bounded_file(dir, p, remaining, "maps exceed 4 MiB per resource")
             .map_err(|e| format!("{p}: {e}"))?;
         remaining -= bytes.len();
         let text = String::from_utf8(bytes).map_err(|e| format!("{p}: {e}"))?;
@@ -196,7 +196,7 @@ mod tests {
         std::fs::write(dir.join(p), "{}").unwrap();
         assert!(build().unwrap_err().contains(p));
         std::fs::write(dir.join(p), vec![b' '; MAX_BYTES + 1]).unwrap();
-        assert!(build().unwrap_err().contains("512 KiB"));
+        assert!(build().unwrap_err().contains("4 MiB"));
         std::fs::remove_file(dir.join(p)).unwrap();
         std::fs::remove_dir(dir.join("maps")).unwrap();
         std::fs::remove_dir(dir).unwrap();

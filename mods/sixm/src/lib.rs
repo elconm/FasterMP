@@ -115,6 +115,8 @@ mod microphones;
 mod ride;
 #[cfg(windows)]
 mod voice;
+#[cfg(windows)]
+mod voice_fx;
 #[cfg(not(windows))]
 mod voice {
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -124,6 +126,7 @@ mod voice {
         pub noise_suppression: bool,
         pub mic: u16,
         pub output: u16,
+        pub effects: bool,
     }
     pub fn badge() -> bool { false }
     pub const MIC_LEVELS: std::ops::RangeInclusive<u16> = 50..=150;
@@ -165,6 +168,7 @@ mod roam;
 mod quit;
 mod resources;
 mod god;
+mod heat;
 mod ped_flags;
 mod ped_hide;
 mod ragdoll;
@@ -187,6 +191,8 @@ mod stream_sounds;
 mod nameplates;
 mod player_data;
 mod chat_ids;
+mod chat_filter;
+mod gesture_asks;
 mod playerblips;
 mod race;
 mod seat;
@@ -370,6 +376,8 @@ fn main(m: Mod, provider: *const ()) {
     crashfix::apply(&m);
     live_pause::start(&m);
     m.on_unload(live_pause::stop);
+    // A heat clear's walk of memory ends before the DLL goes.
+    m.on_unload(heat::stop);
     // The F8 icon fetch runs in sixm code: it ends before the DLL goes.
     m.on_unload(directory::stop_icons);
     crash_cam::start(&m);
@@ -381,6 +389,8 @@ fn main(m: Mod, provider: *const ()) {
     m.on_unload(free_save::stop);
     nameplates::load(&m);
     chat_ids::load(&m);
+    chat_filter::load(&m);
+    gesture_asks::load(&m);
     discord::start(&m);
     match game_input::install() {
         Ok(n) => m.log(&format!("input: the runner's input reads held back while sixm holds the input ({n} imports)")),

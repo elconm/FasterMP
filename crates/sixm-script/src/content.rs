@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 pub const INDEX: &str = ".sixm-content-v1";
 /// Map files: at most this many and this many bytes per resource.
 pub const MAX_MAPS: usize = 16;
-pub const MAX_MAP_BYTES: usize = 512 * 1024;
+pub const MAX_MAP_BYTES: usize = 4 * 1024 * 1024;
+/// Map entries (objects and hides) per resource.
+pub const MAX_MAP_ENTRIES: usize = 32_768;
 /// Model files: at most this many and this many bytes per resource.
 pub const MAX_MODELS: usize = 8;
 pub const MAX_MODEL_BYTES: usize = 2 * 1024 * 1024;

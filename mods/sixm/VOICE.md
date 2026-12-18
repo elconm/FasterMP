@@ -57,7 +57,11 @@ mic -> WASAPI capture (48 kHz mono, 20 ms frames)
     `"radio"` (the channel hears the member only while the Radio key is held:
     its frames go under their own datagram tag, switched on by a capability bit
     both sides offer), `"radio2"` (the same for the second Radio key, under a
-    second tag and bit of its own) or `"listen"`;
+    second tag and bit of its own), `"listen"` or `"phone"` (as `"talk"`);
+  - built: a listener whose game offers `VOICE_EFFECTS` gets each frame that
+    reached it over a radio or a `"phone"` channel under a tag of its own with
+    the effect, and plays it with a radio's or a phone's sound
+    (`mods/sixm/src/voice_fx.rs`, after the per-talker level; off in Settings);
   - a resource can override it, like FiveM's voice resources:
     - `voice.set_range(id, metres)` (whisper, normal, shout);
     - `voice.set_targets(id, {ids...} | nil)` for radios and calls: those

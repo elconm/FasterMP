@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: write
+  actions: write  # start docker.yml after publishing
 
 concurrency:
   group: release
@@ -256,3 +257,6 @@ jobs:
             sixm.dll sixm_host.dll sixm-server.exe sixm-mod-p11.zip sixm-server-p11.zip sixm-voice-resource.zip `
             SixM-Windows-Launcher.zip update.json update.sig SHA256SUMS.txt @ps5
           if ($LASTEXITCODE) { exit 1 }
+          # The Docker image (docker.yml): a release made with this token fires no tag event.
+          gh workflow run docker.yml --repo '${{ github.repository }}' --ref main -f tag='${{ steps.plan.outputs.tag }}'
+          if ($LASTEXITCODE) { Write-Host 'Could not start the Docker image build: run Actions -> docker by hand.' }

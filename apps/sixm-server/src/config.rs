@@ -21,9 +21,6 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("voice/resource.toml", include_str!("../resources/voice/resource.toml")),
     ("voice/server.luau", include_str!("../resources/voice/server.luau")),
     ("voice/client.luau", include_str!("../resources/voice/client.luau")),
-    ("voice/ui/index.html", include_str!("../resources/voice/ui/index.html")),
-    ("voice/ui/voicemap.css", include_str!("../resources/voice/ui/voicemap.css")),
-    ("voice/ui/voicemap.js", include_str!("../resources/voice/ui/voicemap.js")),
     ("weapons/resource.toml", include_str!("../resources/weapons/resource.toml")),
     ("weapons/server.luau", include_str!("../resources/weapons/server.luau")),
     ("weapons/client.luau", include_str!("../resources/weapons/client.luau")),
@@ -146,6 +143,18 @@ pub enum OldBuilds {
     Refuse,
 }
 
+fn deserialize_max_wanted<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let value = i64::deserialize(d)?;
+    if (0..=i64::from(larp_net::MAX_WANTED_LEVEL)).contains(&value) {
+        Ok(Some(value as u8))
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "max_wanted: expected an integer from 0 to {}",
+            larp_net::MAX_WANTED_LEVEL,
+        )))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Anticheat {
     #[default]
@@ -215,6 +224,8 @@ pub struct Config {
     compact_voice: Option<bool>,
     traffic: Option<larp_net::proto::Density>,
     people: Option<larp_net::proto::Density>,
+    #[serde(default, deserialize_with = "deserialize_max_wanted")]
+    max_wanted: Option<u8>,
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
@@ -622,6 +633,7 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     }
     take!(introduce);
     take!(key);
+    take!(max_wanted);
     if let Some(w) = c.weather
         && !flag("weather")
     {
@@ -1128,6 +1140,65 @@ mod tests {
         let (mut args, flags) = parse(&["sixm-server", "--traffic", "0.25"]);
         apply(&mut args, &flags, toml::from_str("traffic = 1\npeople = 0").unwrap());
         assert_eq!((args.traffic.value(), args.people.value()), (0.25, 0.0));
+    }
+
+    #[test]
+    fn max_wanted_settings_and_overrides() {
+        let (defaults, _) = parse(&["sixm-server"]);
+        assert!(!defaults.no_wanted);
+        assert_eq!(defaults.max_wanted, larp_net::MAX_WANTED_LEVEL);
+
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(&mut a, &m, toml::from_str(TEMPLATE).unwrap());
+        assert!(!a.no_wanted);
+        assert_eq!(a.max_wanted, larp_net::MAX_WANTED_LEVEL);
+
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(
+            &mut a,
+            &m,
+            toml::from_str("wanted = true\nmax_wanted = 3\n").unwrap(),
+        );
+        assert!(!a.no_wanted);
+        assert_eq!(a.max_wanted, 3);
+
+        for ok in [0u8, larp_net::MAX_WANTED_LEVEL] {
+            let (mut a, m) = parse(&["sixm-server"]);
+            apply(
+                &mut a,
+                &m,
+                toml::from_str(&format!("max_wanted = {ok}\n")).unwrap(),
+            );
+            assert_eq!(a.max_wanted, ok);
+        }
+
+        let (mut a, m) = parse(&["sixm-server", "--no-wanted", "--max-wanted", "2"]);
+        apply(
+            &mut a,
+            &m,
+            toml::from_str("wanted = true\nmax_wanted = 4\n").unwrap(),
+        );
+        assert!(a.no_wanted);
+        assert_eq!(a.max_wanted, 2);
+
+        for bad in ["7", "-1", "256", "2.5", "true", "'high'"] {
+            assert!(
+                toml::from_str::<Config>(&format!("max_wanted = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            toml::from_str::<Config>("max_wanted = 7")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("0 to 6")
+        );
+        assert!(
+            Args::command()
+                .try_get_matches_from(["sixm-server", "--max-wanted", "7"])
+                .is_err()
+        );
     }
 
     #[test]
