@@ -1130,6 +1130,49 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             Ok(seen.iter().map(|(g, model, d)| format!("{g} model {model:016x} {d:.1} m (valid {})", world::model_valid(m, *model))).collect::<Vec<_>>().join("
 "))
         }
+        "blockprobe" => {
+            // Which ped config flag, if any, follows
+            // SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: on the nearest person (not a
+            // player), flags 0 to `n` are read as found, with blocking on, then
+            // with it off. A flag on with it and off without is the candidate.
+            // The person is left as found if a candidate says how it was.
+            let n: i32 = w.next().map_or(Ok(800), |a| num(Some(a), "count"))?;
+            let player = game::player_ped(m).ok_or("no player")?;
+            let at = game::coords(m, player).ok_or("no player position")?;
+            let peds = crate::pool::peds().ok_or("no ped pool")?;
+            let (g, d) = peds
+                .into_iter()
+                .filter(|&g| g != player && world::exists(m, g) && !crate::puppets::is_puppet(g))
+                .filter_map(|g| game::coords(m, g).map(|c| (g, c.distance(at))))
+                .filter(|&(_, d)| d <= 15.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .ok_or("nobody within 15 m")?;
+            let read = |m: &Mod| -> Vec<bool> { (0..n).map(|f| world::config_flag(m, g, f)).collect() };
+            let before = read(m);
+            world::block_events(m, g, true);
+            let on = read(m);
+            world::block_events(m, g, false);
+            let off = read(m);
+            let list = |ids: Vec<usize>| ids.iter().map(usize::to_string).collect::<Vec<_>>().join(" ");
+            let follows: Vec<usize> = (0..n as usize).filter(|&i| on[i] && !off[i]).collect();
+            let inverse: Vec<usize> = (0..n as usize).filter(|&i| !on[i] && off[i]).collect();
+            let was: Vec<usize> = follows.iter().copied().filter(|&i| before[i]).collect();
+            // Put the person back: blocking was on before if its flag was.
+            if !was.is_empty() {
+                world::block_events(m, g, true);
+            }
+            let model = world::model_of(m, g).unwrap_or(0);
+            let group = world::group_of(m, g).map_or("?".to_owned(), |x| format!("{x:x}"));
+            let pop = m.call(larp_mod_api::natives::GET_ENTITY_POPULATION_TYPE, &larp_mod_api::Args::new().guid(g)).map_or(-1, |r| r.int());
+            let line = format!(
+                "blockprobe: {d:.1} m model {model:016x} group {group} pop {pop}: on with blocking, off without: [{}]; the other way round: [{}]; of those, on as found: [{}]",
+                list(follows),
+                list(inverse),
+                list(was)
+            );
+            m.log(&line);
+            Ok(line)
+        }
         "flags" => {
             // The player's ped config flags that are on (GET_PED_CONFIG_FLAG
             // 0 to `n`): to find what a state turns on, list them before and during.
