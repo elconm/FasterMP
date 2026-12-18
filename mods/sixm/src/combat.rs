@@ -863,8 +863,8 @@ pub fn wanted_get(m: &Mod) -> u8 {
 fn restore_clear_hold_flags(m: &Mod, ped: Guid) {
     if world::exists(m, ped) {
         script::player::set_disable_player_wanted_level(m, ped, 0);
-        script::law::set_police_ignore_player(m, ped, false);
     }
+    crate::wanted::police_ignore_release(m, crate::wanted::IGNORE_BY_CLEAR);
 }
 
 fn release_clear_hold(m: &Mod) {
@@ -905,7 +905,7 @@ fn begin_clear_hold(m: &Mod, ped: Guid, now: Instant, resetting: bool) -> bool {
         restore_clear_hold_flags(m, prev);
     }
     if !resetting {
-        script::law::set_police_ignore_player(m, ped, true);
+        crate::wanted::police_ignore(m, ped, crate::wanted::IGNORE_BY_CLEAR);
         script::player::set_disable_player_wanted_level(m, ped, 1);
     }
     world::clear_wanted(m, ped)

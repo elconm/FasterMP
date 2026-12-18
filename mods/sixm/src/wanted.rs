@@ -83,6 +83,68 @@ fn raise_to(current: i32, requested: i32, cap: i32) -> Option<i32> {
     ((1..=6).contains(&requested) && (0..=6).contains(&cap) && target > current).then_some(target)
 }
 
+/// Who holds `SET_POLICE_IGNORE_PLAYER` on: a pursuit reset (a revive, a
+/// clear, never wanted), a script's wanted clear, and `cops = false` (npcs). It is let go of only when
+/// nobody holds it, and counts as let go of only once the call ran or the ped
+/// it was set on is gone; until then it is tried again every tick
+/// ([`police_ignore_settle`]).
+pub(crate) const IGNORE_BY_RESET: u8 = 1;
+pub(crate) const IGNORE_BY_NO_COPS: u8 = 2;
+/// A script's `wanted.set(0)` (combat.rs's clear hold).
+pub(crate) const IGNORE_BY_CLEAR: u8 = 4;
+
+#[derive(Clone, Copy, Default)]
+struct IgnoreHold {
+    holders: u8,
+    set_on: Option<Guid>,
+}
+
+thread_local! {
+    // The game thread's: the net tick runs both wanted and npcs.
+    static IGNORE: std::cell::Cell<IgnoreHold> = const { std::cell::Cell::new(IgnoreHold { holders: 0, set_on: None }) };
+}
+
+/// Holds police-ignore on `player` for `by`.
+pub(crate) fn police_ignore(m: &Mod, player: Guid, by: u8) {
+    let mut s = IGNORE.get();
+    s.holders |= by;
+    // A new body (a respawn) takes it over from the old one.
+    if let Some(old) = s.set_on.filter(|o| *o != player)
+        && (script::law::set_police_ignore_player(m, old, false).is_some() || world::existence(m, old) == Some(false))
+    {
+        s.set_on = None;
+    }
+    if script::law::set_police_ignore_player(m, player, true).is_some() {
+        s.set_on = Some(player);
+    }
+    IGNORE.set(s);
+}
+
+/// `by` no longer holds it: let go of once nobody does.
+pub(crate) fn police_ignore_release(m: &Mod, by: u8) {
+    let mut s = IGNORE.get();
+    s.holders &= !by;
+    IGNORE.set(s);
+    police_ignore_settle(m);
+}
+
+/// Lets go of police-ignore when nobody holds it any more and it is still set.
+pub(crate) fn police_ignore_settle(m: &Mod) {
+    let mut s = IGNORE.get();
+    if s.holders != 0 { return; }
+    let Some(on) = s.set_on else { return };
+    if script::law::set_police_ignore_player(m, on, false).is_some() || world::existence(m, on) == Some(false) {
+        s.set_on = None;
+        IGNORE.set(s);
+    }
+}
+
+/// Whether `by` holds police-ignore and it is set on someone.
+pub(crate) fn police_ignored_by(by: u8) -> bool {
+    let s = IGNORE.get();
+    s.holders & by != 0 && s.set_on.is_some()
+}
+
 // A single clear can leave an active pursuit targeting the revived player.
 // Keep the reset local and bounded, even if the server doesn't share stars.
 struct PursuitReset {
@@ -96,14 +158,14 @@ impl PursuitReset {
         if self.cap.is_some() {
             script::player::set_max_wanted_level(m, 0);
         }
-        script::law::set_police_ignore_player(m, self.player, true);
+        police_ignore(m, self.player, IGNORE_BY_RESET);
         script::player::set_disable_player_wanted_level(m, self.player, 1);
         script::player::clear_player_wanted_level(m, self.player);
     }
 
     fn restore(self, m: &Mod) {
         script::player::set_disable_player_wanted_level(m, self.player, 0);
-        script::law::set_police_ignore_player(m, self.player, false);
+        police_ignore_release(m, IGNORE_BY_RESET);
         if let Some(cap) = self.cap
             && script::player::get_max_wanted_level(m).is_none_or(|current| current == 0)
         {
