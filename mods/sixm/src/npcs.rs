@@ -342,7 +342,8 @@ static COP_SWEEP_TIME: Mutex<(Duration, Duration)> = Mutex::new((Duration::ZERO,
 /// read on this game), so a calmed guard is never put back: when police are
 /// allowed again, or this game leaves, those this game calmed are taken, at
 /// most `COP_TAKES_PER_MINUTE` a minute and nearest first, and the game makes
-/// normal guards there (traidy2222's review, 2026-12-18).
+/// normal guards there (traidy2222's review, 2026-12-18). Past the minute's
+/// limit, police within `CALM_WITHIN` are calmed the same way.
 const POST_NEAR: f32 = 4.0;
 const POST_SOON: Duration = Duration::from_secs(20);
 /// Posts farther than this are forgotten (and found again on the way back).
@@ -363,9 +364,9 @@ struct Posts {
     /// The sweep each officer on foot was first seen in.
     seen: Vec<(Guid, u64)>,
     posts: Vec<Vector3>,
-    /// Guards this game calmed, with their model: only these are taken when
-    /// police are allowed again, never anyone the game put there later.
-    calmed: Vec<(Guid, u64)>,
+    /// Guards this game calmed: only these are taken when police are allowed
+    /// again, never anyone the game put there later.
+    calmed: Vec<Calmed>,
 }
 static POSTS: Mutex<Posts> =
     Mutex::new(Posts { sweep: 0, taken: Vec::new(), seen: Vec::new(), posts: Vec::new(), calmed: Vec::new() });
@@ -423,59 +424,120 @@ fn at_post_decision(known_post: bool, refill: bool) -> AtPost {
 /// like companions (2026-12-18).
 const REL_GROUP_STREET: u32 = 0x7669_4550;
 
+/// A guard this game calmed: who, his model (an id the game gives someone
+/// else later isn't him), and whether his removal has begun.
+#[derive(Clone, Copy)]
+struct Calmed {
+    who: Guid,
+    model: u64,
+    going: bool,
+}
+
+/// At most this many calmed at once, so a huge crowd can't grow the list
+/// without end. Past it, police are left as they are (said in the log).
+const CALM_MOST: usize = 64;
+/// Past the minute's limit, police within this of the player are calmed
+/// instead of left as they are, nearest first: left, one on the ground at a
+/// state prison shot the player and the rest joined in (2026-12-18).
+const CALM_WITHIN: f32 = 100.0;
+static CALM_FULL_SAID: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// What the sweep does with an officer it would take.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Plan {
+    Take,
+    Calm,
+    Leave,
+}
+
+/// `gone` taken so far this sweep, `room` the minute's limit lets go, `d` the
+/// distance to the player (negative when unread).
+fn plan(gone: usize, room: usize, d: f32) -> Plan {
+    if gone < room { Plan::Take } else if (0.0..=CALM_WITHIN).contains(&d) { Plan::Calm } else { Plan::Leave }
+}
+
 /// Calms `g` (with `POSTS` not held) and notes him for taking later.
 fn calm_guard(m: &Mod, g: Guid) {
+    if is_calmed(g) { return; }
+    if posts().calmed.len() >= CALM_MOST {
+        let mut said = CALM_FULL_SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            m.log(&format!("cops: {CALM_MOST} calmed already, the most at once: police left as they are"));
+            *said = Some(Instant::now());
+        }
+        return;
+    }
     let Some(model) = world::model_of(m, g) else { return };
     if !world::set_group(m, g, REL_GROUP_STREET) { return; }
     world::block_events(m, g, true);
     let mut p = posts();
-    if !p.calmed.iter().any(|(c, _)| *c == g) { p.calmed.push((g, model)); }
+    if !p.calmed.iter().any(|c| c.who == g) { p.calmed.push(Calmed { who: g, model, going: false }); }
 }
 
 /// Whether `g` is a guard this game calmed.
 fn is_calmed(g: Guid) -> bool {
-    posts().calmed.iter().any(|(c, _)| *c == g)
+    posts().calmed.iter().any(|c| c.who == g)
 }
 
-/// Whether a noted guard is still the one calmed: there, the same model, and
-/// still in the street's group (an id the game gave someone else isn't).
-fn still_calmed(exists: Option<bool>, model: Option<u64>, noted: u64, group: Option<u32>) -> bool {
-    exists == Some(true) && model == Some(noted) && group == Some(REL_GROUP_STREET)
+/// What becomes of a calmed guard's entry when police are allowed again.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Gone (his removal is confirmed), or the id is someone else's now.
+    Forget,
+    /// Unread, or his removal has begun but isn't confirmed: kept, read again.
+    Wait,
+    Take,
+}
+
+fn calmed_next(exists: Option<bool>, model: Option<u64>, c: Calmed) -> Next {
+    match (exists, model) {
+        (Some(false), _) => Next::Forget,
+        (Some(true), Some(m)) if m != c.model => Next::Forget,
+        (Some(true), Some(_)) if !c.going => Next::Take,
+        _ => Next::Wait,
+    }
 }
 
 /// Police are allowed again, or this game leaves: the guards this game calmed
 /// are taken, nearest first and within the minute's limit, so a prison isn't
-/// emptied in one frame. Called every tick until none is left.
+/// emptied in one frame. An entry is forgotten only once the guard is
+/// confirmed gone. Called every tick until none is left.
 fn replace_calmed(m: &Mod) {
     let calmed = posts().calmed.clone();
     if calmed.is_empty() { return; }
     let here = game::player_ped(m).and_then(|p| game::coords(m, p));
-    let mut left: Vec<(f32, Guid, u64)> = Vec::new();
-    let mut dropped: Vec<Guid> = Vec::new();
-    for (g, model) in calmed {
-        if !still_calmed(world::existence(m, g), world::model_of(m, g), model, world::group_of(m, g)) {
-            dropped.push(g);
-            continue;
+    let mut ready: Vec<(f32, Guid)> = Vec::new();
+    let mut forget: Vec<Guid> = Vec::new();
+    for c in calmed {
+        match calmed_next(world::existence(m, c.who), world::model_of(m, c.who), c) {
+            Next::Forget => forget.push(c.who),
+            Next::Wait => {}
+            Next::Take => {
+                let d = match (here, game::coords(m, c.who)) { (Some(a), Some(b)) => a.distance(b), _ => f32::MAX };
+                ready.push((d, c.who));
+            }
         }
-        let d = match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => f32::MAX };
-        left.push((d, g, model));
     }
-    left.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ready.sort_by(|a, b| a.0.total_cmp(&b.0));
     let now = Instant::now();
     let room = {
         let mut t = COP_TAKES.lock().unwrap_or_else(|e| e.into_inner());
         t.retain(|&w| now.saturating_duration_since(w) < COP_MINUTE);
         cop_room(&t, now)
     };
-    let going: Vec<Guid> = left.iter().take(room).map(|&(_, g, _)| g).collect();
+    let going: Vec<Guid> = ready.iter().take(room).map(|&(_, g)| g).collect();
     for &g in &going {
         delete_ambient(m, g);
     }
     if !going.is_empty() {
         COP_TAKES.lock().unwrap_or_else(|e| e.into_inner()).extend(std::iter::repeat_n(now, going.len()));
-        m.log(&format!("cops: took {} calmed guards for the game to replace ({} left)", going.len(), left.len() - going.len()));
+        m.log(&format!("cops: took {} calmed guards for the game to replace ({} more to go)", going.len(), ready.len() - going.len()));
     }
-    posts().calmed.retain(|(g, _)| !going.contains(g) && !dropped.contains(g));
+    let mut p = posts();
+    p.calmed.retain(|c| !forget.contains(&c.who));
+    for c in p.calmed.iter_mut() {
+        if going.contains(&c.who) { c.going = true; }
+    }
 }
 
 /// The police are allowed again, or this game leaves: posts are forgotten,
@@ -518,13 +580,32 @@ fn a_post_is_taken_once_and_one_that_refills_anyway_is_left_alone() {
 }
 
 #[test]
-fn only_the_guard_calmed_is_taken_later() {
-    let street = Some(REL_GROUP_STREET);
-    assert!(still_calmed(Some(true), Some(7), 7, street));
-    assert!(!still_calmed(Some(false), Some(7), 7, street), "gone");
-    assert!(!still_calmed(None, Some(7), 7, street), "unread");
-    assert!(!still_calmed(Some(true), Some(8), 7, street), "the id is someone else now");
-    assert!(!still_calmed(Some(true), Some(7), 7, Some(COP_GROUP)), "not ours to take");
+fn a_calmed_guard_is_forgotten_only_once_gone() {
+    let g = Guid { low: 7, high: 0 };
+    let calm = Calmed { who: g, model: 7, going: false };
+    let going = Calmed { going: true, ..calm };
+    assert_eq!(calmed_next(Some(true), Some(7), calm), Next::Take);
+    assert_eq!(calmed_next(Some(true), Some(7), going), Next::Wait, "removal begun, not confirmed");
+    assert_eq!(calmed_next(Some(false), Some(7), going), Next::Forget, "confirmed gone");
+    assert_eq!(calmed_next(None, None, calm), Next::Wait, "unread: read again");
+    assert_eq!(calmed_next(Some(true), None, calm), Next::Wait, "model unread");
+    assert_eq!(calmed_next(Some(true), Some(8), calm), Next::Forget, "the id is someone else now");
+}
+
+#[test]
+fn past_the_limit_the_nearest_within_100_m_are_calmed() {
+    // Officers nearest first; the minute's limit lets two go.
+    let distances = [5.0, 20.0, 60.0, 99.0, 140.0, -1.0];
+    let room = 2;
+    let mut gone = 0;
+    let plans: Vec<Plan> = distances.iter().map(|&d| {
+        let p = plan(gone, room, d);
+        if p == Plan::Take { gone += 1; }
+        p
+    }).collect();
+    assert_eq!(plans, [Plan::Take, Plan::Take, Plan::Calm, Plan::Calm, Plan::Leave, Plan::Leave]);
+    assert_eq!(plan(0, 0, 50.0), Plan::Calm, "limit used up: calmed");
+    assert_eq!(plan(0, 6, 50.0), Plan::Take, "within the limit: taken as before");
 }
 
 fn is_cop_group(group: u64) -> bool {
@@ -630,11 +711,11 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     // Read from the game first, with POSTS not held.
     let on_foot: Vec<Guid> = cops.iter().copied().filter(|&g| world::vehicle_of(m, g).is_none()).collect();
     // Calmed guards the game has since removed are forgotten.
-    let calmed: Vec<Guid> = posts().calmed.iter().map(|(g, _)| *g).collect();
+    let calmed: Vec<Guid> = posts().calmed.iter().map(|c| c.who).collect();
     let calmed_gone: Vec<Guid> = calmed.into_iter().filter(|&g| world::existence(m, g) == Some(false)).collect();
     let sweep = {
         let mut p = posts();
-        p.calmed.retain(|(g, _)| !calmed_gone.contains(g));
+        p.calmed.retain(|c| !calmed_gone.contains(&c.who));
         p.sweep += 1;
         let sweep = p.sweep;
         p.taken.retain(|t| now.saturating_duration_since(t.when) <= POST_SOON);
@@ -676,7 +757,11 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                     AtPost::Take => {}
                 }
             }
-            if gone >= room { continue; }
+            match plan(gone, room, far(g)) {
+                Plan::Take => {}
+                Plan::Calm => { calm_guard(m, g); continue; }
+                Plan::Leave => continue,
+            }
             posts().taken.push(Take { at, when: now, sweep, who: g });
             m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
             delete_ambient(m, g);
@@ -698,7 +783,11 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             let (Some(seated), Some(cops)) = (seated, cops) else { continue };
             let cost = car_cost(&cops);
             if gone + cost > room {
-                if cost <= COP_SWEEP_MOST { continue; } // a later sweep, with room for it
+                // A later sweep takes it; meanwhile one near enough is calmed.
+                if cost <= COP_SWEEP_MOST {
+                    if plan(gone, room, far(g)) == Plan::Calm { calm_guard(m, g); }
+                    continue;
+                }
             } else {
                 m.log(&format!("cops: took a police car and {} in it {:.0} m away", cost - 1, far(car)));
                 // Exactly those read above: nobody is looked for again.
@@ -710,7 +799,11 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 continue;
             }
         }
-        if gone >= room { continue; }
+        match plan(gone, room, far(g)) {
+            Plan::Take => {}
+            Plan::Calm => { calm_guard(m, g); continue; }
+            Plan::Leave => continue,
+        }
         m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
         delete_ambient(m, g);
         gone += 1;
@@ -935,7 +1028,7 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         ));
         let cop = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]));
         let mission = if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { " mission" } else { "" };
-        let swept = if is_calmed(g) { " guard calmed at a post".to_owned() } else if !cop { String::new() } else {
+        let swept = if is_calmed(g) { " calmed (swapped for a fresh one when police are allowed)".to_owned() } else if !cop { String::new() } else {
             match cop_kept_because(g, player) {
                 Some(why) => format!(" POLICE kept: {why}"),
                 None => " POLICE going".to_owned(),
