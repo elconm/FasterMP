@@ -889,7 +889,9 @@ fn yield_clear_hold(m: &Mod) {
 }
 
 fn tick_clear_hold(m: &Mod, now: Instant, ped: Option<Guid>, resetting: bool) {
-    match combat().wanted.poll_clear_hold(now, ped, resetting) {
+    // Read first: the guard must be dropped before the cleanup calls the game.
+    let end = combat().wanted.poll_clear_hold(now, ped, resetting);
+    match end {
         ClearHoldEnd::Kept => {}
         ClearHoldEnd::Restore(old_ped) => restore_clear_hold_flags(m, old_ped),
         ClearHoldEnd::Yielded => yield_clear_hold(m),
@@ -3177,6 +3179,9 @@ mod wanted_tests {
         thread_local! {
             static FAKE_WANTED: Cell<u64> = const { Cell::new(0) };
             static FAKE_ARRESTING: Cell<u64> = const { Cell::new(0) };
+            // Calls that changed police-ignore or wanted-disable while the
+            // combat mutex was held (the cleanup must call the game unlocked).
+            static LOCKED_CALLS: Cell<u32> = const { Cell::new(0) };
         }
 
         extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> bool {
@@ -3216,9 +3221,13 @@ mod wanted_tests {
                     unsafe { out.write(6) };
                     true
                 }
+                n::SET_POLICE_IGNORE_PLAYER | n::_SET_DISABLE_PLAYER_WANTED_LEVEL => {
+                    if matches!(COMBAT.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                        LOCKED_CALLS.set(LOCKED_CALLS.get() + 1);
+                    }
+                    true
+                }
                 n::RESET_PLAYER_ARREST_STATE
-                | n::SET_POLICE_IGNORE_PLAYER
-                | n::_SET_DISABLE_PLAYER_WANTED_LEVEL
                 | n::SET_MAX_WANTED_LEVEL
                 | n::GET_ENTITY_COORDS => true,
                 _ => false,
@@ -3331,8 +3340,26 @@ mod wanted_tests {
         assert!(combat().wanted.clear_hold.is_some());
 
         // 7. `tick_clear_hold`: expiry path (`poll_clear_hold` -> `restore_clear_hold_flags`).
+        LOCKED_CALLS.set(0);
         tick_clear_hold(&m, Instant::now() + WANTED_CLEAR_HOLD + Duration::from_secs(1), Some(ped), false);
         assert!(combat().wanted.clear_hold.is_none());
+        assert_eq!(LOCKED_CALLS.get(), 0, "expiry cleanup called the game with the combat mutex held");
+
+        // 7b. `tick_clear_hold`: a reset takes over (`Yielded` -> the clear's
+        // police-ignore holder released, which lets go of it through the game).
+        assert!(begin_clear_hold(&m, ped, Instant::now(), false));
+        assert!(combat().wanted.clear_hold.is_some());
+        LOCKED_CALLS.set(0);
+        tick_clear_hold(&m, Instant::now(), Some(ped), true);
+        assert!(combat().wanted.clear_hold.is_none());
+        assert_eq!(LOCKED_CALLS.get(), 0, "reset-yield cleanup called the game with the combat mutex held");
+
+        // 7c. `begin_clear_hold` while a reset runs drops the hold the same way.
+        assert!(begin_clear_hold(&m, ped, Instant::now(), false));
+        LOCKED_CALLS.set(0);
+        begin_clear_hold(&m, ped, Instant::now(), true);
+        assert!(combat().wanted.clear_hold.is_none());
+        assert_eq!(LOCKED_CALLS.get(), 0, "begin_clear_hold's yield called the game with the combat mutex held");
 
         // 8. `apply_wanted`: disabled fast-path and `0 -> >0` transition with WANTED bit.
         FAKE_ARRESTING.set(0);

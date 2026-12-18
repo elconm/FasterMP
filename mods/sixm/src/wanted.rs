@@ -147,12 +147,25 @@ fn current_to_let_go(s: &IgnoreHold) -> Option<Guid> {
     (s.holders == 0).then_some(s.set_on).flatten()
 }
 
-/// Tries each pending body once. The current body and the one being taken
-/// back are never let go of here; a current body still queued is dropped
-/// from the queue untouched.
+// The game is never called with `IGNORE` borrowed: each step reads what to
+// do, calls the game, then writes the result back.
+
+/// The pending bodies to try letting go of: not the current body, nor the
+/// one being taken back.
+fn settle_plan(s: &IgnoreHold) -> Vec<Guid> {
+    s.old.iter().copied().filter(|&o| Some(o) != s.set_on && Some(o) != s.want).collect()
+}
+
+/// Drops the bodies let go of, and a current body still queued (untouched).
+fn settle_apply(s: &mut IgnoreHold, done: &[Guid]) {
+    let current = s.set_on;
+    s.old.retain(|o| Some(*o) != current && !done.contains(o));
+}
+
+/// Tries each pending body once (see [`settle_plan`] and [`settle_apply`]).
 fn settle_old(s: &mut IgnoreHold, mut let_go: impl FnMut(Guid) -> bool) {
-    let (current, want) = (s.set_on, s.want);
-    s.old.retain(|&o| Some(o) != current && (Some(o) == want || !let_go(o)));
+    let done: Vec<Guid> = settle_plan(s).into_iter().filter(|&o| let_go(o)).collect();
+    settle_apply(s, &done);
 }
 
 /// Holds police-ignore on `player` for `by`.
@@ -160,11 +173,13 @@ pub(crate) fn police_ignore(m: &Mod, player: Guid, by: u8) {
     IGNORE.with_borrow_mut(|s| {
         s.holders |= by;
         take_over(s, player);
-        if script::law::set_police_ignore_player(m, player, true).is_some() {
-            confirmed(s, player);
-        }
-        settle_old(s, |o| let_go(m, o));
     });
+    if script::law::set_police_ignore_player(m, player, true).is_some() {
+        IGNORE.with_borrow_mut(|s| {
+            if s.want == Some(player) { confirmed(s, player); }
+        });
+    }
+    police_ignore_settle(m);
 }
 
 /// `by` no longer holds it: let go of once nobody does.
@@ -176,9 +191,12 @@ pub(crate) fn police_ignore_release(m: &Mod, by: u8) {
 /// Lets go of police-ignore on old bodies still holding it, and on the
 /// current one once nobody holds it any more.
 pub(crate) fn police_ignore_settle(m: &Mod) {
+    let (plan, current) = IGNORE.with_borrow(|s| (settle_plan(s), current_to_let_go(s)));
+    let done: Vec<Guid> = plan.into_iter().filter(|&o| let_go(m, o)).collect();
+    let current_done = current.filter(|&on| let_go(m, on));
     IGNORE.with_borrow_mut(|s| {
-        settle_old(s, |o| let_go(m, o));
-        if let Some(on) = current_to_let_go(s) && let_go(m, on) {
+        settle_apply(s, &done);
+        if current_done.is_some() && current_to_let_go(s) == current_done {
             s.set_on = None;
         }
     });
