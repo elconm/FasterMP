@@ -348,9 +348,9 @@ fn refilled(taken: &[Take], at: Vector3, now: Instant, first_seen: u64, gone: im
 }
 
 /// What becomes of a calmed guard's entry after a try to put it back: kept
-/// (to try again) unless it is known to be gone or both calls ran.
-fn restore_done(exists: Option<bool>, group_back: bool, events_back: bool) -> bool {
-    exists == Some(false) || (exists == Some(true) && group_back && events_back)
+/// (to try again) unless it is known to be gone or its group went back.
+fn restore_done(exists: Option<bool>, group_back: bool) -> bool {
+    exists == Some(false) || (exists == Some(true) && group_back)
 }
 
 /// Scenario people (population type 4) are the ones a post puts back: the
@@ -367,11 +367,13 @@ fn pop_of(m: &Mod, g: Guid) -> Option<i32> {
 const REL_GROUP_STREET: u32 = 0x7669_4550;
 
 /// A guard left at a post: out of the police group into the street's
-/// (`REL_GROUP_STREET`), and deaf to the world around it. Left as they were,
-/// the prison's tower guards opened fire on a player in the yard though the
-/// police ignored the player (2026-12-18). In the group the player is liked by
-/// (world::REL_GROUP_FRIEND) they stopped, but walked after the player like
-/// companions. Out of `COP`, the sweep doesn't see them again.
+/// (`REL_GROUP_STREET`). Left as they were, the prison's tower guards opened
+/// fire on a player in the yard though the police ignored the player
+/// (2026-12-18). In the group the player is liked by (world::REL_GROUP_FRIEND)
+/// they stopped, but walked after the player like companions. Only the group
+/// is changed: it can be read first and put back exactly. Event blocking
+/// can't be read on this game, so it is left as the game set it. Out of
+/// `COP`, the sweep doesn't see them again.
 fn calm_guard(m: &Mod, p: &mut Posts, g: Guid) -> bool {
     if !p.calmed.iter().any(|(c, _)| *c == g) {
         // Only a guard whose group could be read is changed: it is put back.
@@ -379,14 +381,13 @@ fn calm_guard(m: &Mod, p: &mut Posts, g: Guid) -> bool {
         p.calmed.push((g, group));
     }
     world::set_group(m, g, REL_GROUP_STREET);
-    m.call(n::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &Args::new().guid(g).bool(true));
     true
 }
 
-/// Puts every calmed guard still there back in its group and listening to
-/// the world, and forgets the posts. An entry stays until that worked or the
-/// guard is gone, and is tried again next time (every tick while the police
-/// are allowed, and on leaving).
+/// Puts every calmed guard still there back in its group, and forgets the
+/// posts. An entry stays until that worked or the guard is gone, and is tried
+/// again: every tick while the police are allowed, on leaving, and while
+/// offline through [`retry_restore`].
 fn restore_guards(m: &Mod) {
     let mut p = POSTS.lock().unwrap_or_else(|e| e.into_inner());
     p.posts.clear();
@@ -395,13 +396,8 @@ fn restore_guards(m: &Mod) {
     if p.calmed.is_empty() { return; }
     p.calmed.retain(|&(g, group)| {
         let exists = world::existence(m, g);
-        let (group_back, events_back) = if exists == Some(true) {
-            (world::set_group(m, g, group),
-             m.call(n::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &Args::new().guid(g).bool(false)).is_some())
-        } else {
-            (false, false)
-        };
-        !restore_done(exists, group_back, events_back)
+        let group_back = exists == Some(true) && world::set_group(m, g, group);
+        !restore_done(exists, group_back)
     });
     let left = p.calmed.len();
     if left > 0 { m.log(&format!("cops: {left} calmed guards not put back yet, trying again")); }
@@ -438,11 +434,10 @@ fn a_spot_refilled_soon_after_a_take_becomes_a_post() {
 
 #[test]
 fn a_calmed_guard_is_forgotten_only_once_put_back_or_gone() {
-    assert!(restore_done(Some(true), true, true));
-    assert!(!restore_done(Some(true), true, false), "still deaf to the world");
-    assert!(!restore_done(Some(true), false, true), "still in the friendly group");
-    assert!(restore_done(Some(false), false, false), "gone");
-    assert!(!restore_done(None, false, false), "unknown: try again");
+    assert!(restore_done(Some(true), true));
+    assert!(!restore_done(Some(true), false), "still in the street's group");
+    assert!(restore_done(Some(false), false), "gone");
+    assert!(!restore_done(None, false), "unknown: try again");
 }
 
 // While `cops = false`, the game's police are told to leave the player be:
@@ -672,11 +667,22 @@ pub fn release_population(m: &Mod) {
 pub fn stock_tick(m: &Mod) {
     hold_population(m, STOCK, false);
     hold_cops(m, true);
+    if guards_to_restore() { restore_guards(m); }
+    crate::wanted::police_ignore_settle(m);
 }
 
+fn guards_to_restore() -> bool {
+    !POSTS.lock().unwrap_or_else(|e| e.into_inner()).calmed.is_empty()
+}
+
+/// Offline (no server): whatever leaving could not undo at once is tried
+/// again every tick until it is done: population, cops, calmed guards and
+/// police-ignore.
 pub fn retry_restore(m: &Mod) {
     let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some())
-        || COPS.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        || COPS.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || guards_to_restore()
+        || crate::wanted::police_ignore_pending();
     if pending { stock_tick(m); }
 }
 
