@@ -260,6 +260,9 @@ struct Shared {
     /// The clothes of each person a resource placed, in its order (`items`).
     placed_clothes: BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
     placed_dressed: BTreeMap<String, std::time::Instant>,
+    /// Where each person a resource placed walks to, in its order (`walk`).
+    placed_walks: BTreeMap<String, Vec<Option<[f32; 3]>>>,
+    placed_walked: BTreeMap<String, std::time::Instant>,
     placed_changed: BTreeMap<String, std::time::Instant>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
@@ -423,6 +426,8 @@ impl Shared {
         self.placed_changed.remove(owner);
         self.placed_clothes.remove(owner);
         self.placed_dressed.remove(owner);
+        self.placed_walks.remove(owner);
+        self.placed_walked.remove(owner);
     }
 
     /// How many people the resources other than `owner` ask for.
@@ -704,15 +709,26 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
     vm.function("peds", "place", move |_, list: Table| {
         let want = org::parse_placed(&list)?;
         let clothes = placed_clothes(&list)?;
+        let walks = placed_walks(&list, &want)?;
         if !supported {
             return Ok((false, Some("this build cannot place people")));
         }
         let mut sh = place_shared.borrow_mut();
         let now = std::time::Instant::now();
         if sh.placed_peds.get(&owner).map_or(want.is_empty(), |old| *old == want) {
-            // The same people: only what they wear may have changed. They
-            // are dressed again, not made again, a few times a second at most.
+            // The same people: only what they wear, or where they walk, may
+            // have changed. They are dressed again or turn and go, not made
+            // again, a few times a second at most.
+            let same_walks = sh.placed_walks.get(&owner).map_or(walks.iter().all(Option::is_none), |old| *old == walks);
             if sh.placed_clothes.get(&owner).map_or(true, |old| *old == clothes) {
+                if same_walks {
+                    return Ok((true, None));
+                }
+                if sh.placed_walked.get(&owner).is_some_and(|at| now.saturating_duration_since(*at) < org::WALK_EVERY) {
+                    return Ok((false, Some("walked less than a quarter of a second ago")));
+                }
+                sh.placed_walked.insert(owner.clone(), now);
+                sh.placed_walks.insert(owner.clone(), walks);
                 return Ok((true, None));
             }
             if sh.placed_dressed.get(&owner).is_some_and(|at| now.saturating_duration_since(*at) < org::DRESS_EVERY) {
@@ -720,6 +736,7 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             }
             sh.placed_dressed.insert(owner.clone(), now);
             sh.placed_clothes.insert(owner.clone(), clothes);
+            sh.placed_walks.insert(owner.clone(), walks);
             return Ok((true, None));
         }
         if !org::fits(sh.race_organizers.len(), sh.peds_placed_besides(&owner), want.len()) {
@@ -735,9 +752,11 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
         if want.is_empty() {
             sh.placed_peds.remove(&owner);
             sh.placed_clothes.remove(&owner);
+            sh.placed_walks.remove(&owner);
         } else {
             sh.placed_peds.insert(owner.clone(), want);
             sh.placed_clothes.insert(owner.clone(), clothes);
+            sh.placed_walks.insert(owner.clone(), walks);
         }
         Ok((true, None))
     })?;
@@ -759,8 +778,47 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
         let mut sh = shared.borrow_mut();
         sh.placed_peds.remove(&owner);
         sh.placed_clothes.remove(&owner);
+        sh.placed_walks.remove(&owner);
         Ok(true)
     })
+}
+
+/// Where each person in a `peds.place` list walks to, in its order: none for
+/// a person without `walk`. A walk is `{x=, y=, z=}`, at most
+/// `WALK_MOST` metres from where the person is made.
+fn placed_walks(list: &Table, want: &[crate::race_organizers::Want]) -> mlua::Result<Vec<Option<[f32; 3]>>> {
+    let mut out = Vec::new();
+    for (i, person) in list.sequence_values::<Table>().enumerate() {
+        if i >= want.len() {
+            break;
+        }
+        let walk = match person?.get::<Value>("walk")? {
+            Value::Nil => {
+                out.push(None);
+                continue;
+            }
+            Value::Table(t) => t,
+            _ => return Err(mlua::Error::runtime("peds.place: a walk is {x=, y=, z=}")),
+        };
+        let num = |k: &str| -> mlua::Result<f32> {
+            match walk.get::<Value>(k)? {
+                Value::Number(v) if v.is_finite() => Ok(v as f32),
+                Value::Integer(v) => Ok(v as f32),
+                _ => Err(mlua::Error::runtime(format!("peds.place: a walk needs a number {k}"))),
+            }
+        };
+        let to = [num("x")?, num("y")?, num("z")?];
+        let from = want[i].at;
+        let gap = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2) + (to[2] - from[2]).powi(2)).sqrt();
+        if gap > crate::race_organizers::WALK_MOST {
+            return Err(mlua::Error::runtime(format!(
+                "peds.place: a walk goes at most {} m from where the person is made",
+                crate::race_organizers::WALK_MOST
+            )));
+        }
+        out.push(Some(to));
+    }
+    Ok(out)
 }
 
 /// The clothes of each person in a `peds.place` list, in its order: none for
@@ -2384,7 +2442,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             crate::script_lights::step(m, s.view.as_deref(), &s.lights);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
             let running = |owner: &str| rt.running.contains_key(owner);
-            rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, running);
+            rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, &s.placed_walks, running);
         }
         let looks = rt.placed_peds.looks(crate::outfit::preset_of);
         {
@@ -6072,6 +6130,36 @@ mod input_tests {
         assert!(shared.borrow().placed_clothes["shop"][0].is_none());
         vm.load("clear", "assert(peds.clear())").unwrap();
         assert!(!shared.borrow().placed_clothes.contains_key("shop"));
+    }
+
+    #[test]
+    fn peds_place_walks_its_people_without_making_them_again() {
+        let (vm, shared) = people_vm("corner", true);
+        let one = |walk: &str| format!("{{{{x=1, y=2, z=3, model='0c5b4035'{walk}}}}}");
+        vm.load("first", &format!("assert(peds.place({}))", one(""))).unwrap();
+        assert_eq!(shared.borrow().placed_walks["corner"], vec![None]);
+        let stamp = shared.borrow().placed_changed["corner"];
+        // Somewhere to walk: the same person, not made again, at once.
+        vm.load("go", &format!("assert(peds.place({}))", one(", walk={x=11, y=2, z=3}"))).unwrap();
+        assert_eq!(shared.borrow().placed_changed["corner"], stamp, "not made again");
+        assert_eq!(shared.borrow().placed_walks["corner"], vec![Some([11.0, 2.0, 3.0])]);
+        // Another target within a quarter of a second is refused; the same one again never is.
+        vm.load(
+            "soon",
+            &format!("local ok, why = peds.place({}) assert(ok == false and why:find('quarter'))", one(", walk={x=1, y=12, z=3}")),
+        )
+        .unwrap();
+        vm.load("again", &format!("for i = 1, 50 do assert(peds.place({})) end", one(", walk={x=11, y=2, z=3}"))).unwrap();
+        let aged = std::time::Instant::now() - crate::race_organizers::WALK_EVERY;
+        shared.borrow_mut().placed_walked.insert("corner".into(), aged);
+        vm.load("back", &format!("assert(peds.place({}))", one(""))).unwrap();
+        assert_eq!(shared.borrow().placed_walks["corner"], vec![None], "asked to walk nowhere: stops");
+        // Too far, or not a place: refused before anything changes.
+        vm.load("far", &format!("assert(not pcall(peds.place, {}))", one(", walk={x=1, y=500, z=3}"))).unwrap();
+        vm.load("bad", &format!("assert(not pcall(peds.place, {}))", one(", walk={x='a', y=2, z=3}"))).unwrap();
+        vm.load("bad2", &format!("assert(not pcall(peds.place, {}))", one(", walk=5"))).unwrap();
+        vm.load("clear", "assert(peds.clear())").unwrap();
+        assert!(!shared.borrow().placed_walks.contains_key("corner"));
     }
 
     #[test]
