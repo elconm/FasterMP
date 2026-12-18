@@ -362,18 +362,23 @@ fn pop_of(m: &Mod, g: Guid) -> Option<i32> {
     m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int())
 }
 
-/// A guard left at a post: out of the police group into the one the player
-/// is liked by (world::REL_GROUP_FRIEND, the group of the people the mod makes
-/// itself), and deaf to the world around it. Left as they were, the prison's
-/// tower guards opened fire on a player in the yard though the police ignored
-/// the player (2026-12-18). Out of `COP`, the sweep doesn't see them again.
+/// The group the game's people on the street are in: most of the people near
+/// a player in every `copprobe` (prison, Hamlet, the city, 2026-12-18).
+const REL_GROUP_STREET: u32 = 0x7669_4550;
+
+/// A guard left at a post: out of the police group into the street's
+/// (`REL_GROUP_STREET`), and deaf to the world around it. Left as they were,
+/// the prison's tower guards opened fire on a player in the yard though the
+/// police ignored the player (2026-12-18). In the group the player is liked by
+/// (world::REL_GROUP_FRIEND) they stopped, but walked after the player like
+/// companions. Out of `COP`, the sweep doesn't see them again.
 fn calm_guard(m: &Mod, p: &mut Posts, g: Guid) -> bool {
     if !p.calmed.iter().any(|(c, _)| *c == g) {
         // Only a guard whose group could be read is changed: it is put back.
         let Some(group) = world::group_of(m, g) else { return false };
         p.calmed.push((g, group));
     }
-    world::set_group(m, g, world::REL_GROUP_FRIEND);
+    world::set_group(m, g, REL_GROUP_STREET);
     m.call(n::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &Args::new().guid(g).bool(true));
     true
 }
