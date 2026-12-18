@@ -93,25 +93,47 @@ pub(crate) const IGNORE_BY_NO_COPS: u8 = 2;
 /// A script's `wanted.set(0)` (combat.rs's clear hold).
 pub(crate) const IGNORE_BY_CLEAR: u8 = 4;
 
+/// Old bodies still to let go of, after a handoff whose let-go didn't work.
+const IGNORE_OLD_MOST: usize = 4;
+
 #[derive(Clone, Copy, Default)]
 struct IgnoreHold {
     holders: u8,
     set_on: Option<Guid>,
+    old: [Option<Guid>; IGNORE_OLD_MOST],
 }
 
 thread_local! {
     // The game thread's: the net tick runs both wanted and npcs.
-    static IGNORE: std::cell::Cell<IgnoreHold> = const { std::cell::Cell::new(IgnoreHold { holders: 0, set_on: None }) };
+    static IGNORE: std::cell::Cell<IgnoreHold> =
+        const { std::cell::Cell::new(IgnoreHold { holders: 0, set_on: None, old: [None; IGNORE_OLD_MOST] }) };
+}
+
+/// Lets go of police-ignore on `ped`: done once the call ran or `ped` is gone.
+fn let_go(m: &Mod, ped: Guid) -> bool {
+    script::law::set_police_ignore_player(m, ped, false).is_some() || world::existence(m, ped) == Some(false)
+}
+
+/// Keeps `ped` to let go of later, after a handoff whose let-go didn't work.
+/// Full, the oldest is tried once more and dropped (it is likely long gone).
+fn keep_old(m: &Mod, s: &mut IgnoreHold, ped: Guid) {
+    if s.old.contains(&Some(ped)) { return; }
+    if let Some(slot) = s.old.iter_mut().find(|o| o.is_none()) {
+        *slot = Some(ped);
+        return;
+    }
+    if let Some(oldest) = s.old[0] { let_go(m, oldest); }
+    s.old.rotate_left(1);
+    s.old[IGNORE_OLD_MOST - 1] = Some(ped);
 }
 
 /// Holds police-ignore on `player` for `by`.
 pub(crate) fn police_ignore(m: &Mod, player: Guid, by: u8) {
     let mut s = IGNORE.get();
     s.holders |= by;
-    // A new body (a respawn) takes it over from the old one.
-    if let Some(old) = s.set_on.filter(|o| *o != player)
-        && (script::law::set_police_ignore_player(m, old, false).is_some() || world::existence(m, old) == Some(false))
-    {
+    // A new body (a respawn) takes it over; the old one is let go of, now or later.
+    if let Some(old) = s.set_on.filter(|o| *o != player) {
+        if !let_go(m, old) { keep_old(m, &mut s, old); }
         s.set_on = None;
     }
     if script::law::set_police_ignore_player(m, player, true).is_some() {
@@ -128,15 +150,23 @@ pub(crate) fn police_ignore_release(m: &Mod, by: u8) {
     police_ignore_settle(m);
 }
 
-/// Lets go of police-ignore when nobody holds it any more and it is still set.
+/// Lets go of police-ignore on old bodies still holding it, and on the
+/// current one once nobody holds it any more.
 pub(crate) fn police_ignore_settle(m: &Mod) {
     let mut s = IGNORE.get();
-    if s.holders != 0 { return; }
-    let Some(on) = s.set_on else { return };
-    if script::law::set_police_ignore_player(m, on, false).is_some() || world::existence(m, on) == Some(false) {
-        s.set_on = None;
-        IGNORE.set(s);
+    for slot in &mut s.old {
+        if let Some(ped) = *slot && let_go(m, ped) { *slot = None; }
     }
+    if s.holders == 0 && let Some(on) = s.set_on && let_go(m, on) {
+        s.set_on = None;
+    }
+    IGNORE.set(s);
+}
+
+/// Whether a let-go is still to be done (for the retries while offline).
+pub(crate) fn police_ignore_pending() -> bool {
+    let s = IGNORE.get();
+    s.old.iter().any(Option::is_some) || (s.holders == 0 && s.set_on.is_some())
 }
 
 /// Whether `by` holds police-ignore and it is set on someone.
