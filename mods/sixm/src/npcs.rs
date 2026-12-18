@@ -302,52 +302,50 @@ static COP_SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
 /// `copprobe`, to check the cost in a busy place.
 static COP_SWEEP_TIME: Mutex<(Duration, Duration)> = Mutex::new((Duration::ZERO, Duration::ZERO));
 
-/// Posts: spots where the game puts police back as soon as they go. The
-/// prison in Hamlet has its guards at scenario posts (population type 4): the
-/// game makes a new guard at the post within moments of one being taken, and
-/// taking them over and over (150 times in 25 s on 2026-12-18) ended with the
-/// game crashing on one already gone. Left there, they arrested and shot a
-/// player in the yard, whatever group or police setting they were given.
+/// Places where the game keeps making police. The prison in Hamlet keeps
+/// guards at posts and puts a new one there within moments of one going;
+/// taking them over and over (150 times in 25 s, 2026-12-18) ended with the
+/// game crashing on one already gone, and a state prison had the sweep take
+/// about 1,200 in three minutes. Two rules keep the sweep from fighting that:
 ///
-/// So a spot refilled soon after a take is a post, and while the player is
-/// within `POST_QUIET_WITHIN` of one the game makes no scenario people
-/// (`SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME`, said every frame, so
-/// there is nothing to put back): the post's guard is taken once and not
-/// replaced. With ambient off, no post refilled (2026-12-18). A post that
-/// refills even so is left alone from then on, so the sweep can never take
-/// guard after guard there again.
-const POST_NEAR: f32 = 4.0;
-const POST_SOON: Duration = Duration::from_secs(20);
-/// Within this of a post, scenario people are held off.
-const POST_QUIET_WITHIN: f32 = 300.0;
-/// Posts farther than this are forgotten (and found again on the way back).
+/// - A spot where officers on foot were taken in `POST_SWEEPS` different
+///   sweeps within `POST_SOON` is a post: officers there are left alone. Two
+///   officers already standing near each other, taken in one sweep, count
+///   once. What kind of person comes back doesn't matter.
+/// - At most `AREA_MOST` police are taken within `AREA` of a spot per
+///   `AREA_PER`. Past that, nobody within `AREA` of it is taken for
+///   `AREA_PAUSE`, whatever the game does there.
+///
+/// Nothing is changed on anyone left alone, so nothing is put back: posts and
+/// paused areas are forgotten when the police are allowed again or the game
+/// leaves.
+const POST_NEAR: f32 = 8.0;
+const POST_SWEEPS: usize = 3;
+const POST_SOON: Duration = Duration::from_secs(30);
+const AREA: f32 = 300.0;
+const AREA_MOST: usize = 12;
+const AREA_PER: Duration = Duration::from_secs(60);
+const AREA_PAUSE: Duration = Duration::from_secs(300);
+/// Posts and paused areas farther than this are forgotten.
 const POST_KEPT_WITHIN: f32 = 600.0;
-/// Scenario people (population type 4) are the ones a post puts back.
-const POP_SCENARIO: i32 = 4;
 
-/// A police officer on foot the sweep took: where, when, in which sweep, and who.
+/// Police the sweep took: where, when, and in which sweep.
 #[derive(Clone, Copy)]
 struct Take {
     at: Vector3,
     when: Instant,
     sweep: u64,
-    who: Guid,
 }
 struct Posts {
-    /// Counts the sweeps, so "seen first in a later sweep" can be told.
+    /// Counts the sweeps, so takes in different sweeps can be told apart.
     sweep: u64,
     taken: Vec<Take>,
-    /// The sweep each scenario officer on foot was first seen in.
-    seen: Vec<(Guid, u64)>,
     posts: Vec<Vector3>,
-    /// Posts that refilled even with scenario people held off: left alone.
-    stubborn: Vec<Vector3>,
+    /// Areas where too many were taken lately: left alone until then.
+    paused: Vec<(Vector3, Instant)>,
 }
-static POSTS: Mutex<Posts> =
-    Mutex::new(Posts { sweep: 0, taken: Vec::new(), seen: Vec::new(), posts: Vec::new(), stubborn: Vec::new() });
+static POSTS: Mutex<Posts> = Mutex::new(Posts { sweep: 0, taken: Vec::new(), posts: Vec::new(), paused: Vec::new() });
 
-// `POSTS` is never held while the game is called: what a sweep needs is
-// copied out, the game asked, and the result written back.
 fn posts() -> std::sync::MutexGuard<'static, Posts> {
     POSTS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -356,101 +354,151 @@ fn at_post(posts: &[Vector3], at: Vector3) -> bool {
     posts.iter().any(|p| p.distance(at) <= POST_NEAR)
 }
 
-/// A refill is a new officer near a recent take: first seen in a sweep after
-/// the take, with the one taken gone or on its way out. Two officers standing
-/// near each other in the same sweep are not a refill, nor is one seen while
-/// the taken one is still at its post.
-fn refilled(taken: &[Take], at: Vector3, now: Instant, first_seen: u64, gone: impl Fn(Guid) -> bool) -> bool {
-    taken.iter().any(|t| t.at.distance(at) <= POST_NEAR
-        && now.saturating_duration_since(t.when) <= POST_SOON
-        && first_seen > t.sweep
-        && gone(t.who))
+/// Whether officers keep being taken at `at`: in at least `POST_SWEEPS - 1`
+/// earlier sweeps within `POST_SOON`, so this one would be the next.
+fn keeps_coming(taken: &[Take], at: Vector3, now: Instant, sweep: u64) -> bool {
+    let mut sweeps: Vec<u64> = taken.iter()
+        .filter(|t| t.sweep < sweep && t.at.distance(at) <= POST_NEAR && now.saturating_duration_since(t.when) <= POST_SOON)
+        .map(|t| t.sweep)
+        .collect();
+    sweeps.sort_unstable();
+    sweeps.dedup();
+    sweeps.len() + 1 >= POST_SWEEPS
 }
 
-/// Whether an officer the sweep took is gone, for telling a refill: gone from
-/// the game, or on its way out (retired: the removal is gradual, and a post
-/// put a new guard there while the old one still existed).
-fn taken_gone(m: &Mod, g: Guid) -> bool {
-    puppets::retired(g) || world::existence(m, g) == Some(false)
+/// Whether `AREA_MOST` police were taken within `AREA` of `at` in the last `AREA_PER`.
+fn area_full(taken: &[Take], at: Vector3, now: Instant) -> bool {
+    taken.iter().filter(|t| t.at.distance(at) <= AREA && now.saturating_duration_since(t.when) <= AREA_PER).count() >= AREA_MOST
 }
 
-/// What the sweep does with a scenario officer on foot.
+fn area_paused(paused: &[(Vector3, Instant)], at: Vector3, now: Instant) -> bool {
+    paused.iter().any(|(p, until)| p.distance(at) <= AREA && now < *until)
+}
+
+/// What the sweep does with police at `at`.
 #[derive(Debug, PartialEq, Eq)]
-enum AtPost {
-    /// Taken (and the take noted).
+enum Verdict {
     Take,
-    /// A refill at a new spot: it becomes a post, then this one is taken.
-    NewPost,
-    /// A known post refilled though scenario people are held off: left alone
-    /// from now on.
-    Stubborn,
-    /// At a post already left alone.
+    /// Left alone: a post, or an area paused.
     Leave,
+    /// Left alone, and `at` becomes a post.
+    NewPost,
+    /// Left alone, and the area around `at` is paused.
+    Pause,
 }
 
-fn at_post_decision(stubborn: bool, known_post: bool, refill: bool) -> AtPost {
-    match (stubborn, known_post, refill) {
-        (true, _, _) => AtPost::Leave,
-        (false, true, true) => AtPost::Stubborn,
-        (false, false, true) => AtPost::NewPost,
-        (false, _, false) => AtPost::Take,
+/// `on_foot`: only officers on foot can make a post (a car is traffic).
+fn verdict(p: &Posts, at: Vector3, now: Instant, on_foot: bool) -> Verdict {
+    if area_paused(&p.paused, at, now) || (on_foot && at_post(&p.posts, at)) {
+        Verdict::Leave
+    } else if on_foot && keeps_coming(&p.taken, at, now, p.sweep) {
+        Verdict::NewPost
+    } else if area_full(&p.taken, at, now) {
+        Verdict::Pause
+    } else {
+        Verdict::Take
     }
 }
 
-/// Whether scenario people are held off where the player is: near a post.
-fn quiet_here(here: Vector3) -> bool {
-    posts().posts.iter().any(|p| p.distance(here) <= POST_QUIET_WITHIN)
-}
-
-/// Every frame while `cops = false`: no scenario people near a post.
-fn hold_posts_quiet(m: &Mod, here: Option<Vector3>) {
-    if here.is_some_and(quiet_here) {
-        world::scenario_ped_density(m, 0.0);
+/// Decides for police at `at` and notes the outcome: a take, a new post or a
+/// paused area. True when it may be taken.
+fn may_take(m: &Mod, at: Vector3, now: Instant, on_foot: bool, far: f32) -> bool {
+    let mut p = posts();
+    match verdict(&p, at, now, on_foot) {
+        Verdict::Take => {
+            let sweep = p.sweep;
+            p.taken.push(Take { at, when: now, sweep });
+            true
+        }
+        Verdict::Leave => false,
+        Verdict::NewPost => {
+            p.posts.push(at);
+            drop(p);
+            m.log(&format!("cops: the game keeps making police at a spot {far:.0} m away: left alone there"));
+            false
+        }
+        Verdict::Pause => {
+            p.paused.push((at, now + AREA_PAUSE));
+            drop(p);
+            m.log(&format!("cops: {AREA_MOST} taken within {AREA:.0} m in a minute; nobody there is taken for {} min ({far:.0} m away)", AREA_PAUSE.as_secs() / 60));
+            false
+        }
     }
 }
 
-/// The police are allowed again, or this game leaves: posts are forgotten.
-/// Nothing was changed on anyone, so nothing needs putting back.
+/// Why police at `at` are left alone, for copprobe.
+fn left_alone_because(at: Vector3, on_foot: bool) -> Option<&'static str> {
+    let p = posts();
+    let now = Instant::now();
+    if area_paused(&p.paused, at, now) {
+        Some("too many taken here lately")
+    } else if on_foot && at_post(&p.posts, at) {
+        Some("the game keeps making police here")
+    } else {
+        None
+    }
+}
+
+/// The police are allowed again, or this game leaves: posts and paused areas
+/// are forgotten. Nothing was changed on anyone, so nothing is put back.
 fn forget_posts() {
     let mut p = posts();
-    if p.posts.is_empty() && p.taken.is_empty() && p.seen.is_empty() && p.stubborn.is_empty() { return; }
-    p.posts.clear();
-    p.stubborn.clear();
     p.taken.clear();
-    p.seen.clear();
+    p.posts.clear();
+    p.paused.clear();
 }
 
-fn pop_of(m: &Mod, g: Guid) -> Option<i32> {
-    m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int())
+#[cfg(test)]
+fn take(at: Vector3, when: Instant, sweep: u64) -> Take {
+    Take { at, when, sweep }
 }
 
 #[test]
-fn a_spot_refilled_soon_after_a_take_becomes_a_post() {
+fn a_spot_becomes_a_post_after_takes_in_different_sweeps() {
     let now = Instant::now();
     let gate = Vector3::new(100.0, 200.0, 10.0);
-    let taken_one = Guid { low: 7, high: 0 };
-    let taken = vec![Take { at: gate, when: now, sweep: 3, who: taken_one }];
-    let gone = |_: Guid| true;
-    let soon = now + Duration::from_secs(2);
-    assert!(refilled(&taken, Vector3::new(102.0, 201.0, 10.0), soon, 4, gone));
-    assert!(!refilled(&taken, Vector3::new(102.0, 201.0, 10.0), soon, 3, gone), "seen in the same sweep as the take: already there");
-    assert!(!refilled(&taken, Vector3::new(102.0, 201.0, 10.0), soon, 2, gone), "seen before the take");
-    assert!(!refilled(&taken, Vector3::new(102.0, 201.0, 10.0), soon, 4, |g| g != taken_one), "the one taken is still there");
-    assert!(!refilled(&taken, Vector3::new(110.0, 200.0, 10.0), soon, 4, gone), "another spot");
-    assert!(!refilled(&taken, gate, now + POST_SOON + Duration::from_secs(1), 9, gone), "long after: a new officer passing by");
-    assert!(at_post(&[gate], Vector3::new(101.0, 203.0, 10.0)));
-    assert!(!at_post(&[gate], Vector3::new(100.0, 210.0, 10.0)));
-    assert!(!at_post(&[], gate));
+    let near = Vector3::new(105.0, 203.0, 10.0);
+    // Two already there, taken in the same sweep, count once.
+    let same = [take(gate, now, 3), take(near, now, 3)];
+    assert!(!keeps_coming(&same, gate, now, 4));
+    // Taken in two earlier sweeps: the third is a post, whatever comes back.
+    let two = [take(gate, now, 3), take(near, now, 5)];
+    assert!(keeps_coming(&two, gate, now, 6));
+    assert!(!keeps_coming(&two, gate, now, 5), "a take in this very sweep doesn't count");
+    assert!(!keeps_coming(&two, Vector3::new(120.0, 200.0, 10.0), now, 6), "another spot");
+    assert!(!keeps_coming(&two, gate, now + POST_SOON + Duration::from_secs(1), 9), "long ago");
 }
 
 #[test]
-fn a_post_is_taken_once_and_one_that_refills_anyway_is_left_alone() {
-    assert_eq!(at_post_decision(false, false, false), AtPost::Take, "anyone: taken");
-    assert_eq!(at_post_decision(false, false, true), AtPost::NewPost, "first refill: a post, still taken (it won't refill)");
-    assert_eq!(at_post_decision(false, true, false), AtPost::Take, "a known post's guard, not a refill: taken once");
-    assert_eq!(at_post_decision(false, true, true), AtPost::Stubborn, "refilled though held off: never taken again");
-    assert_eq!(at_post_decision(true, true, true), AtPost::Leave);
-    assert_eq!(at_post_decision(true, false, false), AtPost::Leave);
+fn an_area_is_paused_after_too_many_takes_in_a_minute() {
+    let now = Instant::now();
+    let yard = Vector3::new(0.0, 0.0, 0.0);
+    let many: Vec<Take> = (0..AREA_MOST as u64).map(|i| take(Vector3::new(i as f32 * 20.0, 0.0, 0.0), now, i)).collect();
+    assert!(area_full(&many, yard, now));
+    assert!(!area_full(&many[1..], yard, now), "one fewer");
+    assert!(!area_full(&many, Vector3::new(2_000.0, 0.0, 0.0), now), "elsewhere");
+    assert!(!area_full(&many, yard, now + AREA_PER + Duration::from_secs(1)), "a minute later");
+    let paused = [(yard, now + AREA_PAUSE)];
+    assert!(area_paused(&paused, Vector3::new(250.0, 0.0, 0.0), now));
+    assert!(!area_paused(&paused, Vector3::new(400.0, 0.0, 0.0), now));
+    assert!(!area_paused(&paused, yard, now + AREA_PAUSE));
+}
+
+#[test]
+fn the_verdict_leaves_posts_and_paused_areas_alone() {
+    let now = Instant::now();
+    let gate = Vector3::new(100.0, 200.0, 10.0);
+    let mut p = Posts { sweep: 6, taken: Vec::new(), posts: Vec::new(), paused: Vec::new() };
+    assert_eq!(verdict(&p, gate, now, true), Verdict::Take);
+    p.taken = vec![take(gate, now, 3), take(gate, now, 5)];
+    assert_eq!(verdict(&p, gate, now, true), Verdict::NewPost);
+    assert_eq!(verdict(&p, gate, now, false), Verdict::Take, "a car never makes a post");
+    p.posts.push(gate);
+    assert_eq!(verdict(&p, gate, now, true), Verdict::Leave);
+    p.taken = (0..AREA_MOST as u64).map(|i| take(Vector3::new(0.0, 0.0, 0.0), now, i)).collect();
+    assert_eq!(verdict(&p, Vector3::new(50.0, 0.0, 0.0), now, false), Verdict::Pause);
+    p.paused.push((Vector3::new(0.0, 0.0, 0.0), now + AREA_PAUSE));
+    assert_eq!(verdict(&p, Vector3::new(50.0, 0.0, 0.0), now, false), Verdict::Leave);
 }
 
 fn is_cop_group(group: u64) -> bool {
@@ -537,60 +585,23 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     let here = game::coords(m, player);
     let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
     let now = Instant::now();
-    // The police there are this sweep, read once; scenario officers on foot
-    // are noted the first sweep they are seen in, for telling a refill.
-    let cops: Vec<Guid> = all.into_iter().filter(|&g| world::exists(m, g) && sweepable_cop(m, g, player)).collect();
-    // Read from the game first, with POSTS not held.
-    let scenario: Vec<Guid> = cops.iter().copied()
-        .filter(|&g| world::vehicle_of(m, g).is_none() && pop_of(m, g) == Some(POP_SCENARIO))
-        .collect();
-    let sweep = {
+    {
         let mut p = posts();
         p.sweep += 1;
-        let sweep = p.sweep;
-        p.taken.retain(|t| now.saturating_duration_since(t.when) <= POST_SOON);
+        p.taken.retain(|t| now.saturating_duration_since(t.when) <= POST_SOON.max(AREA_PER));
+        p.paused.retain(|(_, until)| now < *until);
         if let Some(here) = here {
             p.posts.retain(|at| at.distance(here) <= POST_KEPT_WITHIN);
-            p.stubborn.retain(|at| at.distance(here) <= POST_KEPT_WITHIN);
         }
-        p.seen.retain(|(g, _)| cops.contains(g));
-        for &g in &scenario {
-            if !p.seen.iter().any(|(s, _)| *s == g) { p.seen.push((g, sweep)); }
-        }
-        sweep
-    };
+    }
     // People and cars taken this sweep: a car's police count each.
     let mut gone = 0;
-    for g in cops {
+    for g in all {
         if gone >= COP_SWEEP_MOST { break; }
-        if !world::exists(m, g) { continue; }
+        if !world::exists(m, g) || !sweepable_cop(m, g, player) { continue; }
+        let Some(at) = game::coords(m, g) else { continue };
         let Some(car) = world::vehicle_of(m, g) else {
-            let Some(at) = game::coords(m, g) else { continue };
-            // Copied out of POSTS, then the game asked with it let go of.
-            let (first_seen, known_post, stubborn, near_takes) = {
-                let p = posts();
-                let first_seen = p.seen.iter().find(|(s, _)| *s == g).map(|(_, n)| *n);
-                let near: Vec<Take> = p.taken.iter().copied().filter(|t| t.at.distance(at) <= POST_NEAR).collect();
-                (first_seen, at_post(&p.posts, at), at_post(&p.stubborn, at), near)
-            };
-            // Only a scenario officer (noted in `seen`) can be at a post.
-            if let Some(first_seen) = first_seen {
-                let refill = refilled(&near_takes, at, now, first_seen, |t| taken_gone(m, t));
-                match at_post_decision(stubborn, known_post, refill) {
-                    AtPost::Leave => continue,
-                    AtPost::Stubborn => {
-                        posts().stubborn.push(at);
-                        m.log(&format!("cops: a post {:.0} m away refilled with scenario people held off: left alone", far(g)));
-                        continue;
-                    }
-                    AtPost::NewPost => {
-                        posts().posts.push(at);
-                        m.log(&format!("cops: the game keeps putting a guard back {:.0} m away: a post, scenario people held off within {POST_QUIET_WITHIN:.0} m", far(g)));
-                    }
-                    AtPost::Take => {}
-                }
-            }
-            posts().taken.push(Take { at, when: now, sweep, who: g });
+            if !may_take(m, at, now, true, far(g)) { continue; }
             m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
             delete_ambient(m, g);
             gone += 1;
@@ -614,6 +625,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 continue; // the next sweep, with its whole budget
             }
             if cost <= COP_SWEEP_MOST {
+                if !may_take(m, at, now, false, far(car)) { continue; }
                 m.log(&format!("cops: took a police car and {} in it {:.0} m away", cost - 1, far(car)));
                 // Exactly those read above: nobody is looked for again.
                 for p in seated.into_iter().flatten() {
@@ -624,6 +636,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 continue;
             }
         }
+        if !may_take(m, at, now, false, far(g)) { continue; }
         m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
         delete_ambient(m, g);
         gone += 1;
@@ -846,10 +859,10 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         let swept = if !cop { String::new() } else {
             match cop_kept_because(g, player) {
                 Some(why) => format!(" POLICE kept: {why}"),
-                None if world::vehicle_of(m, g).is_none()
-                    && game::coords(m, g).is_some_and(|at| at_post(&posts().stubborn, at)) =>
-                    " POLICE kept: a post that refills anyway".to_owned(),
-                None => " POLICE going".to_owned(),
+                None => match game::coords(m, g).and_then(|at| left_alone_because(at, world::vehicle_of(m, g).is_none())) {
+                    Some(why) => format!(" POLICE kept: {why}"),
+                    None => " POLICE going".to_owned(),
+                },
             }
         };
         lines.push(format!("{d:.0}m model {model} group {group} rel {rel} pop {pop}{mission}{who}{car}{swept}"));
@@ -857,9 +870,8 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
     let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
     let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
     let (last, worst) = *COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let (kept, stubborn) = { let p = posts(); (p.posts.len(), p.stubborn.len()) };
-    let quiet = if game::coords(m, player).is_some_and(quiet_here) { "scenario people held off here" } else { "scenario people as usual" };
-    let head = format!("you are in group {mine}; {kept} posts ({stubborn} refill anyway); {quiet}; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
+    let (kept, paused) = { let p = posts(); let now = Instant::now(); (p.posts.len(), p.paused.iter().filter(|(_, u)| now < *u).count()) };
+    let head = format!("you are in group {mine}; {kept} posts, {paused} areas paused; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
         last.as_secs_f64() * 1000.0, worst.as_secs_f64() * 1000.0,
         near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
     m.log(&format!("copprobe: {head}"));
@@ -1156,7 +1168,6 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let Some(player) = game::player_ped(m) else { return };
     let Some(here) = game::coords(m, player) else { return };
     if !street_cops(view.world_now()) {
-        hold_posts_quiet(m, Some(here));
         sweep_cops(m, player);
     } else {
         forget_posts();
