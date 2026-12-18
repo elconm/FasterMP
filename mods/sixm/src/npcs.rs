@@ -459,7 +459,9 @@ fn plan(gone: usize, room: usize, d: f32) -> Plan {
 /// Calms `g` (with `POSTS` not held) and notes him for taking later.
 /// `stop` also ends what he is doing: police calmed past the minute's limit
 /// may be fighting already, and blocking only stops new reactions (one with
-/// a rifle kept shooting, 2026-12-18). Guards at posts keep their post.
+/// a rifle kept shooting, 2026-12-18). A guard at a post keeps his post
+/// unless he is fighting: one put back at a post during a fight came out
+/// shooting (2026-12-18).
 fn calm_guard(m: &Mod, g: Guid, stop: bool) {
     if is_calmed(g) { return; }
     if posts().calmed.len() >= CALM_MOST {
@@ -473,7 +475,7 @@ fn calm_guard(m: &Mod, g: Guid, stop: bool) {
     let Some(model) = world::model_of(m, g) else { return };
     if !world::set_group(m, g, REL_GROUP_STREET) { return; }
     world::block_events(m, g, true);
-    if stop { world::end_tasks(m, g); }
+    if stop || world::in_combat(m, g) { world::end_tasks(m, g); }
     let mut p = posts();
     if !p.calmed.iter().any(|c| c.who == g) { p.calmed.push(Calmed { who: g, model, going: false }); }
 }
@@ -716,7 +718,14 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     let on_foot: Vec<Guid> = cops.iter().copied().filter(|&g| world::vehicle_of(m, g).is_none()).collect();
     // Calmed guards the game has since removed are forgotten.
     let calmed: Vec<Guid> = posts().calmed.iter().map(|c| c.who).collect();
-    let calmed_gone: Vec<Guid> = calmed.into_iter().filter(|&g| world::existence(m, g) == Some(false)).collect();
+    let calmed_gone: Vec<Guid> = calmed.iter().copied().filter(|&g| world::existence(m, g) == Some(false)).collect();
+    // A calmed guard near the player who is fighting anyway is stopped again.
+    for &g in calmed.iter().filter(|g| !calmed_gone.contains(g)) {
+        if (0.0..=CALM_WITHIN).contains(&far(g)) && world::in_combat(m, g) {
+            world::block_events(m, g, true);
+            world::end_tasks(m, g);
+        }
+    }
     let sweep = {
         let mut p = posts();
         p.calmed.retain(|c| !calmed_gone.contains(&c.who));
