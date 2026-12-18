@@ -302,6 +302,63 @@ static COP_SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
 /// `copprobe`, to check the cost in a busy place.
 static COP_SWEEP_TIME: Mutex<(Duration, Duration)> = Mutex::new((Duration::ZERO, Duration::ZERO));
 
+/// Posts: spots where the game puts police back as soon as they go. The
+/// prison in Hamlet has its guards at scenario posts (population type 4): the
+/// game makes a new guard at the post within moments of one being taken, and
+/// taking them over and over (150 times in 25 s on 2026-12-18) ended with the
+/// game crashing on one already gone. So a spot refilled within `POST_SOON` of
+/// a take is a post, and the sweep leaves police there from then on.
+const POST_NEAR: f32 = 4.0;
+const POST_SOON: Duration = Duration::from_secs(20);
+/// Posts farther than this are forgotten (and found again on the way back).
+const POST_KEPT_WITHIN: f32 = 600.0;
+struct Posts {
+    taken: Vec<(Vector3, Instant)>,
+    posts: Vec<Vector3>,
+}
+static POSTS: Mutex<Posts> = Mutex::new(Posts { taken: Vec::new(), posts: Vec::new() });
+
+fn at_post(posts: &[Vector3], at: Vector3) -> bool {
+    posts.iter().any(|p| p.distance(at) <= POST_NEAR)
+}
+
+fn refilled(taken: &[(Vector3, Instant)], at: Vector3, now: Instant) -> bool {
+    taken.iter().any(|(p, t)| p.distance(at) <= POST_NEAR && now.saturating_duration_since(*t) <= POST_SOON)
+}
+
+/// Whether the police officer on foot standing at `at` is at a post.
+fn on_post(at: Vector3) -> bool {
+    at_post(&POSTS.lock().unwrap_or_else(|e| e.into_inner()).posts, at)
+}
+
+#[test]
+fn a_spot_refilled_soon_after_a_take_becomes_a_post() {
+    let now = Instant::now();
+    let gate = Vector3::new(100.0, 200.0, 10.0);
+    let taken = vec![(gate, now)];
+    assert!(refilled(&taken, Vector3::new(102.0, 201.0, 10.0), now + Duration::from_secs(2)));
+    assert!(!refilled(&taken, Vector3::new(110.0, 200.0, 10.0), now + Duration::from_secs(2)), "another spot");
+    assert!(!refilled(&taken, gate, now + POST_SOON + Duration::from_secs(1)), "long after: a new officer passing by");
+    assert!(at_post(&[gate], Vector3::new(101.0, 203.0, 10.0)));
+    assert!(!at_post(&[gate], Vector3::new(100.0, 210.0, 10.0)));
+    assert!(!at_post(&[], gate));
+}
+
+/// While `cops = false`, the game's police are told to leave the player be
+/// (`SET_POLICE_IGNORE_PLAYER`, already used after a revive in wanted.rs): the
+/// guards left at posts arrested a player in the prison yard though the wanted
+/// level was held at 0 (2026-12-18). Said again every sweep, in case a revive
+/// let go of it; let go of once when the police are allowed again.
+static IGNORED: AtomicBool = AtomicBool::new(false);
+
+fn police_ignore(m: &Mod, player: Option<Guid>, ignore: bool) {
+    if !ignore && !IGNORED.swap(false, Ordering::Relaxed) { return; }
+    let Some(player) = player.or_else(|| game::player_ped(m)) else { return };
+    if larp_mod_api::script::law::set_police_ignore_player(m, player, ignore).is_some() && ignore {
+        IGNORED.store(true, Ordering::Relaxed);
+    }
+}
+
 fn is_cop_group(group: u64) -> bool {
     group as u32 == COP_GROUP
 }
@@ -381,16 +438,36 @@ fn sweep_cops(m: &Mod, player: Guid) {
 }
 
 fn sweep_cops_now(m: &Mod, player: Guid) {
+    police_ignore(m, Some(player), true);
     let Some(all) = crate::pool::peds() else { return };
     let mine = world::vehicle_of(m, player);
     let here = game::coords(m, player);
     let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
+    let now = Instant::now();
+    {
+        let mut p = POSTS.lock().unwrap_or_else(|e| e.into_inner());
+        p.taken.retain(|(_, t)| now.saturating_duration_since(*t) <= POST_SOON);
+        if let Some(here) = here {
+            p.posts.retain(|at| at.distance(here) <= POST_KEPT_WITHIN);
+        }
+    }
     // People and cars taken this sweep: a car's police count each.
     let mut gone = 0;
     for g in all {
         if gone >= COP_SWEEP_MOST { break; }
         if !world::exists(m, g) || !sweepable_cop(m, g, player) { continue; }
         let Some(car) = world::vehicle_of(m, g) else {
+            let Some(at) = game::coords(m, g) else { continue };
+            {
+                let mut p = POSTS.lock().unwrap_or_else(|e| e.into_inner());
+                if at_post(&p.posts, at) { continue; }
+                if refilled(&p.taken, at, now) {
+                    p.posts.push(at);
+                    m.log(&format!("cops: the game keeps putting an officer back {:.0} m away: a post, left there", far(g)));
+                    continue;
+                }
+                p.taken.push((at, now));
+            }
             m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
             delete_ambient(m, g);
             gone += 1;
@@ -475,6 +552,7 @@ fn keep_player_group(m: &Mod, player: Guid) {
 pub fn release_population(m: &Mod) {
     hold_population(m, STOCK, true);
     hold_cops(m, true);
+    police_ignore(m, None, false);
 }
 
 pub fn stock_tick(m: &Mod) {
@@ -645,6 +723,8 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         let swept = if !cop { String::new() } else {
             match cop_kept_because(g, player) {
                 Some(why) => format!(" POLICE kept: {why}"),
+                None if world::vehicle_of(m, g).is_none() && game::coords(m, g).is_some_and(on_post) =>
+                    " POLICE kept: a post the game keeps filling".to_owned(),
                 None => " POLICE going".to_owned(),
             }
         };
@@ -653,7 +733,9 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
     let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
     let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
     let (last, worst) = *COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let head = format!("you are in group {mine}; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
+    let posts = POSTS.lock().unwrap_or_else(|e| e.into_inner()).posts.len();
+    let ignored = if IGNORED.load(Ordering::Relaxed) { "police ignore you" } else { "police see you" };
+    let head = format!("you are in group {mine}; {ignored}; {posts} posts kept; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
         last.as_secs_f64() * 1000.0, worst.as_secs_f64() * 1000.0,
         near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
     m.log(&format!("copprobe: {head}"));
@@ -951,6 +1033,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let Some(here) = game::coords(m, player) else { return };
     if !street_cops(view.world_now()) {
         sweep_cops(m, player);
+    } else {
+        police_ignore(m, Some(player), false);
     }
     keep_player_group(m, player);
     crate::parked::note_used(m, player);
