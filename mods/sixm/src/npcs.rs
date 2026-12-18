@@ -326,6 +326,25 @@ fn refilled(taken: &[(Vector3, Instant)], at: Vector3, now: Instant) -> bool {
     taken.iter().any(|(p, t)| p.distance(at) <= POST_NEAR && now.saturating_duration_since(*t) <= POST_SOON)
 }
 
+/// Scenario people (population type 4) are the ones a post puts back: the
+/// prison guards in copprobe on 2026-12-18. Police of any other kind never
+/// make a post, however they came (a pop 5 officer walking by was kept).
+const POP_SCENARIO: i32 = 4;
+
+fn pop_of(m: &Mod, g: Guid) -> Option<i32> {
+    m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int())
+}
+
+/// A guard left at a post: out of the police group into the one the player
+/// is liked by (world::REL_GROUP_FRIEND, the group of the people the mod makes
+/// itself), and deaf to the world around it. Left as they were, the prison's
+/// tower guards opened fire on a player in the yard though the police ignored
+/// the player (2026-12-18). Out of `COP`, the sweep doesn't see them again.
+fn calm_guard(m: &Mod, g: Guid) {
+    world::set_group(m, g, world::REL_GROUP_FRIEND);
+    m.call(n::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, &Args::new().guid(g).bool(true));
+}
+
 /// Whether the police officer on foot standing at `at` is at a post.
 fn on_post(at: Vector3) -> bool {
     at_post(&POSTS.lock().unwrap_or_else(|e| e.into_inner()).posts, at)
@@ -460,11 +479,18 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             let Some(at) = game::coords(m, g) else { continue };
             {
                 let mut p = POSTS.lock().unwrap_or_else(|e| e.into_inner());
-                if at_post(&p.posts, at) { continue; }
-                if refilled(&p.taken, at, now) {
-                    p.posts.push(at);
-                    m.log(&format!("cops: the game keeps putting an officer back {:.0} m away: a post, left there", far(g)));
-                    continue;
+                if pop_of(m, g) == Some(POP_SCENARIO) {
+                    if at_post(&p.posts, at) {
+                        calm_guard(m, g);
+                        m.log(&format!("cops: calmed a guard at a post {:.0} m away", far(g)));
+                        continue;
+                    }
+                    if refilled(&p.taken, at, now) {
+                        p.posts.push(at);
+                        calm_guard(m, g);
+                        m.log(&format!("cops: the game keeps putting a guard back {:.0} m away: a post, the guard calmed and left there", far(g)));
+                        continue;
+                    }
                 }
                 p.taken.push((at, now));
             }
@@ -720,15 +746,18 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         ));
         let cop = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]));
         let mission = if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { " mission" } else { "" };
+        let calmed = if !cop && world::group_of(m, g) == Some(world::REL_GROUP_FRIEND) && pop_of(m, g) == Some(POP_SCENARIO)
+            && game::coords(m, g).is_some_and(on_post) { " guard calmed at a post" } else { "" };
         let swept = if !cop { String::new() } else {
             match cop_kept_because(g, player) {
                 Some(why) => format!(" POLICE kept: {why}"),
-                None if world::vehicle_of(m, g).is_none() && game::coords(m, g).is_some_and(on_post) =>
-                    " POLICE kept: a post the game keeps filling".to_owned(),
+                None if world::vehicle_of(m, g).is_none() && pop_of(m, g) == Some(POP_SCENARIO)
+                    && game::coords(m, g).is_some_and(on_post) =>
+                    " POLICE at a post: calmed next sweep".to_owned(),
                 None => " POLICE going".to_owned(),
             }
         };
-        lines.push(format!("{d:.0}m model {model} group {group} rel {rel} pop {pop}{mission}{who}{car}{swept}"));
+        lines.push(format!("{d:.0}m model {model} group {group} rel {rel} pop {pop}{mission}{who}{car}{swept}{calmed}"));
     }
     let tally: Vec<String> = groups.iter().map(|(g, (n, rel))| format!("{g} x{n} rel {rel}")).collect();
     let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
