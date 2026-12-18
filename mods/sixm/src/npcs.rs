@@ -1041,7 +1041,8 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
         ));
         let cop = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(g)).is_some_and(|r| is_cop_group(r.0[0]));
         let mission = if is(m, n::IS_ENTITY_A_MISSION_ENTITY, g) { " mission" } else { "" };
-        let swept = if is_calmed(g) { " calmed (swapped for a fresh one when police are allowed)".to_owned() } else if !cop { String::new() } else {
+        // `COPS` holds a value only while police are off, so only then is anyone swept.
+        let swept = if is_calmed(g) { " calmed (swapped for a fresh one when police are allowed)".to_owned() } else if !cop { String::new() } else if COPS.lock().unwrap_or_else(|e| e.into_inner()).is_none() { " POLICE (allowed)".to_owned() } else {
             match cop_kept_because(g, player) {
                 Some(why) => format!(" POLICE kept: {why}"),
                 None => " POLICE going".to_owned(),
