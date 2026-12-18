@@ -337,14 +337,23 @@ fn at_post(posts: &[Vector3], at: Vector3) -> bool {
 }
 
 /// A refill is a new officer near a recent take: first seen in a sweep after
-/// the take, with the one taken gone. Two officers standing near each other
-/// in the same sweep are not a refill, nor is one seen while the taken one
-/// is still there.
+/// the take, with the one taken gone or on its way out ([`taken_gone`]). Two
+/// officers standing near each other in the same sweep are not a refill, nor
+/// is one seen while the taken one is still at its post.
 fn refilled(taken: &[Take], at: Vector3, now: Instant, first_seen: u64, gone: impl Fn(Guid) -> bool) -> bool {
     taken.iter().any(|t| t.at.distance(at) <= POST_NEAR
         && now.saturating_duration_since(t.when) <= POST_SOON
         && first_seen > t.sweep
         && gone(t.who))
+}
+
+/// Whether an officer the sweep took is gone, for telling a refill: gone
+/// from the game, or on its way out (retired: the removal is gradual, and the
+/// prison's posts put a new guard there while the old one still exists, so
+/// requiring it to be gone from the game let the sweep take guard after guard
+/// at the same posts every 2-3 s, 2026-12-18).
+fn taken_gone(m: &Mod, g: Guid) -> bool {
+    puppets::retired(g) || world::existence(m, g) == Some(false)
 }
 
 /// What becomes of a calmed guard's entry after a try to put it back: kept
@@ -593,7 +602,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                         m.log(&format!("cops: calmed a guard at a post {:.0} m away", far(g)));
                         continue;
                     }
-                } else if refilled(&near_takes, at, now, first_seen, |t| world::existence(m, t) == Some(false))
+                } else if refilled(&near_takes, at, now, first_seen, |t| taken_gone(m, t))
                     && calm_guard(m, g)
                 {
                     posts().posts.push(at);
