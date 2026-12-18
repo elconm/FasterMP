@@ -1639,6 +1639,12 @@ pub(crate) fn ambient_ped_density(m: &Mod, value: f32) {
     m.call(n::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &args);
 }
 
+/// Scenario people only (`SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME`):
+/// the people the game puts at its spots, guard posts among them.
+pub(crate) fn scenario_ped_density(m: &Mod, value: f32) {
+    m.call(n::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &Args::new().float(value));
+}
+
 fn ambient_traffic_density(m: &Mod, value: f32) {
     ambient_moving_density(m, value);
     ambient_parked_density(m, value);
