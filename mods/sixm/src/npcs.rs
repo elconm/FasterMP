@@ -339,8 +339,8 @@ static COP_SWEEP_TIME: Mutex<(Duration, Duration)> = Mutex::new((Duration::ZERO,
 /// (`SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME`, said every frame, so
 /// there is nothing to put back): the post's guard is taken once and not
 /// replaced. With ambient off, no post refilled (2026-12-18). A post that
-/// refills even so is left alone from then on, so the sweep can never take
-/// guard after guard there again.
+/// refills even so is noted and its guards still taken: the minute's limit
+/// (`COP_TAKES_PER_MINUTE`) keeps it from busying the sweep.
 const POST_NEAR: f32 = 4.0;
 const POST_SOON: Duration = Duration::from_secs(20);
 /// Within this of a post, scenario people are held off.
@@ -365,7 +365,7 @@ struct Posts {
     /// The sweep each scenario officer on foot was first seen in.
     seen: Vec<(Guid, u64)>,
     posts: Vec<Vector3>,
-    /// Posts that refilled even with scenario people held off: left alone.
+    /// Posts that refilled even with scenario people held off (still taken).
     stubborn: Vec<Vector3>,
 }
 static POSTS: Mutex<Posts> =
@@ -406,10 +406,10 @@ enum AtPost {
     Take,
     /// A refill at a new spot: it becomes a post, then this one is taken.
     NewPost,
-    /// A known post refilled though scenario people are held off: left alone
-    /// from now on.
+    /// A known post refilled though scenario people are held off: noted, and
+    /// still taken (within the minute's limit).
     Stubborn,
-    /// At a post already left alone.
+    /// At a post already noted as refilling anyway: taken.
     Leave,
 }
 
@@ -473,7 +473,7 @@ fn a_post_is_taken_once_and_one_that_refills_anyway_is_left_alone() {
     assert_eq!(at_post_decision(false, false, false), AtPost::Take, "anyone: taken");
     assert_eq!(at_post_decision(false, false, true), AtPost::NewPost, "first refill: a post, still taken (it won't refill)");
     assert_eq!(at_post_decision(false, true, false), AtPost::Take, "a known post's guard, not a refill: taken once");
-    assert_eq!(at_post_decision(false, true, true), AtPost::Stubborn, "refilled though held off: never taken again");
+    assert_eq!(at_post_decision(false, true, true), AtPost::Stubborn, "refilled though held off: noted, still taken");
     assert_eq!(at_post_decision(true, true, true), AtPost::Leave);
     assert_eq!(at_post_decision(true, false, false), AtPost::Leave);
 }
@@ -612,11 +612,13 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             if let Some(first_seen) = first_seen {
                 let refill = refilled(&near_takes, at, now, first_seen, |t| taken_gone(m, t));
                 match at_post_decision(stubborn, known_post, refill) {
-                    AtPost::Leave => continue,
+                    // Still taken: a guard left there is the game's police and
+                    // shoots when aimed at (a state prison, 2026-12-18). The
+                    // minute's limit keeps such a post from busying the sweep.
+                    AtPost::Leave => {}
                     AtPost::Stubborn => {
                         posts().stubborn.push(at);
-                        m.log(&format!("cops: a post {:.0} m away refilled with scenario people held off: left alone", far(g)));
-                        continue;
+                        m.log(&format!("cops: a post {:.0} m away refilled with scenario people held off: still taken, at most {COP_TAKES_PER_MINUTE} police a minute", far(g)));
                     }
                     AtPost::NewPost => {
                         posts().posts.push(at);
@@ -887,7 +889,7 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
                 Some(why) => format!(" POLICE kept: {why}"),
                 None if world::vehicle_of(m, g).is_none()
                     && game::coords(m, g).is_some_and(|at| at_post(&posts().stubborn, at)) =>
-                    " POLICE kept: a post that refills anyway".to_owned(),
+                    " POLICE going (a post that refills anyway)".to_owned(),
                 None => " POLICE going".to_owned(),
             }
         };
