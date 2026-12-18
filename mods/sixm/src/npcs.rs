@@ -306,22 +306,40 @@ const COP_TAKES_PER_MINUTE: usize = 40;
 const COP_MINUTE: Duration = Duration::from_secs(60);
 static COP_TAKES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
-/// How many more police may go now, given when the last ones went.
-fn cop_room(takes: &[Instant], now: Instant) -> usize {
+/// The minute's budget: how many more police may go this minute, given when
+/// the last ones went. Separate from the sweep's own (`sweep_room`).
+fn minute_room(takes: &[Instant], now: Instant) -> usize {
     let recent = takes.iter().filter(|&&t| now.saturating_duration_since(t) < COP_MINUTE).count();
-    COP_TAKES_PER_MINUTE.saturating_sub(recent).min(COP_SWEEP_MOST)
+    COP_TAKES_PER_MINUTE.saturating_sub(recent)
+}
+
+/// The sweep's budget: at most `COP_SWEEP_MOST` a sweep (the retirement queue
+/// takes them a few at a time), and never more than the minute has left.
+fn sweep_room(minute: usize) -> usize {
+    minute.min(COP_SWEEP_MOST)
+}
+
+/// Reads the minute's budget, dropping takes older than a minute.
+fn minute_room_now(now: Instant) -> usize {
+    let mut t = COP_TAKES.lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|&w| now.saturating_duration_since(w) < COP_MINUTE);
+    minute_room(&t, now)
 }
 
 #[test]
 fn the_sweep_slows_down_past_its_minute_limit() {
     let now = Instant::now();
-    assert_eq!(cop_room(&[], now), COP_SWEEP_MOST);
+    assert_eq!(minute_room(&[], now), COP_TAKES_PER_MINUTE);
     let busy = vec![now; COP_TAKES_PER_MINUTE - 2];
-    assert_eq!(cop_room(&busy, now), 2);
+    assert_eq!(minute_room(&busy, now), 2);
     let full = vec![now; COP_TAKES_PER_MINUTE];
-    assert_eq!(cop_room(&full, now), 0);
+    assert_eq!(minute_room(&full, now), 0);
     // A minute on, those no longer count.
-    assert_eq!(cop_room(&full, now + COP_MINUTE), COP_SWEEP_MOST);
+    assert_eq!(minute_room(&full, now + COP_MINUTE), COP_TAKES_PER_MINUTE);
+    // The two budgets apart: a sweep takes at most its own, whatever the minute has.
+    assert_eq!(sweep_room(COP_TAKES_PER_MINUTE), COP_SWEEP_MOST);
+    assert_eq!(sweep_room(2), 2, "the minute nearly spent: only what it has");
+    assert_eq!(sweep_room(0), 0);
 }
 /// How long the last sweep took, and the longest since the game started: for
 /// `copprobe`, to check the cost in a busy place.
@@ -379,6 +397,15 @@ fn posts() -> std::sync::MutexGuard<'static, Posts> {
 
 fn at_post(posts: &[Vector3], at: Vector3) -> bool {
     posts.iter().any(|p| p.distance(at) <= POST_NEAR)
+}
+
+/// Keeps when each officer still there was first seen, notes new ones in
+/// this sweep, and forgets those gone.
+fn note_seen(seen: &mut Vec<(Guid, u64)>, there: &[Guid], sweep: u64) {
+    seen.retain(|(g, _)| there.contains(g));
+    for &g in there {
+        if !seen.iter().any(|(s, _)| *s == g) { seen.push((g, sweep)); }
+    }
 }
 
 /// Notes a post, at most `POSTS_MOST`; whether it was noted.
@@ -522,16 +549,22 @@ fn is_calmed(g: Guid) -> bool {
 enum Next {
     /// Gone (his removal is confirmed), or the id is someone else's now.
     Forget,
-    /// Unread, or his removal has begun but isn't confirmed: kept, read again.
+    /// Unread, or his removal is queued but not confirmed: kept, read again.
+    /// Unread polls never drop him or his place in the queue.
     Wait,
     Take,
+    /// Going, read to be still there and the same guard, but the removal
+    /// queue no longer holds him: taken again.
+    Retry,
 }
 
-fn calmed_next(exists: Option<bool>, model: Option<u64>, c: Calmed) -> Next {
+/// `queued`: whether the removal queue holds him now (puppets::retired).
+fn calmed_next(exists: Option<bool>, model: Option<u64>, queued: bool, c: Calmed) -> Next {
     match (exists, model) {
         (Some(false), _) => Next::Forget,
         (Some(true), Some(m)) if m != c.model => Next::Forget,
         (Some(true), Some(_)) if !c.going => Next::Take,
+        (Some(true), Some(_)) if !queued => Next::Retry,
         _ => Next::Wait,
     }
 }
@@ -547,10 +580,10 @@ fn replace_calmed(m: &Mod) {
     let mut ready: Vec<(f32, Guid)> = Vec::new();
     let mut forget: Vec<Guid> = Vec::new();
     for c in calmed {
-        match calmed_next(world::existence(m, c.who), world::model_of(m, c.who), c) {
+        match calmed_next(world::existence(m, c.who), world::model_of(m, c.who), puppets::retired(c.who), c) {
             Next::Forget => forget.push(c.who),
             Next::Wait => {}
-            Next::Take => {
+            Next::Take | Next::Retry => {
                 let d = match (here, game::coords(m, c.who)) { (Some(a), Some(b)) => a.distance(b), _ => f32::MAX };
                 ready.push((d, c.who));
             }
@@ -558,11 +591,7 @@ fn replace_calmed(m: &Mod) {
     }
     ready.sort_by(|a, b| a.0.total_cmp(&b.0));
     let now = Instant::now();
-    let room = {
-        let mut t = COP_TAKES.lock().unwrap_or_else(|e| e.into_inner());
-        t.retain(|&w| now.saturating_duration_since(w) < COP_MINUTE);
-        cop_room(&t, now)
-    };
+    let room = sweep_room(minute_room_now(now));
     // Marked going only once the removal queue holds him.
     let going: Vec<Guid> = ready.iter().take(room).map(|&(_, g)| g).filter(|&g| delete_ambient(m, g)).collect();
     if !going.is_empty() {
@@ -571,8 +600,10 @@ fn replace_calmed(m: &Mod) {
     }
     let mut p = posts();
     p.calmed.retain(|c| !forget.contains(&c.who));
+    // Going only for those queued now; one that was going but isn't queued
+    // any more (Retry, not taken this time) is back to waiting for a turn.
     for c in p.calmed.iter_mut() {
-        if going.contains(&c.who) { c.going = true; }
+        c.going = if going.contains(&c.who) { true } else { c.going && !ready.iter().any(|&(_, g)| g == c.who) };
     }
 }
 
@@ -620,12 +651,14 @@ fn a_calmed_guard_is_forgotten_only_once_gone() {
     let g = Guid { low: 7, high: 0 };
     let calm = Calmed { who: g, model: 7, going: false };
     let going = Calmed { going: true, ..calm };
-    assert_eq!(calmed_next(Some(true), Some(7), calm), Next::Take);
-    assert_eq!(calmed_next(Some(true), Some(7), going), Next::Wait, "removal begun, not confirmed");
-    assert_eq!(calmed_next(Some(false), Some(7), going), Next::Forget, "confirmed gone");
-    assert_eq!(calmed_next(None, None, calm), Next::Wait, "unread: read again");
-    assert_eq!(calmed_next(Some(true), None, calm), Next::Wait, "model unread");
-    assert_eq!(calmed_next(Some(true), Some(8), calm), Next::Forget, "the id is someone else now");
+    assert_eq!(calmed_next(Some(true), Some(7), false, calm), Next::Take);
+    assert_eq!(calmed_next(Some(true), Some(7), true, going), Next::Wait, "queued, not confirmed gone");
+    assert_eq!(calmed_next(Some(false), Some(7), true, going), Next::Forget, "confirmed gone");
+    assert_eq!(calmed_next(None, None, false, going), Next::Wait, "unread while going: kept, his place too");
+    assert_eq!(calmed_next(Some(true), None, false, going), Next::Wait, "model unread while going");
+    assert_eq!(calmed_next(Some(true), Some(7), false, going), Next::Retry, "the queue let him go: taken again");
+    assert_eq!(calmed_next(None, None, false, calm), Next::Wait, "unread: read again");
+    assert_eq!(calmed_next(Some(true), Some(8), false, calm), Next::Forget, "the id is someone else now");
 }
 
 #[test]
@@ -643,6 +676,18 @@ fn past_the_limit_the_nearest_within_100_m_are_calmed() {
     assert_eq!(plan(0, 0, 0, 50.0), Plan::Calm, "limit used up: calmed");
     assert_eq!(plan(0, 6, 0, 50.0), Plan::Take, "within the limit: taken as before");
     assert_eq!(plan(0, 0, CALM_PER_SWEEP, 50.0), Plan::Leave, "this sweep's calming used up: the next sweep");
+}
+
+#[test]
+fn first_seen_is_kept_while_an_officer_is_there() {
+    let (a, b) = (Guid { low: 1, high: 0 }, Guid { low: 2, high: 0 });
+    let mut seen = Vec::new();
+    note_seen(&mut seen, &[a], 1);
+    // Sweep 2: b arrives. a is still there, though outside the nearest looked at.
+    note_seen(&mut seen, &[a, b], 2);
+    assert_eq!(seen, [(a, 1), (b, 2)], "a keeps sweep 1");
+    note_seen(&mut seen, &[b], 3);
+    assert_eq!(seen, [(b, 2)], "a gone: forgotten");
 }
 
 #[test]
@@ -747,20 +792,15 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     // the first sweep they are seen in, for telling a refill. Any of them can
     // be at a post: a state prison's are partly made by its script
     // (population type 8), not only its scenario spots (2026-12-18).
-    let mut cops: Vec<Guid> = all.into_iter().filter(|&g| world::exists(m, g) && sweepable_cop(m, g, player)).collect();
+    let every: Vec<Guid> = all.into_iter().filter(|&g| world::exists(m, g) && sweepable_cop(m, g, player)).collect();
     // Nearest first: when the minute's limit is reached, those close by have gone.
-    let mut by_distance: Vec<(f32, Guid)> = cops.iter().map(|&g| (far(g), g)).collect();
+    let mut by_distance: Vec<(f32, Guid)> = every.iter().map(|&g| (far(g), g)).collect();
     by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
-    cops = by_distance.into_iter().map(|(_, g)| g).take(SWEEP_LOOKS).collect();
-    let room = {
-        let mut t = COP_TAKES.lock().unwrap_or_else(|e| e.into_inner());
-        t.retain(|&w| now.saturating_duration_since(w) < COP_MINUTE);
-        cop_room(&t, now)
-    };
+    let cops: Vec<Guid> = by_distance.into_iter().map(|(_, g)| g).take(SWEEP_LOOKS).collect();
+    let room = sweep_room(minute_room_now(now));
     // Past the minute's limit nobody is taken, but guards at posts are still
     // calmed: that takes nobody.
     // Read from the game first, with POSTS not held.
-    let on_foot: Vec<Guid> = cops.iter().copied().filter(|&g| world::vehicle_of(m, g).is_none()).collect();
     // Calmed guards the game has since removed are forgotten.
     let calmed: Vec<Calmed> = posts().calmed.clone();
     let calmed_gone: Vec<Guid> = calmed.iter().map(|c| c.who).filter(|&g| world::existence(m, g) == Some(false)).collect();
@@ -785,10 +825,10 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
         if let Some(here) = here {
             p.posts.retain(|at| at.distance(here) <= POST_KEPT_WITHIN);
         }
-        p.seen.retain(|(g, _)| cops.contains(g));
-        for &g in &on_foot {
-            if !p.seen.iter().any(|(s, _)| *s == g) { p.seen.push((g, sweep)); }
-        }
+        // Noted for every officer there, not only the nearest looked at, so
+        // one moving in and out of the shortlist keeps when he was first seen
+        // and isn't taken for a refill.
+        note_seen(&mut p.seen, &every, sweep);
         sweep
     };
     // People and cars taken this sweep: a car's police count each.
