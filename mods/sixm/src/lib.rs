@@ -1130,6 +1130,59 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             Ok(seen.iter().map(|(g, model, d)| format!("{g} model {model:016x} {d:.1} m (valid {})", world::model_valid(m, *model))).collect::<Vec<_>>().join("
 "))
         }
+        "blockprobe" if matches!(w.clone().next(), Some("on" | "off" | "read")) => {
+            // The same, over a few seconds, in case the game only updates the
+            // flags a frame later: `on` (read as found, block), wait, `off`
+            // (read, unblock), wait, `read` (read and report).
+            static STEP: Mutex<Option<(Guid, i32, Vec<bool>, Vec<bool>)>> = Mutex::new(None);
+            let n = 800;
+            let read = |m: &Mod, g: Guid| -> Vec<bool> { (0..n).map(|f| world::config_flag(m, g, f)).collect() };
+            let mut step = STEP.lock().unwrap_or_else(|e| e.into_inner());
+            match w.next() {
+                Some("on") => {
+                    let player = game::player_ped(m).ok_or("no player")?;
+                    let at = game::coords(m, player).ok_or("no player position")?;
+                    let (g, d) = crate::pool::peds()
+                        .ok_or("no ped pool")?
+                        .into_iter()
+                        .filter(|&g| g != player && world::exists(m, g) && !crate::puppets::is_puppet(g))
+                        .filter_map(|g| game::coords(m, g).map(|c| (g, c.distance(at))))
+                        .filter(|&(_, d)| d <= 15.0)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .ok_or("nobody within 15 m")?;
+                    let before = read(m, g);
+                    world::block_events(m, g, true);
+                    *step = Some((g, n, before, Vec::new()));
+                    Ok(format!("blockprobe: blocking on for the person {d:.1} m away; wait 3 s, then `blockprobe off`"))
+                }
+                Some("off") => {
+                    let (g, n, before, _) = step.take().ok_or("run `blockprobe on` first")?;
+                    if !world::exists(m, g) { return Err("that person is gone: start again".into()); }
+                    let on = read(m, g);
+                    world::block_events(m, g, false);
+                    *step = Some((g, n, before, on));
+                    Ok("blockprobe: blocking off; wait 3 s, then `blockprobe read`".to_owned())
+                }
+                _ => {
+                    let (g, n, before, on) = step.take().ok_or("run `blockprobe on` first")?;
+                    if on.is_empty() { return Err("run `blockprobe off` first".into()); }
+                    if !world::exists(m, g) { return Err("that person is gone: start again".into()); }
+                    let off = read(m, g);
+                    let list = |ids: Vec<usize>| ids.iter().map(usize::to_string).collect::<Vec<_>>().join(" ");
+                    let follows: Vec<usize> = (0..n as usize).filter(|&i| on[i] && !off[i]).collect();
+                    let inverse: Vec<usize> = (0..n as usize).filter(|&i| !on[i] && off[i]).collect();
+                    let changed: Vec<usize> = (0..n as usize).filter(|&i| before[i] != on[i]).collect();
+                    let was: Vec<usize> = follows.iter().copied().filter(|&i| before[i]).collect();
+                    if !was.is_empty() { world::block_events(m, g, true); }
+                    let line = format!(
+                        "blockprobe (slow): on with blocking, off without: [{}]; the other way round: [{}]; any change on blocking: [{}]; on as found: [{}]",
+                        list(follows), list(inverse), list(changed), list(was)
+                    );
+                    m.log(&line);
+                    Ok(line)
+                }
+            }
+        }
         "blockprobe" => {
             // Which ped config flag, if any, follows
             // SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: on the nearest person (not a
