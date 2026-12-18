@@ -477,25 +477,26 @@ impl WantedTracker {
         }
     }
 
-    /// Returns the ped whose temporary clear-hold flags must be restored, or
-    /// yields without restoring when [`crate::wanted::Sharing`] owns the
-    /// post-respawn reset window.
+    /// How the clear hold ends this tick: the ped whose flags to restore, or
+    /// [`ClearHoldEnd::Yielded`] when [`crate::wanted::Sharing`] owns the
+    /// post-respawn reset window (its flags are the reset's now; only the
+    /// clear's police-ignore holder is to be given up).
     fn poll_clear_hold(
         &mut self,
         now: Instant,
         current_ped: Option<Guid>,
         resetting: bool,
-    ) -> Option<Guid> {
-        let hold = self.clear_hold?;
+    ) -> ClearHoldEnd {
+        let Some(hold) = self.clear_hold else { return ClearHoldEnd::Kept };
         if resetting {
             self.clear_hold = None;
-            return None;
+            return ClearHoldEnd::Yielded;
         }
         if now >= hold.until || current_ped != Some(hold.ped) {
             self.clear_hold = None;
-            return Some(hold.ped);
+            return ClearHoldEnd::Restore(hold.ped);
         }
-        None
+        ClearHoldEnd::Kept
     }
 
     /// Discards pending overrides and arrest edge while wanted cannot run
@@ -874,19 +875,34 @@ fn release_clear_hold(m: &Mod) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ClearHoldEnd {
+    Kept,
+    Restore(Guid),
+    Yielded,
+}
+
+/// A reset took over: the clear gives up its police-ignore holder only. The
+/// wanted-disable flag and police-ignore itself are the reset's now.
+fn yield_clear_hold(m: &Mod) {
+    crate::wanted::police_ignore_release(m, crate::wanted::IGNORE_BY_CLEAR);
+}
+
 fn tick_clear_hold(m: &Mod, now: Instant, ped: Option<Guid>, resetting: bool) {
-    let old_ped = combat().wanted.poll_clear_hold(now, ped, resetting);
-    if let Some(old_ped) = old_ped {
-        restore_clear_hold_flags(m, old_ped);
+    match combat().wanted.poll_clear_hold(now, ped, resetting) {
+        ClearHoldEnd::Kept => {}
+        ClearHoldEnd::Restore(old_ped) => restore_clear_hold_flags(m, old_ped),
+        ClearHoldEnd::Yielded => yield_clear_hold(m),
     }
 }
 
 fn begin_clear_hold(m: &Mod, ped: Guid, now: Instant, resetting: bool) -> bool {
+    let mut yielded = false;
     let old_ped = {
         let mut c = combat();
         c.wanted.pending_lower = None;
         if resetting {
-            c.wanted.clear_hold = None;
+            yielded = c.wanted.clear_hold.take().is_some();
             None
         } else {
             let prev = c
@@ -903,6 +919,9 @@ fn begin_clear_hold(m: &Mod, ped: Guid, now: Instant, resetting: bool) -> bool {
     };
     if let Some(prev) = old_ped {
         restore_clear_hold_flags(m, prev);
+    }
+    if yielded {
+        yield_clear_hold(m);
     }
     if !resetting {
         crate::wanted::police_ignore(m, ped, crate::wanted::IGNORE_BY_CLEAR);
@@ -3117,11 +3136,11 @@ mod wanted_tests {
         });
         assert_eq!(
             tracker.poll_clear_hold(t0 + Duration::from_millis(500), Some(p1), false),
-            None
+            ClearHoldEnd::Kept
         );
         assert_eq!(
             tracker.poll_clear_hold(t0 + WANTED_CLEAR_HOLD, Some(p1), false),
-            Some(p1)
+            ClearHoldEnd::Restore(p1)
         );
         assert!(tracker.clear_hold.is_none());
 
@@ -3130,19 +3149,22 @@ mod wanted_tests {
             ped: p1,
             until: t0 + WANTED_CLEAR_HOLD,
         });
-        assert_eq!(tracker.poll_clear_hold(t0, Some(p2), false), Some(p1));
+        assert_eq!(tracker.poll_clear_hold(t0, Some(p2), false), ClearHoldEnd::Restore(p1));
         assert!(tracker.clear_hold.is_none());
 
-        // Post-respawn reset owns police_ignore / disable_wanted: yield without restoring.
+        // Post-respawn reset owns police_ignore / disable_wanted: yield without
+        // restoring its flags; the caller gives up only the clear's holder.
         tracker.clear_hold = Some(ClearHold {
             ped: p1,
             until: t0 + WANTED_CLEAR_HOLD,
         });
         assert_eq!(
             tracker.poll_clear_hold(t0 + WANTED_CLEAR_HOLD, Some(p1), true),
-            None
+            ClearHoldEnd::Yielded
         );
         assert!(tracker.clear_hold.is_none());
+        // Nothing held: nothing to do, reset or not.
+        assert_eq!(tracker.poll_clear_hold(t0, Some(p1), true), ClearHoldEnd::Kept);
     }
 
     #[test]

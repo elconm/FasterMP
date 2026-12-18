@@ -96,18 +96,22 @@ pub(crate) const IGNORE_BY_CLEAR: u8 = 4;
 #[derive(Default)]
 struct IgnoreHold {
     holders: u8,
-    /// The body police-ignore is set on now.
+    /// The body police-ignore is confirmed on now.
     set_on: Option<Guid>,
+    /// The body the holders want it on, while that isn't confirmed yet (the
+    /// call failed): never let go of meanwhile, and kept in `old` if it was
+    /// there, until the set is confirmed.
+    want: Option<Guid>,
     /// Bodies it was set on before (a respawn moved it on) and still to let
-    /// go of. A body leaves only once let go of or gone, or when it becomes
-    /// current again; there is no limit, so none is ever dropped.
+    /// go of. A body leaves only once let go of or gone, or once police-ignore
+    /// is confirmed on it again; there is no limit, so none is ever dropped.
     old: Vec<Guid>,
 }
 
 thread_local! {
     // The game thread's: the net tick runs both wanted and npcs.
     static IGNORE: std::cell::RefCell<IgnoreHold> =
-        const { std::cell::RefCell::new(IgnoreHold { holders: 0, set_on: None, old: Vec::new() }) };
+        const { std::cell::RefCell::new(IgnoreHold { holders: 0, set_on: None, want: None, old: Vec::new() }) };
 }
 
 /// Lets go of police-ignore on `ped`: done once the call ran or `ped` is gone.
@@ -115,22 +119,40 @@ fn let_go(m: &Mod, ped: Guid) -> bool {
     script::law::set_police_ignore_player(m, ped, false).is_some() || world::existence(m, ped) == Some(false)
 }
 
-/// `player` is to be the body police-ignore is on: a let-go still pending
-/// for it is cancelled (it is current again), and the body it was on before
-/// joins the pending ones.
+/// `player` is wanted to hold police-ignore: the body it was confirmed on
+/// before, if another, joins the pending let-gos.
 fn take_over(s: &mut IgnoreHold, player: Guid) {
-    s.old.retain(|o| *o != player);
+    s.want = Some(player);
     if let Some(before) = s.set_on.filter(|o| *o != player) {
-        s.old.push(before);
+        if !s.old.contains(&before) { s.old.push(before); }
         s.set_on = None;
     }
 }
 
-/// Tries each pending body once. The current one is never let go of here:
-/// if it is still pending, its pending let-go is cancelled.
+/// The set on `player` was confirmed: it is current, and a let-go still
+/// pending for it (from before a switch away) is cancelled.
+fn confirmed(s: &mut IgnoreHold, player: Guid) {
+    s.set_on = Some(player);
+    s.old.retain(|o| *o != player);
+}
+
+/// Every holder let go: nobody wants it on any body any more.
+fn release_holder(s: &mut IgnoreHold, by: u8) {
+    s.holders &= !by;
+    if s.holders == 0 { s.want = None; }
+}
+
+/// Whether the current body is to be let go of now: nobody holds it.
+fn current_to_let_go(s: &IgnoreHold) -> Option<Guid> {
+    (s.holders == 0).then_some(s.set_on).flatten()
+}
+
+/// Tries each pending body once. The current body and the one being taken
+/// back are never let go of here; a current body still queued is dropped
+/// from the queue untouched.
 fn settle_old(s: &mut IgnoreHold, mut let_go: impl FnMut(Guid) -> bool) {
-    let current = s.set_on;
-    s.old.retain(|&o| Some(o) != current && !let_go(o));
+    let (current, want) = (s.set_on, s.want);
+    s.old.retain(|&o| Some(o) != current && (Some(o) == want || !let_go(o)));
 }
 
 /// Holds police-ignore on `player` for `by`.
@@ -139,7 +161,7 @@ pub(crate) fn police_ignore(m: &Mod, player: Guid, by: u8) {
         s.holders |= by;
         take_over(s, player);
         if script::law::set_police_ignore_player(m, player, true).is_some() {
-            s.set_on = Some(player);
+            confirmed(s, player);
         }
         settle_old(s, |o| let_go(m, o));
     });
@@ -147,7 +169,7 @@ pub(crate) fn police_ignore(m: &Mod, player: Guid, by: u8) {
 
 /// `by` no longer holds it: let go of once nobody does.
 pub(crate) fn police_ignore_release(m: &Mod, by: u8) {
-    IGNORE.with_borrow_mut(|s| s.holders &= !by);
+    IGNORE.with_borrow_mut(|s| release_holder(s, by));
     police_ignore_settle(m);
 }
 
@@ -156,7 +178,7 @@ pub(crate) fn police_ignore_release(m: &Mod, by: u8) {
 pub(crate) fn police_ignore_settle(m: &Mod) {
     IGNORE.with_borrow_mut(|s| {
         settle_old(s, |o| let_go(m, o));
-        if s.holders == 0 && let Some(on) = s.set_on && let_go(m, on) {
+        if let Some(on) = current_to_let_go(s) && let_go(m, on) {
             s.set_on = None;
         }
     });
@@ -164,7 +186,7 @@ pub(crate) fn police_ignore_settle(m: &Mod) {
 
 /// Whether a let-go is still to be done (for the retries while offline).
 pub(crate) fn police_ignore_pending() -> bool {
-    IGNORE.with_borrow(|s| !s.old.is_empty() || (s.holders == 0 && s.set_on.is_some()))
+    IGNORE.with_borrow(|s| !s.old.is_empty() || current_to_let_go(s).is_some())
 }
 
 /// Whether `by` holds police-ignore and it is set on someone.
@@ -174,41 +196,77 @@ pub(crate) fn police_ignored_by(by: u8) -> bool {
 
 #[cfg(test)]
 mod ignore_tests {
-    use super::{IgnoreHold, settle_old, take_over};
+    use super::{
+        IGNORE_BY_CLEAR, IGNORE_BY_NO_COPS, IGNORE_BY_RESET, IgnoreHold, confirmed, current_to_let_go,
+        release_holder, settle_old, take_over,
+    };
     use larp_mod_api::Guid;
 
     const A: Guid = Guid { low: 1, high: 0 };
     const B: Guid = Guid { low: 2, high: 0 };
 
+    /// What `police_ignore` does, with the game's answer to the set given.
+    fn hold(s: &mut IgnoreHold, player: Guid, by: u8, set_works: bool, let_go_works: bool) {
+        s.holders |= by;
+        take_over(s, player);
+        if set_works { confirmed(s, player); }
+        settle_old(s, |_| let_go_works);
+    }
+
     #[test]
-    fn switching_back_cancels_the_bodys_pending_let_go_and_settling_never_touches_the_current_one() {
-        let mut s = IgnoreHold { set_on: Some(A), ..Default::default() };
-        take_over(&mut s, B);
-        s.set_on = Some(B);
-        settle_old(&mut s, |_| false); // letting go of A failed
-        assert_eq!(s.old, [A]);
-        take_over(&mut s, A); // back to A before it was let go of
-        s.set_on = Some(A);
-        assert_eq!(s.old, [B], "A is current again: its let-go is cancelled");
+    fn a_failed_switchback_keeps_the_old_bodys_record_until_it_is_taken_back() {
+        let mut s = IgnoreHold::default();
+        hold(&mut s, A, IGNORE_BY_RESET, true, true);
+        // To B; letting go of A fails, so A stays pending.
+        hold(&mut s, B, IGNORE_BY_RESET, true, false);
+        assert_eq!((s.set_on, s.old.as_slice()), (Some(B), &[A][..]));
+        // Back to A, but the set on A fails: A's record stays, and it is not
+        // let go of while being taken back. B joins the pending ones.
+        let mut tried = Vec::new();
+        s.holders |= IGNORE_BY_RESET;
+        take_over(&mut s, A);
+        settle_old(&mut s, |g| { tried.push(g); false });
+        assert_eq!(tried, [B], "A is being taken back: never let go of meanwhile");
+        assert_eq!(s.set_on, None);
+        assert!(s.old.contains(&A) && s.old.contains(&B));
+        // The set on A works next time: A is current, its record goes, B is let go of.
+        hold(&mut s, A, IGNORE_BY_RESET, true, true);
+        assert_eq!((s.set_on, s.old.as_slice()), (Some(A), &[][..]));
+    }
+
+    #[test]
+    fn a_body_taken_back_while_nobody_wants_it_any_more_is_let_go_of() {
+        let mut s = IgnoreHold::default();
+        hold(&mut s, A, IGNORE_BY_NO_COPS, true, true);
+        hold(&mut s, B, IGNORE_BY_NO_COPS, true, false);
+        s.holders |= IGNORE_BY_NO_COPS;
+        take_over(&mut s, A); // the set on A fails
+        release_holder(&mut s, IGNORE_BY_NO_COPS);
         let mut tried = Vec::new();
         settle_old(&mut s, |g| { tried.push(g); true });
-        assert_eq!(tried, [B], "only the old body is let go of, never the current one");
+        tried.sort_by_key(|g| g.low);
+        assert_eq!(tried, [A, B], "nobody holds it: both are let go of");
         assert!(s.old.is_empty());
-        // Even if the current body were still queued, settling drops it untouched.
-        s.old.push(A);
-        settle_old(&mut s, |_| panic!("the current body was let go of"));
-        assert!(s.old.is_empty());
+    }
+
+    #[test]
+    fn the_reset_and_the_clear_overlap_until_both_let_go() {
+        let mut s = IgnoreHold::default();
+        hold(&mut s, A, IGNORE_BY_CLEAR, true, true);
+        hold(&mut s, A, IGNORE_BY_RESET, true, true);
+        // The reset takes over and the clear gives up its holder only.
+        release_holder(&mut s, IGNORE_BY_CLEAR);
+        assert_eq!(current_to_let_go(&s), None, "the reset still holds it");
+        release_holder(&mut s, IGNORE_BY_RESET);
+        assert_eq!(current_to_let_go(&s), Some(A), "nobody holds it: let go of");
     }
 
     #[test]
     fn a_body_stays_pending_until_let_go_of_however_many_there_are() {
         let mut s = IgnoreHold::default();
         for n in 1..=20 {
-            let body = Guid { low: n, high: 0 };
-            take_over(&mut s, body);
-            s.set_on = Some(body);
+            hold(&mut s, Guid { low: n, high: 0 }, IGNORE_BY_RESET, true, false);
         }
-        settle_old(&mut s, |_| false);
         assert_eq!(s.old.len(), 19, "none dropped while their let-go keeps failing");
         settle_old(&mut s, |g| g.low % 2 == 0);
         assert!(s.old.iter().all(|g| g.low % 2 == 1), "only the ones let go of leave");
