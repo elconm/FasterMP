@@ -347,8 +347,6 @@ const POST_NEAR: f32 = 4.0;
 const POST_SOON: Duration = Duration::from_secs(20);
 /// Posts farther than this are forgotten (and found again on the way back).
 const POST_KEPT_WITHIN: f32 = 600.0;
-/// Scenario people (population type 4) are the ones a post puts back.
-const POP_SCENARIO: i32 = 4;
 
 /// A police officer on foot the sweep took: where, when, in which sweep, and who.
 #[derive(Clone, Copy)]
@@ -362,7 +360,7 @@ struct Posts {
     /// Counts the sweeps, so "seen first in a later sweep" can be told.
     sweep: u64,
     taken: Vec<Take>,
-    /// The sweep each scenario officer on foot was first seen in.
+    /// The sweep each officer on foot was first seen in.
     seen: Vec<(Guid, u64)>,
     posts: Vec<Vector3>,
     /// Guards this game calmed, with their model: only these are taken when
@@ -400,7 +398,7 @@ fn taken_gone(m: &Mod, g: Guid) -> bool {
     puppets::retired(g) || world::existence(m, g) == Some(false)
 }
 
-/// What the sweep does with a scenario officer on foot.
+/// What the sweep does with an officer on foot.
 #[derive(Debug, PartialEq, Eq)]
 enum AtPost {
     /// Taken (and the take noted).
@@ -490,10 +488,6 @@ fn forget_posts(m: &Mod) {
         p.seen.clear();
     }
     replace_calmed(m);
-}
-
-fn pop_of(m: &Mod, g: Guid) -> Option<i32> {
-    m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int())
 }
 
 #[test]
@@ -617,8 +611,10 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     let here = game::coords(m, player);
     let far = |g: Guid| match (here, game::coords(m, g)) { (Some(a), Some(b)) => a.distance(b), _ => -1.0 };
     let now = Instant::now();
-    // The police there are this sweep, read once; scenario officers on foot
-    // are noted the first sweep they are seen in, for telling a refill.
+    // The police there are this sweep, read once; officers on foot are noted
+    // the first sweep they are seen in, for telling a refill. Any of them can
+    // be at a post: a state prison's are partly made by its script
+    // (population type 8), not only its scenario spots (2026-12-18).
     let mut cops: Vec<Guid> = all.into_iter().filter(|&g| world::exists(m, g) && sweepable_cop(m, g, player)).collect();
     // Nearest first: when the minute's limit is reached, those close by have gone.
     let mut by_distance: Vec<(f32, Guid)> = cops.iter().map(|&g| (far(g), g)).collect();
@@ -629,11 +625,10 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
         t.retain(|&w| now.saturating_duration_since(w) < COP_MINUTE);
         cop_room(&t, now)
     };
-    if room == 0 { return; }
+    // Past the minute's limit nobody is taken, but guards at posts are still
+    // calmed: that takes nobody.
     // Read from the game first, with POSTS not held.
-    let scenario: Vec<Guid> = cops.iter().copied()
-        .filter(|&g| world::vehicle_of(m, g).is_none() && pop_of(m, g) == Some(POP_SCENARIO))
-        .collect();
+    let on_foot: Vec<Guid> = cops.iter().copied().filter(|&g| world::vehicle_of(m, g).is_none()).collect();
     // Calmed guards the game has since removed are forgotten.
     let calmed: Vec<Guid> = posts().calmed.iter().map(|(g, _)| *g).collect();
     let calmed_gone: Vec<Guid> = calmed.into_iter().filter(|&g| world::existence(m, g) == Some(false)).collect();
@@ -647,7 +642,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             p.posts.retain(|at| at.distance(here) <= POST_KEPT_WITHIN);
         }
         p.seen.retain(|(g, _)| cops.contains(g));
-        for &g in &scenario {
+        for &g in &on_foot {
             if !p.seen.iter().any(|(s, _)| *s == g) { p.seen.push((g, sweep)); }
         }
         sweep
@@ -655,7 +650,6 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     // People and cars taken this sweep: a car's police count each.
     let mut gone = 0;
     for g in cops {
-        if gone >= room { break; }
         if !world::exists(m, g) { continue; }
         let Some(car) = world::vehicle_of(m, g) else {
             let Some(at) = game::coords(m, g) else { continue };
@@ -666,7 +660,6 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 let near: Vec<Take> = p.taken.iter().copied().filter(|t| t.at.distance(at) <= POST_NEAR).collect();
                 (first_seen, at_post(&p.posts, at), near)
             };
-            // Only a scenario officer (noted in `seen`) can be at a post.
             if let Some(first_seen) = first_seen {
                 let refill = refilled(&near_takes, at, now, first_seen, |t| taken_gone(m, t));
                 match at_post_decision(known_post, refill) {
@@ -683,6 +676,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                     AtPost::Take => {}
                 }
             }
+            if gone >= room { continue; }
             posts().taken.push(Take { at, when: now, sweep, who: g });
             m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
             delete_ambient(m, g);
@@ -703,10 +697,9 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
         if car_goes(free, cops.as_deref()) {
             let (Some(seated), Some(cops)) = (seated, cops) else { continue };
             let cost = car_cost(&cops);
-            if gone + cost > room && gone > 0 {
-                continue; // the next sweep, with its whole budget
-            }
-            if cost <= COP_SWEEP_MOST {
+            if gone + cost > room {
+                if cost <= COP_SWEEP_MOST { continue; } // a later sweep, with room for it
+            } else {
                 m.log(&format!("cops: took a police car and {} in it {:.0} m away", cost - 1, far(car)));
                 // Exactly those read above: nobody is looked for again.
                 for p in seated.into_iter().flatten() {
@@ -717,6 +710,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 continue;
             }
         }
+        if gone >= room { continue; }
         m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
         delete_ambient(m, g);
         gone += 1;
