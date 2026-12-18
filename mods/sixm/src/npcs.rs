@@ -381,6 +381,13 @@ fn at_post(posts: &[Vector3], at: Vector3) -> bool {
     posts.iter().any(|p| p.distance(at) <= POST_NEAR)
 }
 
+/// Notes a post, at most `POSTS_MOST`; whether it was noted.
+fn note_post(posts: &mut Vec<Vector3>, at: Vector3) -> bool {
+    if posts.len() >= POSTS_MOST { return false; }
+    posts.push(at);
+    true
+}
+
 /// A refill is a new officer near a recent take: first seen in a sweep after
 /// the take, with the one taken gone or on its way out. Two officers standing
 /// near each other in the same sweep are not a refill, nor is one seen while
@@ -440,6 +447,14 @@ const CALM_MOST: usize = 64;
 /// instead of left as they are, nearest first: left, one on the ground at a
 /// state prison shot the player and the rest joined in (2026-12-18).
 const CALM_WITHIN: f32 = 100.0;
+/// Two budgets, kept apart: removals (`COP_TAKES_PER_MINUTE`, shared by the
+/// sweep and the swap back) and calming (`CALM_MOST` at once, at most
+/// `CALM_PER_SWEEP` a sweep). Calming takes nobody, so it never spends a removal.
+const CALM_PER_SWEEP: usize = 8;
+/// Discovery is bounded too: a sweep looks at the nearest `SWEEP_LOOKS`
+/// officers, and at most `POSTS_MOST` posts are kept.
+const SWEEP_LOOKS: usize = 24;
+const POSTS_MOST: usize = 64;
 static CALM_FULL_SAID: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// What the sweep does with an officer it would take.
@@ -450,10 +465,17 @@ enum Plan {
     Leave,
 }
 
-/// `gone` taken so far this sweep, `room` the minute's limit lets go, `d` the
-/// distance to the player (negative when unread).
-fn plan(gone: usize, room: usize, d: f32) -> Plan {
-    if gone < room { Plan::Take } else if (0.0..=CALM_WITHIN).contains(&d) { Plan::Calm } else { Plan::Leave }
+/// `gone` taken so far this sweep, `room` the minute's limit lets go,
+/// `calmed` calmed so far this sweep, `d` the distance to the player
+/// (negative when unread).
+fn plan(gone: usize, room: usize, calmed: usize, d: f32) -> Plan {
+    if gone < room {
+        Plan::Take
+    } else if calmed < CALM_PER_SWEEP && (0.0..=CALM_WITHIN).contains(&d) {
+        Plan::Calm
+    } else {
+        Plan::Leave
+    }
 }
 
 /// Calms `g` (with `POSTS` not held) and notes him for taking later.
@@ -462,22 +484,32 @@ fn plan(gone: usize, room: usize, d: f32) -> Plan {
 /// a rifle kept shooting, 2026-12-18). A guard at a post keeps his post
 /// unless he is fighting: one put back at a post during a fight came out
 /// shooting (2026-12-18).
-fn calm_guard(m: &Mod, g: Guid, stop: bool) {
-    if is_calmed(g) { return; }
+fn calm_guard(m: &Mod, g: Guid, stop: bool) -> bool {
+    if is_calmed(g) { return false; }
     if posts().calmed.len() >= CALM_MOST {
         let mut said = CALM_FULL_SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             m.log(&format!("cops: {CALM_MOST} calmed already, the most at once: police left as they are"));
             *said = Some(Instant::now());
         }
-        return;
+        return false;
     }
-    let Some(model) = world::model_of(m, g) else { return };
-    if !world::set_group(m, g, REL_GROUP_STREET) { return; }
+    if world::existence(m, g) != Some(true) { return false; }
+    let Some(model) = world::model_of(m, g) else { return false };
+    if !world::set_group(m, g, REL_GROUP_STREET) { return false; }
     world::block_events(m, g, true);
-    if stop || world::in_combat(m, g) { world::end_tasks(m, g); }
+    // Read again just before: the game may have removed him meanwhile.
+    if (stop || world::in_combat(m, g)) && same_guard(world::existence(m, g), world::model_of(m, g), model) {
+        world::end_tasks(m, g);
+    }
     let mut p = posts();
     if !p.calmed.iter().any(|c| c.who == g) { p.calmed.push(Calmed { who: g, model, going: false }); }
+    true
+}
+
+/// Whether an id still holds the guard noted: there, and the same model.
+fn same_guard(exists: Option<bool>, model: Option<u64>, noted: u64) -> bool {
+    exists == Some(true) && model == Some(noted)
 }
 
 /// Whether `g` is a guard this game calmed.
@@ -531,10 +563,8 @@ fn replace_calmed(m: &Mod) {
         t.retain(|&w| now.saturating_duration_since(w) < COP_MINUTE);
         cop_room(&t, now)
     };
-    let going: Vec<Guid> = ready.iter().take(room).map(|&(_, g)| g).collect();
-    for &g in &going {
-        delete_ambient(m, g);
-    }
+    // Marked going only once the removal queue holds him.
+    let going: Vec<Guid> = ready.iter().take(room).map(|&(_, g)| g).filter(|&g| delete_ambient(m, g)).collect();
     if !going.is_empty() {
         COP_TAKES.lock().unwrap_or_else(|e| e.into_inner()).extend(std::iter::repeat_n(now, going.len()));
         m.log(&format!("cops: took {} calmed guards for the game to replace ({} more to go)", going.len(), ready.len() - going.len()));
@@ -602,16 +632,31 @@ fn a_calmed_guard_is_forgotten_only_once_gone() {
 fn past_the_limit_the_nearest_within_100_m_are_calmed() {
     // Officers nearest first; the minute's limit lets two go.
     let distances = [5.0, 20.0, 60.0, 99.0, 140.0, -1.0];
-    let room = 2;
-    let mut gone = 0;
+    let (room, mut gone, mut calmed) = (2, 0, 0);
     let plans: Vec<Plan> = distances.iter().map(|&d| {
-        let p = plan(gone, room, d);
+        let p = plan(gone, room, calmed, d);
         if p == Plan::Take { gone += 1; }
+        if p == Plan::Calm { calmed += 1; }
         p
     }).collect();
     assert_eq!(plans, [Plan::Take, Plan::Take, Plan::Calm, Plan::Calm, Plan::Leave, Plan::Leave]);
-    assert_eq!(plan(0, 0, 50.0), Plan::Calm, "limit used up: calmed");
-    assert_eq!(plan(0, 6, 50.0), Plan::Take, "within the limit: taken as before");
+    assert_eq!(plan(0, 0, 0, 50.0), Plan::Calm, "limit used up: calmed");
+    assert_eq!(plan(0, 6, 0, 50.0), Plan::Take, "within the limit: taken as before");
+    assert_eq!(plan(0, 0, CALM_PER_SWEEP, 50.0), Plan::Leave, "this sweep's calming used up: the next sweep");
+}
+
+#[test]
+fn discovery_and_the_guard_checked_are_bounded() {
+    let mut posts = Vec::new();
+    for i in 0..POSTS_MOST {
+        assert!(note_post(&mut posts, Vector3::new(i as f32 * 10.0, 0.0, 0.0)));
+    }
+    assert!(!note_post(&mut posts, Vector3::new(-50.0, 0.0, 0.0)), "past the cap: not noted");
+    assert_eq!(posts.len(), POSTS_MOST);
+    assert!(same_guard(Some(true), Some(7), 7));
+    assert!(!same_guard(Some(true), Some(8), 7), "the id is someone else now: tasks left alone");
+    assert!(!same_guard(Some(false), Some(7), 7));
+    assert!(!same_guard(None, None, 7));
 }
 
 fn is_cop_group(group: u64) -> bool {
@@ -706,7 +751,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     // Nearest first: when the minute's limit is reached, those close by have gone.
     let mut by_distance: Vec<(f32, Guid)> = cops.iter().map(|&g| (far(g), g)).collect();
     by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
-    cops = by_distance.into_iter().map(|(_, g)| g).collect();
+    cops = by_distance.into_iter().map(|(_, g)| g).take(SWEEP_LOOKS).collect();
     let room = {
         let mut t = COP_TAKES.lock().unwrap_or_else(|e| e.into_inner());
         t.retain(|&w| now.saturating_duration_since(w) < COP_MINUTE);
@@ -717,11 +762,16 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     // Read from the game first, with POSTS not held.
     let on_foot: Vec<Guid> = cops.iter().copied().filter(|&g| world::vehicle_of(m, g).is_none()).collect();
     // Calmed guards the game has since removed are forgotten.
-    let calmed: Vec<Guid> = posts().calmed.iter().map(|c| c.who).collect();
-    let calmed_gone: Vec<Guid> = calmed.iter().copied().filter(|&g| world::existence(m, g) == Some(false)).collect();
-    // A calmed guard near the player who is fighting anyway is stopped again.
-    for &g in calmed.iter().filter(|g| !calmed_gone.contains(g)) {
-        if (0.0..=CALM_WITHIN).contains(&far(g)) && world::in_combat(m, g) {
+    let calmed: Vec<Calmed> = posts().calmed.clone();
+    let calmed_gone: Vec<Guid> = calmed.iter().map(|c| c.who).filter(|&g| world::existence(m, g) == Some(false)).collect();
+    // A calmed guard near the player who is fighting anyway is stopped again,
+    // once read to be the same guard (there, the same model, not going).
+    for c in calmed.iter().filter(|c| !c.going && !calmed_gone.contains(&c.who)) {
+        let g = c.who;
+        if (0.0..=CALM_WITHIN).contains(&far(g))
+            && world::in_combat(m, g)
+            && same_guard(world::existence(m, g), world::model_of(m, g), c.model)
+        {
             world::block_events(m, g, true);
             world::end_tasks(m, g);
         }
@@ -743,6 +793,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     };
     // People and cars taken this sweep: a car's police count each.
     let mut gone = 0;
+    let mut calmed_now = 0;
     for g in cops {
         if !world::exists(m, g) { continue; }
         let Some(car) = world::vehicle_of(m, g) else {
@@ -758,27 +809,32 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 let refill = refilled(&near_takes, at, now, first_seen, |t| taken_gone(m, t));
                 match at_post_decision(known_post, refill) {
                     AtPost::Calm => {
-                        calm_guard(m, g, false);
+                        if calmed_now < CALM_PER_SWEEP && calm_guard(m, g, false) { calmed_now += 1; }
                         continue;
                     }
                     AtPost::NewPost => {
-                        posts().posts.push(at);
+                        if !note_post(&mut posts().posts, at) { continue; }
                         m.log(&format!("cops: the game keeps putting a guard back {:.0} m away: a post, its guard calmed", far(g)));
-                        calm_guard(m, g, false);
+                        if calmed_now < CALM_PER_SWEEP && calm_guard(m, g, false) { calmed_now += 1; }
                         continue;
                     }
                     AtPost::Take => {}
                 }
             }
-            match plan(gone, room, far(g)) {
+            match plan(gone, room, calmed_now, far(g)) {
                 Plan::Take => {}
-                Plan::Calm => { calm_guard(m, g, true); continue; }
+                Plan::Calm => {
+                if calm_guard(m, g, true) { calmed_now += 1; }
+                continue;
+            }
                 Plan::Leave => continue,
             }
-            posts().taken.push(Take { at, when: now, sweep, who: g });
-            m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
-            delete_ambient(m, g);
-            gone += 1;
+            // Counted, and noted for telling a refill, only once queued.
+            if delete_ambient(m, g) {
+                posts().taken.push(Take { at, when: now, sweep, who: g });
+                m.log(&format!("cops: took an officer on foot {:.0} m away", far(g)));
+                gone += 1;
+            }
             continue;
         };
         // The car goes too only when it is nobody's, every seat was read, and
@@ -798,7 +854,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             if gone + cost > room {
                 // A later sweep takes it; meanwhile one near enough is calmed.
                 if cost <= COP_SWEEP_MOST {
-                    if plan(gone, room, far(g)) == Plan::Calm { calm_guard(m, g, true); }
+                    if plan(gone, room, calmed_now, far(g)) == Plan::Calm && calm_guard(m, g, true) { calmed_now += 1; }
                     continue;
                 }
             } else {
@@ -812,14 +868,18 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 continue;
             }
         }
-        match plan(gone, room, far(g)) {
+        match plan(gone, room, calmed_now, far(g)) {
             Plan::Take => {}
-            Plan::Calm => { calm_guard(m, g, true); continue; }
+            Plan::Calm => {
+                if calm_guard(m, g, true) { calmed_now += 1; }
+                continue;
+            }
             Plan::Leave => continue,
         }
-        m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
-        delete_ambient(m, g);
-        gone += 1;
+        if delete_ambient(m, g) {
+            m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
+            gone += 1;
+        }
     }
     if gone > 0 {
         let mut t = COP_TAKES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1054,7 +1114,11 @@ pub fn cop_probe(m: &Mod, range: Option<&str>) -> Result<String, String> {
     let mine = m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(player)).map_or("?".to_owned(), |r| format!("{:x}", r.uint()));
     let (last, worst) = *COP_SWEEP_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (kept, calmed) = { let p = posts(); (p.posts.len(), p.calmed.len()) };
-    let head = format!("you are in group {mine}; {kept} posts, {calmed} guards calmed; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
+    let removed = {
+        let now = Instant::now();
+        COP_TAKES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|&&t| now.saturating_duration_since(t) < COP_MINUTE).count()
+    };
+    let head = format!("you are in group {mine}; {kept}/{POSTS_MOST} posts; removals {removed}/{COP_TAKES_PER_MINUTE} this minute; calmed {calmed}/{CALM_MOST}; police sweep last {:.2} ms, longest {:.2} ms; {} people within {range:.0} m; groups: {}",
         last.as_secs_f64() * 1000.0, worst.as_secs_f64() * 1000.0,
         near.len(), if tally.is_empty() { "none".to_owned() } else { tally.join(", ") });
     m.log(&format!("copprobe: {head}"));
@@ -1091,9 +1155,12 @@ fn made_by_a_script(m: &Mod, g: Guid) -> bool {
 }
 
 /// Retire ambient people through the same bounded grace as streamed puppets.
-fn delete_ambient(m: &Mod, g: Guid) {
+/// Whether the removal is queued afterwards (puppets::retire can refuse: a
+/// player, or someone already gone).
+fn delete_ambient(m: &Mod, g: Guid) -> bool {
     m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(g).bool(true).bool(true));
     puppets::retire(m, g);
+    puppets::retired(g)
 }
 
 fn state_of(m: &Mod, g: Guid, seq: u32, time: u32) -> Option<PlayerState> {
