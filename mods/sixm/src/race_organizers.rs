@@ -37,6 +37,16 @@ pub(crate) const CHANGE_EVERY: Duration = Duration::from_secs(1);
 /// How often one resource may change only what its people wear: they are
 /// dressed again, not made again.
 pub(crate) const DRESS_EVERY: Duration = Duration::from_millis(250);
+/// How often one resource may change only where its people walk to: they
+/// turn and go, not made again.
+pub(crate) const WALK_EVERY: Duration = Duration::from_millis(250);
+/// The farthest a placed person may be asked to walk from where it was made:
+/// it is taken away past `FAR` from there, so a walk stays well inside.
+pub(crate) const WALK_MOST: f32 = 100.0;
+/// Near enough to where it walks to: there, it stops and faces its heading.
+const WALK_THERE: f32 = 1.0;
+/// The longest a walk is given before the person stops where it got to.
+const WALK_FOR: Duration = Duration::from_secs(90);
 /// Made within this many metres of the player, taken away past `FAR`.
 const NEAR: f32 = 120.0;
 const FAR: f32 = 160.0;
@@ -734,6 +744,61 @@ pub(crate) struct Placed {
     /// Each resource's people whose clothes couldn't be put on, by place in
     /// its list: the clothes, and the key of the person's own look.
     fallen: BTreeMap<String, HashMap<usize, Fallen>>,
+    /// Each person here who was asked to walk somewhere (`walk`).
+    walking: HashMap<Guid, Walk>,
+}
+
+/// A placed person's walk: where to, when it was first seen asked to, and
+/// when it set off (none yet: still settling, or out of sight being dressed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Walk {
+    to: [f32; 3],
+    seen: Instant,
+    started: Option<Instant>,
+    done: bool,
+}
+
+/// What a walk needs this turn.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Nothing: settling, out of sight, on the way, or already there.
+    Wait,
+    /// Set off (let go of where it is held, and walk).
+    Go,
+    /// There, or given up on: held where it stands, facing its heading.
+    Stop,
+}
+
+/// The step for a walk, given whether the person is in sight and how far it
+/// is from where it walks to.
+fn step(w: &Walk, now: Instant, shown: bool, gap: Option<f32>) -> Step {
+    if w.done {
+        return Step::Wait;
+    }
+    match w.started {
+        // Held first (see `Organizers::tick`), then let go: a person set off
+        // before it settled would be held again where it got to.
+        None if shown && now.saturating_duration_since(w.seen) >= SETTLE + Duration::from_millis(300) => Step::Go,
+        None => Step::Wait,
+        Some(at) if gap.is_some_and(|g| g <= WALK_THERE) || now.saturating_duration_since(at) >= WALK_FOR => Step::Stop,
+        Some(_) => Step::Wait,
+    }
+}
+
+#[test]
+fn a_walk_sets_off_once_settled_and_stops_there_or_after_a_while() {
+    let t = Instant::now();
+    let w = Walk { to: [1.0, 2.0, 3.0], seen: t, started: None, done: false };
+    assert_eq!(step(&w, t, true, Some(30.0)), Step::Wait, "still settling");
+    let later = t + SETTLE + Duration::from_millis(300);
+    assert_eq!(step(&w, later, false, Some(30.0)), Step::Wait, "out of sight, being dressed");
+    assert_eq!(step(&w, later, true, Some(30.0)), Step::Go);
+    let going = Walk { started: Some(later), ..w };
+    assert_eq!(step(&going, later, true, Some(30.0)), Step::Wait);
+    assert_eq!(step(&going, later, true, None), Step::Wait, "unread: walks on");
+    assert_eq!(step(&going, later, true, Some(0.8)), Step::Stop);
+    assert_eq!(step(&going, later + WALK_FOR, true, Some(30.0)), Step::Stop, "given up on");
+    assert_eq!(step(&Walk { done: true, ..going }, later, true, Some(30.0)), Step::Wait);
 }
 
 /// How long a placed person's clothes may take to go on before it is made
@@ -982,6 +1047,7 @@ impl Placed {
         race: &Organizers,
         wants: &BTreeMap<String, Vec<Want>>,
         clothes: &BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
+        walks: &BTreeMap<String, Vec<Option<[f32; 3]>>>,
         running: impl Fn(&str) -> bool,
     ) {
         for owner in wants.keys() {
@@ -1008,6 +1074,51 @@ impl Placed {
         self.by_owner.retain(|_, set| !set.idle());
         self.fallen.retain(|owner, f| self.by_owner.contains_key(owner) && !f.is_empty());
         self.dress(m, &made, clothes);
+        self.walk(m, &made, walks);
+    }
+
+    /// Walks each person here that its script asked to walk somewhere, and
+    /// forgets those gone. One asked to walk nowhere any more stops where it is.
+    fn walk(&mut self, m: &Mod, wants: &BTreeMap<String, Vec<Want>>, walks: &BTreeMap<String, Vec<Option<[f32; 3]>>>) {
+        let now = Instant::now();
+        let mut here = HashSet::new();
+        for (owner, set) in &self.by_owner {
+            let want = wants.get(owner).map(Vec::as_slice).unwrap_or(&[]);
+            let to = walks.get(owner).map(Vec::as_slice).unwrap_or(&[]);
+            for (i, ped) in set.peds().into_iter().enumerate() {
+                let Some(ped) = ped else { continue };
+                let heading = want.get(i).map_or(0.0, |w| w.heading);
+                let Some(target) = to.get(i).copied().flatten() else {
+                    if self.walking.remove(&ped).is_some_and(|w| w.started.is_some() && !w.done) {
+                        hold(m, ped, heading);
+                    }
+                    continue;
+                };
+                here.insert(ped);
+                let w = self.walking.entry(ped).or_insert(Walk { to: target, seen: now, started: None, done: false });
+                if w.to != target {
+                    // Somewhere else: off again from where it stands.
+                    *w = Walk { to: target, seen: w.seen, started: None, done: false };
+                }
+                let gap = game::coords(m, ped).map(|at| distance(target, at));
+                match step(w, now, !set.veiled(ped), gap) {
+                    Step::Wait => {}
+                    Step::Go => {
+                        let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(false));
+                        let to = Vector3::new(target[0], target[1], target[2]);
+                        if world::go_to_around(m, ped, to, 1.0).is_none() {
+                            let _ = world::go_to(m, ped, to, 1.0);
+                        }
+                        w.started = Some(now);
+                    }
+                    Step::Stop => {
+                        hold(m, ped, heading);
+                        w.done = true;
+                    }
+                }
+            }
+        }
+        self.walking.retain(|ped, _| here.contains(ped));
     }
 
     /// Dresses each person here that has clothes of its script's, and
