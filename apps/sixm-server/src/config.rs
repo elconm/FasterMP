@@ -241,6 +241,17 @@ pub struct Config {
     /// "admin" or "off"; all by default).
     #[serde(default)]
     console: larp_net::proto::ConsoleAccess,
+    /// `[discord]`: the server's own Discord application, if any.
+    #[serde(default)]
+    discord: DiscordConfig,
+}
+
+/// `[discord]`: `app`, the server's Discord application ID, lets its client
+/// scripts set what players' Discord shows (`discord.presence`).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DiscordConfig {
+    app: Option<String>,
 }
 
 /// `[admin_tag]`: what admins show before their name in chat.
@@ -431,6 +442,19 @@ impl Config {
     /// `[console]`: who may use the F9 console's tools.
     pub fn console(&self) -> larp_net::proto::ConsoleAccess {
         self.console
+    }
+
+    /// `[discord] app` checked: a Discord application ID (digits) or none.
+    pub fn discord(&self) -> Result<Option<u64>, String> {
+        let Some(app) = self.discord.app.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        match app.parse::<u64>() {
+            Ok(id) if id != 0 && app.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(id)),
+            _ => Err(format!(
+                "[discord] app: the application ID from Discord's developer portal (digits), not \"{app}\""
+            )),
+        }
     }
 
     /// `[admin_tag]` checked: a colour it can't read or a word that is
@@ -916,6 +940,25 @@ mod tests {
         assert_eq!(a.fluxer_trust, vec![key]);
         assert!(toml::from_str::<Config>("[fluxer]\nsecret = \"x\"\n").is_err(), "the secret only comes from the environment");
         assert!(toml::from_str::<Config>(TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn a_discord_app_is_digits_or_stops_the_start() {
+        let read = |t: &str| toml::from_str::<Config>(t).unwrap().discord();
+        assert_eq!(read(""), Ok(None));
+        let app = "[discord]\napp = \" 1374503052933075015 \"\n";
+        assert_eq!(read(app), Ok(Some(1374503052933075015)));
+        for bad in [
+            "\"\"",
+            "\"0\"",
+            "\"+12\"",
+            "\"12a\"",
+            "\"99999999999999999999\"",
+        ] {
+            let said = read(&format!("[discord]\napp = {bad}\n")).unwrap_err();
+            assert!(said.contains("[discord] app"), "{bad}");
+        }
+        assert!(toml::from_str::<Config>("[discord]\nname = \"x\"\n").is_err());
     }
 
     #[test]

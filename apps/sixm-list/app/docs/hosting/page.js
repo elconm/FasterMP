@@ -49,8 +49,8 @@ export default function Hosting() {
       <p>
         For public sessions, look for your name in the{" "}
         <Link href="/servers">server browser</Link>. The directory refreshes
-        every 15 seconds. Servers normally check in every 30 seconds and expire
-        after two minutes without an update.
+        every minute. Servers normally check in every 90 seconds and expire
+        after five minutes without an update.
       </p>
       <h2>Keep your identity</h2>
       <p>

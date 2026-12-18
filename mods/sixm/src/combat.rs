@@ -165,7 +165,7 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     damage_taken: 0,
     deaths: 0,
     kills: 0,
-    swing_edge: SwingEdge { raw: false, active: false, pending: None, received: None, held: false },
+    swing_edge: SwingEdge { raw: false, active: false, pending: None, received: None, held: false, announced: None, last_push: None },
     swings_thrown: 0,
     serial: 0,
     body: None,
@@ -399,6 +399,19 @@ pub fn set_health(m: &Mod, health: i32) -> Option<i32> {
     game::health(m, ped)
 }
 
+/// Our player's `ped` to its full health, as god mode gives when switched
+/// on. A dead one is left as it is: bringing it back is a revive. None when
+/// its state or maximum could not be read, or the set failed: try again.
+pub(crate) fn heal_full(m: &Mod, ped: Guid) -> Option<()> {
+    if life_sample(m, ped, game::health(m, ped))? {
+        return Some(());
+    }
+    let max = world::max_health(m, ped).filter(|h| *h > 0)?;
+    world::set_health(m, ped, max)?;
+    m.log(&format!("god: healed to {max}"));
+    Some(())
+}
+
 /// `health.revive(at?)`: brings our player back from a death, where we lie
 /// or at `at`, with full health. The next tick sees us alive and tells the
 /// server once, as it does for any respawn. False when refused or it did
@@ -479,21 +492,43 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
                 return;
             }
             let (damage, weapon) = (impact.damage, impact.weapon);
-            let Some(player) = game::player_ped(m) else { return };
+            let logging = crate::pvplog::on();
+            let report = |why: &str, sent: bool, before: Option<i32>, after: Option<i32>| {
+                if !logging { return; }
+                let hp = |value: Option<i32>| value.map_or_else(|| "-".to_owned(), |v| v.to_string());
+                crate::pvplog::line("hit_rx", &format!(
+                    "from={from} kind={:?} dmg={damage} bone={} wpn={:x} rag={} sent={} source={} why={why} hp_before={} hp_after={}",
+                    impact.kind, impact.bone, weapon & 0xffff_ffff, u8::from(impact.ragdoll),
+                    u8::from(sent), u8::from(source.is_some()), hp(before), hp(after)
+                ));
+            };
+            let Some(player) = game::player_ped(m) else {
+                report("no_player", false, None, None);
+                return;
+            };
             if combat().dead.is_some() {
+                report("dead", false, None, None);
                 return;
             }
             // Hurt-proof (an admin's /god, or any resource's `ped.set`, see
             // `crate::god`): other players can't hurt us.
             if crate::god::on() {
+                report("god", false, None, None);
                 return;
             }
             // The game's own path: its damage event, with the attacker's
             // puppet as the source, plays the reaction a hit gets here.
             let baseline = fall::before(m, player, from, source, impact);
+            let read_hp = || if logging { game::health(m, player) } else { None };
+            let before = read_hp();
             let dispatched = world::apply_damage(m, player, damage, impact.bone, source, impact.weapon);
-            if impact.ragdoll {
-                fall::after(m, baseline);
+            let after = read_hp();
+            if impact.ragdoll || (dispatched && impact.kind == larp_net::ImpactKind::Melee
+                && Some(from) != view.id && view.players.contains_key(&from)
+                && view.states.get(&from).is_some_and(|(s,_)| s.health > 0
+                    && s.flags & (larp_net::flags::DEAD | larp_net::flags::IN_VEHICLE) == 0))
+            {
+                fall::after(m, impact.ragdoll, baseline);
             }
             let mut c = combat();
             // Void native: successful dispatch, not proof of health loss.
@@ -502,7 +537,7 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             c.hits_taken += 1;
             c.damage_taken += damage;
             drop(c);
-            crate::pvplog::line("hit_rx", &format!("from={from} kind={:?} dmg={damage} bone={} wpn={:x} rag={} sent={}", impact.kind, impact.bone, weapon & 0xffff_ffff, u8::from(impact.ragdoll), u8::from(dispatched)));
+            report(if dispatched { "dispatched" } else { "dispatch_failed" }, dispatched, before, after);
             trace(m, "received", "game", damage, impact.bone);
         }
         Event::Respawned(id) => puppets::life_changed(id, view.id),
@@ -901,9 +936,39 @@ struct SwingEdge {
     pending: Option<Instant>,
     received: Option<(Guid, Instant)>,
     held: bool,
+    announced: Option<(u32, Instant)>,
+    last_push: Option<Instant>,
 }
 
 impl SwingEdge {
+    fn release(&mut self, peer: u32) {
+        // An empty frame closes the server relay, even if a swing for the
+        // same peer was announced during the push. Reconfirm on next contact.
+        if self.announced.is_some_and(|(who, _)| who == peer) {
+            self.announced = None;
+        }
+    }
+
+    fn block_grab(&mut self, now: Instant, pair: Option<Option<Duration>>) -> bool {
+        match pair {
+            Some(Some(age)) if age >= crate::pose::grapple::GRIP_GAP => self.last_push = Some(now),
+            // A real hold or brief gap still needs the in-grip controls.
+            Some(_) => self.last_push = None,
+            None => {}
+        }
+        // Let the last outgoing pose expire before starting another hold.
+        self.last_push.is_some_and(|at| now.saturating_duration_since(at) < larp_net::grapple::FRESH)
+    }
+
+    // Both bodies confirm the pair, even if the melee flag rose before
+    // the target resolved. Consume the cue so a second hold gets its own.
+    fn grab(&mut self, target: u32, now: Instant) -> bool {
+        self.pending = None;
+        self.held = false;
+        !self.announced.take().is_some_and(|(id, at)|
+            id == target && now.saturating_duration_since(at) <= Duration::from_secs(3))
+    }
+
     fn received_hit(&mut self, player: Guid, now: Instant, kind: larp_net::ImpactKind, loss: i32, dispatched: bool) {
         if dispatched && loss > 0 && kind == larp_net::ImpactKind::Melee {
             self.received = Some((player, now));
@@ -918,6 +983,18 @@ impl SwingEdge {
 
     fn confirm(&mut self, active_action: Option<u64>, serial: u64) -> bool {
         self.active && active_action == Some(serial) && std::mem::take(&mut self.held)
+    }
+
+    fn contact(&mut self, action: Option<u64>, serial: u64, peer: u32, now: Instant) -> bool {
+        if !self.active || action != Some(serial) { return false; }
+        let counter = self.confirm(action, serial);
+        // A combo can outlast the first cue, or start before the game
+        // resolves the target. Refresh only at a proven contact boundary.
+        let aimed = self.announced.is_some_and(|(who, at)|
+            who == peer && now.saturating_duration_since(at) < Duration::from_millis(1500));
+        self.pending = None;
+        self.announced = Some((peer, now));
+        counter || !aimed
     }
 
     fn sample(&mut self, now: Instant, active: bool, target: Option<u32>) -> Option<Option<u32>> {
@@ -937,8 +1014,60 @@ impl SwingEdge {
             return None;
         }
         self.pending = None;
-        Some(if active { target } else { None })
+        let peer = target.filter(|_| active);
+        self.announced = peer.map(|id| (id, now));
+        Some(peer)
     }
+}
+
+#[test]
+fn a_released_grab_cannot_reuse_an_old_relay_cue() {
+    let t = Instant::now();
+    let mut edge = SwingEdge::default();
+    assert!(edge.grab(2, t));
+    assert_eq!(edge.sample(t, true, Some(2)), Some(Some(2)));
+    edge.release(2);
+    assert!(edge.grab(2, t + Duration::from_millis(81)));
+    edge.sample(t, false, None);
+    assert_eq!(edge.sample(t, true, Some(3)), Some(Some(3)));
+    edge.release(2);
+    assert!(!edge.grab(3, t + Duration::from_millis(151)));
+}
+
+#[test]
+fn a_push_blocks_only_a_new_grab_till_the_pair_recovers() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut edge = SwingEdge::default();
+    assert!(!edge.block_grab(t, None));
+    assert!(!edge.block_grab(t, Some(None)));
+    assert!(!edge.block_grab(at(110), Some(Some(Duration::from_millis(110)))));
+    assert!(edge.block_grab(at(200), Some(Some(Duration::from_millis(200)))));
+    assert!(edge.block_grab(at(1250), Some(Some(Duration::from_millis(1250)))));
+    assert!(edge.block_grab(at(1401), None));
+    assert_eq!(edge.sample(at(1401), true, Some(2)), Some(Some(2)));
+    assert!(!edge.block_grab(at(1600), None));
+    assert!(edge.block_grab(at(1900), Some(Some(Duration::from_millis(190)))));
+    assert!(!edge.block_grab(at(1910), Some(None)));
+    assert!(!edge.block_grab(at(1920), None));
+}
+
+#[test]
+fn a_confirmed_grab_corrects_an_untargeted_swing_once() {
+    let t = Instant::now();
+    let mut edge = SwingEdge::default();
+    assert_eq!(edge.sample(t, true, None), None);
+    assert!(edge.grab(2, t));
+    assert_eq!(edge.sample(t + Duration::from_millis(250), true, Some(2)), None);
+
+    let mut edge = SwingEdge::default();
+    assert_eq!(edge.sample(t, true, Some(2)), Some(Some(2)));
+    assert!(!edge.grab(2, t));
+    // The next grab cannot reuse a cue consumed by the first pair.
+    assert!(edge.grab(2, t));
+    let mut edge = SwingEdge::default();
+    assert_eq!(edge.sample(t, true, Some(3)), Some(Some(3)));
+    assert!(edge.grab(2, t));
 }
 
 #[test]
@@ -1002,6 +1131,25 @@ fn contact_life_requires_continuous_positive_observation() {
 }
 
 pub(crate) fn attacking(actor: Guid) -> bool { fight_kind::attack(actor) == Some(true) }
+pub(crate) fn reacting(ped: Guid) -> Option<bool> { fight_kind::attack(ped).map(|attack| !attack) }
+
+pub(crate) fn guard_grab(m: &Mod, me: Guid) {
+    let pair = puppets::grabbed_by(me).map(|(_, _, age)| age);
+    let block = {
+        let mut c = combat();
+        c.body == Some(me) && c.swing_edge.block_grab(Instant::now(), pair)
+    };
+    // Only the initiator's grapple control. If the game accepts a new
+    // grip anyway, both clients must still see it.
+    if block && let Some(control) = crate::control_actions::action("grapple") {
+        let args = Args::new().int(crate::control_actions::PLAYER).int(control as i32).bool(false);
+        m.call(n::DISABLE_CONTROL_ACTION, &args);
+    }
+}
+
+pub(crate) fn released_grab(target: u32) {
+    combat().swing_edge.release(target);
+}
 
 pub fn action(m: &Mod, client: &Client, observed: Option<Guid>, aimed: &mut Option<Guid>) -> Option<u64> {
     let Some(player) = observed else {
@@ -1055,16 +1203,39 @@ pub fn action(m: &Mod, client: &Client, observed: Option<Guid>, aimed: &mut Opti
     action
 }
 
+pub(crate) fn confirm_grab(client: &Client, player: Guid, peer: u32) {
+    let mut c = combat();
+    if c.body != Some(player) || c.dead.is_some() || !c.swing_edge.grab(peer, Instant::now()) { return; }
+    c.swings_thrown += 1;
+    drop(c);
+    client.melee(Some(peer));
+    crate::pvplog::line("swing_tx", &format!("target={peer} how=grab"));
+}
+
 /// Called only on the first attributed loss, before the delayed Impact.
 pub fn confirm_throw(m: &Mod, client: &Client, player: Guid, action: Option<u64>, peer: u32) {
     let mut c = combat();
     let serial = c.serial;
-    if c.body != Some(player) || c.dead.is_some() || !c.swing_edge.confirm(action, serial) { return; }
+    if c.body != Some(player) || c.dead.is_some() || !c.swing_edge.contact(action, serial, peer, Instant::now()) { return; }
     c.swings_thrown += 1;
     drop(c);
     client.melee(Some(peer));
     crate::pvplog::line("swing_tx", &format!("target={peer} serial={serial} how=contact"));
     trace(m, "throw", "peer", 0, -1);
+}
+
+#[test]
+fn a_confirmed_blow_can_repair_a_missing_or_expired_target_once() {
+    let t = Instant::now();
+    let mut edge = SwingEdge::default();
+    assert_eq!(edge.sample(t, true, None), None);
+    assert_eq!(edge.sample(t + Duration::from_millis(210), true, None), Some(None));
+    let hit = t + Duration::from_millis(600);
+    assert!(!edge.contact(None, 1, 2, hit));
+    assert!(edge.contact(Some(1), 1, 2, hit));
+    assert!(!edge.contact(Some(1), 1, 2, hit + Duration::from_millis(500)));
+    assert!(edge.contact(Some(1), 1, 2, hit + Duration::from_millis(2300)));
+    assert!(!edge.contact(Some(1), 1, 2, hit + Duration::from_millis(2301)));
 }
 
 #[test]

@@ -4,6 +4,7 @@
 mod commands;
 mod fit;
 mod format;
+mod grow;
 mod hook;
 mod swaps;
 mod watch;
@@ -232,6 +233,14 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
+        Command::Grow(on) => {
+            hook::GROW_ON.store(on, Release);
+            return Ok(format!(
+                "growing {} for future loads{}",
+                if on { "on" } else { "off" },
+                if on { "" } else { ": larger parts stay stock, others are fitted in place" }
+            ));
+        }
         Command::Server(on) => {
             s.server_off = !on;
             s.stuck = false;
@@ -296,11 +305,26 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     BUSY.store(true, Release);
     Ok(msg.into())
 }
+/// The game was found, by a thread of its own ([`hook`]): the next tick tries again. Flags only:
+/// the state is the game thread's.
+pub(super) fn wake() {
+    WOKEN.store(true, Release);
+    DIRTY.store(true, Release);
+    BUSY.store(true, Release);
+}
+static WOKEN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn unloading() -> bool {
+    UNLOADING.load(Acquire)
+}
 pub(super) fn tick(m: &larp_mod_api::Mod) {
     if !BUSY.load(Acquire) {
         return;
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if WOKEN.swap(false, AcqRel) {
+        s.stuck = false;
+    }
     let dirty = DIRTY.swap(false, AcqRel);
     if (dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off && !s.stuck))
         && !refresh(m, &mut s)
@@ -340,6 +364,8 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
 
 pub(super) fn stop() {
     UNLOADING.store(true, Release);
+    // No search thread may run in this DLL after it is gone: joined, or the DLL is pinned.
+    hook::join_search();
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Calling stop directly consumes the page even on timeout. First detach
     // using the retryable API: the only failure for an active page is a drain
@@ -584,7 +610,7 @@ mod sent_tests {
         let parts = super::sent(&data()).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].0.corners[2].position, [0., 1., 2.]);
-        for (from, to) in [("[0,1,2,0,0,1]", "[0,1,3,0,0,1]"), ("[[0,1,2]]", "[[0,1,5]]"), ("\"version\":1", "\"version\":2"), (SHA, "x")] {
+        for (from, to) in [("[0,1,2,0,0,1]", "[0,1,3000,0,0,1]"), ("[[0,1,2]]", "[[0,1,5]]"), ("\"version\":1", "\"version\":2"), (SHA, "x")] {
             assert!(super::sent(&data().replacen(from, to, 1)).is_err(), "{to}");
         }
     }

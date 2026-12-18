@@ -124,6 +124,13 @@ def check(tag, build):
            manifest.get('servers', {}).get('sixm-bridge-ps5.elf') == sha(open(elf, 'rb').read()), 'sign with the bridge')
     else:
         print('note  no PS5 bridge in this release (its build failed or was skipped)')
+    linux_exe = os.path.join(OUT, 'sixm-server-linux-x86_64')
+    if os.path.exists(linux_exe):
+        # A Linux host's `restart` updates only to a server whose hash the release key signed.
+        ok('the manifest covers the Linux server',
+           manifest.get('servers', {}).get('sixm-server-linux-x86_64') == sha(open(linux_exe, 'rb').read()), 'sign with the Linux server')
+    else:
+        print('note  no Linux server in this release (its build failed or was skipped)')
 
     def packed(zipname, end):
         z = zipfile.ZipFile(io.BytesIO(data[zipname]))
@@ -148,6 +155,10 @@ def check(tag, build):
     want = {f: sha(b) for f, b in data.items()}
     if os.path.exists(elf):
         want['sixm-bridge-ps5.elf'] = sha(open(elf, 'rb').read())
+    # And the Linux server, when it was built.
+    for name in ('sixm-server-linux-x64.tar.gz', 'sixm-server-linux-x86_64'):
+        if os.path.exists(os.path.join(OUT, name)):
+            want[name] = sha(open(os.path.join(OUT, name), 'rb').read())
     ok('the checksum list is right', sums == want, ', '.join(sorted(set(sums) ^ set(want))) or 'a hash differs')
     if bad:
         fail(f'NOT READY: {len(bad)} wrong')

@@ -432,6 +432,471 @@ mod tests {
 pub(super) struct Reactions {
     pub(super) loss: crate::combat::fall::Observation,
     pub(super) shove: Shove,
+    blow: Option<Blow>,
+    pub(super) placement: crate::pose::grapple::Placement,
+    pub(super) facing: crate::pose::grapple::Facing,
+    grab: Option<(Guid, Guid, Instant)>,
+    breakaway: Option<(Guid, Guid, Instant)>,
+    interrupted: Option<(Guid, Guid, Instant)>,
+    flinch: Option<(Guid, Guid, Instant)>,
+    flinch_extra: Duration,
+    // None until the first owner sample, 1 once the handback is complete.
+    flinch_mix: Option<f32>,
+}
+
+#[derive(Debug)]
+struct Blow {
+    hit: Instant,
+    contact: Instant,
+    sent: Option<Instant>,
+}
+
+impl Reactions {
+    // The local stumble can start before the damage sample. Tie the wait
+    // to this contact only, even when the next punch is already queued.
+    pub(super) fn track(&mut self, hit: Instant, contacts: &Contacts, now: Instant) {
+        let pending = contacts.melee.as_ref().filter(|s| s.hit.damage > 0).map(|s| s.at);
+        if let Some(blow) = self.blow.as_mut().filter(|b| b.hit == hit) {
+            if pending != Some(blow.contact) {
+                blow.sent.get_or_insert(now);
+            }
+        } else if let Some(contact) = pending
+            && contact.saturating_duration_since(hit) <= BLOW
+            && hit.saturating_duration_since(contact) <= BLOW
+        {
+            self.blow = Some(Blow { hit, contact, sent: None });
+        }
+    }
+
+    pub(super) fn age(&self, hit: Instant, now: Instant) -> Duration {
+        let Some(blow) = self.blow.as_ref().filter(|b| b.hit == hit) else {
+            return self.shove.age(hit, now);
+        };
+        // The other game cannot respond until we send the damage. Bound
+        // the wait even if we stop seeing the player before the send.
+        let latest = hit + (WINDOW - REACT_LOCAL);
+        now.saturating_duration_since(blow.sent.unwrap_or(latest).min(latest))
+    }
+}
+
+// A release can be a short gap in one grab (up to 119 ms in the trace)
+// or the start of the push away. Give that movement time to play on the
+// same two bodies. Only another confirmed grip can restart this window.
+const BREAKAWAY: Duration = Duration::from_millis(950);
+const RETURN: Duration = Duration::from_millis(320);
+
+// Keep steering off until *after* the owner's idle pose has blended in.
+// Both clients use the same point in the push, even on a lost sample.
+pub(crate) fn owner_weight(age: Duration) -> f32 {
+    let t = (age.saturating_sub(BREAKAWAY).as_secs_f32() / RETURN.as_secs_f32()).min(1.);
+    t * t * (3. - 2. * t)
+}
+
+// The damage message can trail the first sample by 250 ms. Leave time
+// to see the rest of the movement after the receiver confirms that loss.
+pub(super) const FLINCH: Duration = crate::combat::fall::STANDING;
+pub(super) const FLINCH_RETURN: Duration = Duration::from_millis(180);
+
+pub(super) fn flinch_weight(age: Duration) -> Option<f32> {
+    if age >= FLINCH + FLINCH_RETURN { return None; }
+    let t = age.saturating_sub(FLINCH).as_secs_f32() / FLINCH_RETURN.as_secs_f32();
+    Some(t * t * (3. - 2. * t))
+}
+
+// Ordinary poses may still show our own hit when they come back through
+// the playback buffer. Blend at the age of the displayed sample. Bound
+// this extra hold to one buffer so a stalled stream cannot pin the pose.
+pub(super) fn return_weight(age: Duration, lag: Duration) -> Option<f32> {
+    flinch_weight(age.saturating_sub(lag.min(larp_net::grapple::FRESH)))
+}
+
+#[test]
+fn delayed_owner_poses_cannot_replay_the_same_flinch_on_handback() {
+    let ms = Duration::from_millis;
+    assert_eq!(return_weight(ms(700), ms(200)), Some(0.));
+    assert_eq!(return_weight(ms(930), ms(200)), Some(0.5));
+    assert_eq!(return_weight(ms(1020), ms(200)), None);
+    assert_eq!(return_weight(ms(1070), ms(400)), None);
+}
+
+#[test]
+fn a_delayed_flinch_keeps_its_task_until_the_owner_has_blended_in() {
+    let ms = Duration::from_millis;
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let t = Instant::now();
+    r.contact(me, ped, t);
+    assert_eq!(r.blend_flinch(ms(800), ms(200)), Some(0.));
+    assert!(r.holding_flinch(ms(820)));
+    assert_eq!(r.blend_flinch(ms(930), ms(200)), Some(0.5));
+    assert!(r.holding_flinch(ms(930)));
+    assert_eq!(r.blend_flinch(ms(940), ms(250)), Some(0.5));
+    assert_eq!(r.blend_flinch(ms(1020), ms(200)), None);
+    assert!(!r.holding_flinch(ms(1020)));
+    assert_eq!(r.blend_flinch(ms(1030), ms(250)), None);
+
+    r.contact(me, ped, t + ms(1200));
+    assert_eq!(r.blend_flinch(ms(600), ms(200)), Some(0.));
+    assert!(r.holding_flinch(ms(900)));
+    assert!(!r.holding_flinch(ms(1070)));
+    assert_eq!(r.blend_flinch(ms(1100), ms(500)), None);
+}
+
+#[test]
+fn live_reaction_samples_extend_the_same_flinch_and_its_handback_only() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let mut r = Reactions::default();
+    r.contact(me, ped, t);
+    for (age, live) in [(600, Some(true)), (650, None), (680, Some(true)), (760, Some(true))] {
+        r.follow_flinch(me, ped, t + ms(age), || live);
+        assert!(r.sending_flinch(ms(age)));
+        assert_eq!(r.blend_flinch(ms(age), Duration::ZERO), Some(0.));
+    }
+    r.follow_flinch(me, ped, t + ms(800), || None);
+    assert!(r.sending_flinch(ms(859)));
+    assert!(!r.sending_flinch(ms(860)));
+    r.follow_flinch(me, ped, t + ms(870), || panic!("late sample restarted a hit"));
+    assert_eq!(r.blend_flinch(ms(1050), ms(100)), Some(0.5));
+    assert_eq!(r.blend_flinch(ms(1140), ms(100)), None);
+    assert!(!r.holding_flinch(ms(1140)));
+
+    r.contact(me, ped, t);
+    r.follow_flinch(ped, me, t + ms(625), || panic!("wrong pair"));
+    r.follow_flinch(me, ped, t + ms(625), || None);
+    assert!(!r.sending_flinch(ms(640)));
+    r.contact(me, ped, t);
+    r.follow_flinch(me, ped, t + ms(625), || Some(true));
+    r.follow_flinch(me, ped, t + ms(650), || Some(false));
+    assert!(!r.sending_flinch(ms(650)));
+
+    r.contact(me, ped, t);
+    for age in (600..1200).step_by(50) {
+        r.follow_flinch(me, ped, t + ms(age), || Some(true));
+    }
+    assert!(r.sending_flinch(ms(1199)));
+    assert!(!r.sending_flinch(ms(1200)));
+}
+
+#[test]
+fn a_late_first_sample_cannot_restart_a_finished_local_flinch() {
+    let ms = Duration::from_millis;
+    let mut r = Reactions::default();
+    assert!(r.holding_flinch(ms(819)));
+    assert!(!r.holding_flinch(ms(820)));
+    assert_eq!(r.blend_flinch(ms(850), ms(200)), None);
+    assert!(!r.holding_flinch(ms(850)));
+}
+
+#[test]
+fn grab_needs_both_roles_and_ends_on_release_or_body_change() {
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let other = Guid { low: 2, high: 2 };
+    let now = Instant::now();
+    for (holding, held, who) in [(false,true,me),(true,false,me),(true,true,other)] {
+        r.observe_grab(me, ped, holding, held, who, now);
+        assert!(!r.grabbed(me, ped, now));
+    }
+    r.observe_grab(me, ped, true, true, me, now);
+    assert!(r.grabbed(me, ped, now));
+    assert!(!r.grabbed(me, other, now));
+    assert!(!r.grabbed(other, ped, now));
+    assert!(!r.grabbed(me, ped, now + Duration::from_secs(1)));
+    r.observe_grab(me, ped, false, false, Guid::NONE, now);
+    assert!(!r.grabbed(me, ped, now));
+}
+
+impl Reactions {
+    pub(super) fn end_contact(&mut self) {
+        self.end_grab();
+        self.flinch = None;
+        self.flinch_extra = Duration::ZERO;
+        self.flinch_mix = None;
+    }
+
+    pub(super) fn end_grab(&mut self) {
+        self.grab = None;
+        self.breakaway = None;
+        self.interrupted = None;
+    }
+
+    pub(super) fn interrupt(&mut self, me: Guid, ped: Guid, now: Instant) {
+        if self.playing_grab(me, ped, now) {
+            self.end_grab();
+            self.interrupted = Some((me, ped, now));
+        }
+    }
+
+    pub(super) fn contact(&mut self, me: Guid, ped: Guid, now: Instant) {
+        if self.grab.is_none() {
+            // A knee can land in a short gap in the grip flags. Keep the
+            // pair until the same gap closes or becomes a real separation.
+            if self.breakaway_age(me, ped, now).is_none_or(|age| age >= crate::pose::grapple::GRIP_GAP) {
+                self.breakaway = None;
+            }
+            self.flinch = Some((me, ped, now));
+            self.flinch_extra = Duration::ZERO;
+            self.flinch_mix = None;
+        }
+    }
+
+    pub(super) fn flinch_age(&self, me: Guid, ped: Guid, now: Instant) -> Option<Duration> {
+        let (a, b, at) = self.flinch?;
+        (a == me && b == ped && self.grab.is_none() && self.breakaway.is_none())
+            .then(|| now.saturating_duration_since(at))
+    }
+
+    pub(super) fn sending_flinch(&self, age: Duration) -> bool {
+        age < FLINCH + self.flinch_extra
+    }
+
+    // Only the same body still playing a reaction can extend the original
+    // contact. A missing read gets a short gap. Once the stream ends or
+    // handback starts, another task must not revive it.
+    pub(super) fn follow_flinch(&mut self, me: Guid, ped: Guid, now: Instant,
+        sample: impl FnOnce() -> Option<bool>) {
+        use crate::combat::fall::{REACTION_GAP, STANDING_MAX};
+        let Some(age) = self.flinch_age(me, ped, now) else { return };
+        if age < FLINCH - REACTION_GAP || !self.sending_flinch(age)
+            || self.flinch_mix.is_some_and(|mix| mix > 0.) { return; }
+        match sample() {
+            Some(true) => self.flinch_extra = (age + REACTION_GAP).min(STANDING_MAX) - FLINCH,
+            Some(false) => self.flinch_extra = age.saturating_sub(FLINCH),
+            None => {}
+        }
+    }
+
+    pub(super) fn holding_flinch(&self, age: Duration) -> bool {
+        // The task decision precedes pose selection each tick. Protect the
+        // last displayed blend until it finishes or the buffer runs dry.
+        let age = age.saturating_sub(self.flinch_extra);
+        match self.flinch_mix {
+            None => flinch_weight(age).is_some(),
+            Some(mix) => mix < 1. && return_weight(age, larp_net::grapple::FRESH).is_some(),
+        }
+    }
+
+    pub(super) fn blend_flinch(&mut self, age: Duration, lag: Duration) -> Option<f32> {
+        if !self.holding_flinch(age) { return None; }
+        // A later packet with an older cursor must never replay the hit.
+        let next = return_weight(age.saturating_sub(self.flinch_extra), lag).unwrap_or(1.);
+        let mix = self.flinch_mix.unwrap_or(0.).max(next);
+        self.flinch_mix = Some(mix);
+        (mix < 1.).then_some(mix)
+    }
+
+    fn observe_grab(&mut self, me: Guid, ped: Guid, holding: bool, held: bool, who: Guid, now: Instant) {
+        // A confirmed counter returns this pair to ordinary playback.
+        // A lingering native flag must not start the same grip again.
+        if let Some((a, b, last)) = self.interrupted.take()
+            && (a, b) == (me, ped) && now.saturating_duration_since(last) < PAUSE
+        {
+            let last = if holding && held && who == me { now } else { last };
+            self.interrupted = Some((me, ped, last));
+            return;
+        }
+        let previous = self.grab.take();
+        if !me.is_some() || !ped.is_some() || me == ped || (who.is_some() && who != me) {
+            self.breakaway = None;
+            self.flinch = None;
+        } else if holding && held && who == me {
+            self.grab = Some((me, ped, now));
+            self.breakaway = None;
+            self.flinch = None;
+        } else if let Some((a, b, at)) = previous {
+            self.breakaway = ((a, b) == (me, ped) && now.saturating_duration_since(at) < PAUSE)
+                .then_some((me, ped, now));
+        } else if self.breakaway_age(me, ped, now).is_none_or(|age| age >= BREAKAWAY + RETURN
+            || (self.flinch.is_some() && age >= crate::pose::grapple::GRIP_GAP)) {
+            self.breakaway = None;
+        }
+    }
+
+    pub(super) fn grabbed(&self, me: Guid, ped: Guid, now: Instant) -> bool {
+        self.grab.is_some_and(|(a,b,at)| (me,ped) == (a,b) && now.saturating_duration_since(at) < PAUSE)
+    }
+
+    pub(super) fn breakaway_age(&self, me: Guid, ped: Guid, now: Instant) -> Option<Duration> {
+        let (a, b, at) = self.breakaway?;
+        ((a, b) == (me, ped)).then(|| now.saturating_duration_since(at))
+    }
+
+    pub(super) fn playing_grab(&self, me: Guid, ped: Guid, now: Instant) -> bool {
+        self.grab_weight(me, ped, now).is_some()
+    }
+
+    pub(super) fn grab_weight(&self, me: Guid, ped: Guid, now: Instant) -> Option<f32> {
+        if self.grabbed(me, ped, now) { return Some(0.); }
+        let age = self.breakaway_age(me, ped, now)?;
+        (age < BREAKAWAY + RETURN).then(|| owner_weight(age))
+    }
+
+    pub(super) fn check_grab(&mut self, m: &Mod, local: Option<Guid>, ped: Guid, can_finish: bool) -> bool {
+        use larp_mod_api::{Args, natives as n};
+        let me = local.unwrap_or(Guid::NONE);
+        let holding = me.is_some() && m.call(n::GET_PED_IS_GRAPPLING, &Args::new().guid(me)).is_some_and(|r| r.bool());
+        let held = holding && m.call(n::GET_PED_IS_BEING_GRAPPLED, &Args::new().guid(ped)).is_some_and(|r| r.bool());
+        let who = if held { m.call(n::_GET_PED_GRAPPLER, &Args::new().guid(ped)).map(|r| r.guid()) } else { None };
+        let now = Instant::now();
+        let before = self.playing_grab(me, ped, now);
+        let was_held = self.grab.is_some();
+        self.observe_grab(me, ped, holding, held, who.unwrap_or(Guid::NONE), now);
+        if self.breakaway.is_some() && (!can_finish || !world::can_take_task(m, ped)) {
+            self.breakaway = None;
+        }
+        if !before && self.grab.is_some() {
+            m.log("fight: local grab confirmed");
+        }
+        if was_held && self.breakaway.is_some() {
+            crate::pvplog::line("grab_exit", "continuing paired movement");
+        }
+        self.playing_grab(me, ped, now)
+    }
+}
+
+#[test]
+fn brief_gaps_do_not_split_a_grab_or_cut_off_the_push_away() {
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    // Consecutive changes of the native hold flags during one grab.
+    for (held, at) in [(true,0), (false,384), (true,434), (false,589), (true,637),
+                       (false,735), (true,854), (false,2968)] {
+        if !held { r.observe_grab(me, ped, true, true, me, ms(at - 16)); }
+        r.observe_grab(me, ped, held, held, if held { me } else { Guid::NONE }, ms(at));
+        assert_eq!(r.grabbed(me, ped, ms(at)), held);
+        assert!(r.playing_grab(me, ped, ms(at)), "pair dropped at {at} ms");
+    }
+    for age in [45, 119, 220, 370, 500, 700, 850] {
+        r.observe_grab(me, ped, false, false, Guid::NONE, ms(2968 + age));
+        assert!(r.playing_grab(me, ped, ms(2968 + age)));
+    }
+    let done = ms(2968) + BREAKAWAY + RETURN;
+    r.observe_grab(me, ped, false, false, Guid::NONE, done);
+    assert!(!r.playing_grab(me, ped, done));
+}
+
+#[test]
+fn a_breakaway_cannot_start_on_its_own_or_transfer_to_another_body() {
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let other = Guid { low: 2, high: 2 };
+    let t = Instant::now();
+    for (actor, target, who) in [(Guid::NONE,ped,Guid::NONE), (me,other,Guid::NONE),
+                                 (other,ped,Guid::NONE), (me,ped,other)] {
+        let mut r = Reactions::default();
+        r.observe_grab(me, ped, false, false, Guid::NONE, t);
+        assert!(!r.playing_grab(me, ped, t));
+        r.observe_grab(me, ped, true, true, me, t);
+        r.observe_grab(me, ped, false, false, Guid::NONE, t);
+        assert!(r.playing_grab(me, ped, t));
+        r.observe_grab(actor, target, who.is_some(), who.is_some(), who, t);
+        assert!(!r.playing_grab(me, ped, t));
+        assert!(!r.playing_grab(actor, target, t));
+    }
+}
+
+#[test]
+fn the_owner_blends_back_after_the_push_and_a_new_hit_takes_priority() {
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let t = Instant::now();
+    r.observe_grab(me, ped, true, true, me, t);
+    r.observe_grab(me, ped, false, false, Guid::NONE, t);
+    assert_eq!(r.grab_weight(me, ped, t + PAUSE), Some(0.));
+    // Steering and the periodic task clear must wait for the blend too.
+    assert!(r.playing_grab(me, ped, t + BREAKAWAY + RETURN / 2));
+    assert!(r.grab_weight(me, ped, t + BREAKAWAY + RETURN / 4).unwrap() < 0.2);
+    assert_eq!(r.grab_weight(me, ped, t + BREAKAWAY + RETURN / 2), Some(0.5));
+    assert_eq!(r.grab_weight(me, ped, t + BREAKAWAY + RETURN), None);
+    assert!(!r.playing_grab(me, ped, t + BREAKAWAY + RETURN));
+    r.contact(me, ped, t + PAUSE);
+    assert_eq!(r.grab_weight(me, ped, t + PAUSE), None);
+    assert_eq!(r.flinch_age(me, ped, t + PAUSE), Some(Duration::ZERO));
+    r.observe_grab(me, ped, true, true, me, t);
+    r.observe_grab(me, ped, false, false, Guid::NONE, t + PAUSE);
+    assert!(!r.playing_grab(me, ped, t + PAUSE));
+    r.observe_grab(me, ped, true, true, me, t);
+    r.end_grab();
+    r.observe_grab(me, ped, false, false, Guid::NONE, t);
+    assert!(!r.playing_grab(me, ped, t));
+}
+
+#[test]
+fn a_knee_during_a_brief_grip_gap_stays_in_the_pair() {
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    r.observe_grab(me, ped, true, true, me, t);
+    r.observe_grab(me, ped, false, false, Guid::NONE, at(16));
+    r.contact(me, ped, at(60));
+    assert!(r.playing_grab(me, ped, at(80)));
+    assert_eq!(r.flinch_age(me, ped, at(80)), None);
+    r.observe_grab(me, ped, true, true, me, at(135));
+    assert!(r.grabbed(me, ped, at(135)));
+    assert_eq!(r.flinch_age(me, ped, at(135)), None);
+    r.observe_grab(me, ped, false, false, Guid::NONE, at(160));
+    r.contact(me, ped, at(205));
+    r.observe_grab(me, ped, false, false, Guid::NONE, at(301));
+    assert!(!r.playing_grab(me, ped, at(301)));
+    assert_eq!(r.flinch_age(me, ped, at(301)), Some(Duration::from_millis(96)));
+}
+
+#[test]
+fn a_counter_stops_the_grip_until_the_native_pair_has_released() {
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let t = Instant::now();
+    r.observe_grab(me, ped, true, true, me, t);
+    r.interrupt(me, ped, t);
+    for i in 1..=12 {
+        let at = t + Duration::from_millis(i * 50);
+        r.observe_grab(me, ped, i != 4, true, me, at);
+        assert!(!r.playing_grab(me, ped, at));
+    }
+    let later = t + Duration::from_secs(1);
+    r.observe_grab(me, ped, true, true, me, later);
+    assert!(r.grabbed(me, ped, later));
+}
+
+#[test]
+fn a_delayed_damage_event_still_leaves_a_visible_standing_reaction() {
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let t = Instant::now();
+    r.contact(me, ped, t);
+    let received = t + Duration::from_millis(250);
+    let age = r.flinch_age(me, ped, received + Duration::from_millis(300)).unwrap();
+    assert!(age < FLINCH);
+}
+
+#[test]
+fn a_flinch_cannot_survive_a_grab_or_a_body_change() {
+    let mut r = Reactions::default();
+    let me = Guid { low: 1, high: 1 };
+    let ped = Guid { low: 2, high: 1 };
+    let other = Guid { low: 2, high: 2 };
+    let t = Instant::now();
+    r.contact(me, ped, t);
+    assert_eq!(r.flinch_age(me, ped, t + PAUSE), Some(PAUSE));
+    assert_eq!(r.flinch_age(me, other, t), None);
+    assert_eq!(r.flinch_age(other, ped, t), None);
+    r.observe_grab(me, ped, true, true, me, t);
+    r.contact(me, ped, t);
+    r.observe_grab(me, ped, false, false, Guid::NONE, t);
+    assert_eq!(r.flinch_age(me, ped, t), None);
 }
 
 // Never promote the zero-loss melee fall proposal in Contacts. Only this
@@ -447,6 +912,13 @@ pub(super) struct Shove {
 }
 
 impl Shove {
+    // Steering resumes before the 80 ms pose blend finishes. Losing
+    // eligibility for another shove must not erase that blend.
+    pub(super) fn stop(&mut self, now: Instant) {
+        let visual = self.visual.filter(|&hit| now >= self.end(hit));
+        *self = Self { visual, released: self.released, ..Default::default() };
+    }
+
     pub(super) fn observe(&mut self, m:&Mod, now:Instant, me:Guid, ped:Guid, id:u32,
         action:Option<u64>, aim:Option<(Guid,Guid)>) -> bool {
         use larp_mod_api::{Args, natives as n};
@@ -599,4 +1071,34 @@ fn handback_needs_the_correct_receipt_and_response_pose() {
     s.receipt(42,7,7,now);
     assert!(!s.holding(hit,now));
     assert_eq!(s.age(hit,now),REACT_LOCAL);
+    s.stop(now);
+    assert_eq!(blend_hit(s.age(hit, now + Duration::from_millis(40))), 0.5);
+    assert_eq!(blend_hit(s.age(hit, now + Duration::from_millis(80))), 1.);
+}
+
+#[test]
+fn a_pending_blow_cannot_blend_back_to_the_pose_before_contact() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    for (eligible, sent) in [(false, 120), (true, 250), (true, 50)] {
+        let mut contacts = Contacts::default();
+        let mut reaction = Reactions::default();
+        let mut out = vec![];
+        let hit = Impact::hit(2, ImpactKind::Melee, 8, 0, [0.; 3]);
+        assert!(contacts.record(start, Some(1), 100, Some(hit), eligible, &mut out));
+        reaction.track(start, &contacts, start);
+        assert!(out.is_empty());
+        assert_eq!(blend_hit(reaction.age(start, start + ms(sent))), 0.);
+        // A released attack closes the contact early.
+        let action = (sent != 50).then_some(1);
+        contacts.finish_frame(start + ms(sent), action, 100, &mut out);
+        reaction.track(start, &contacts, start + ms(sent));
+        assert_eq!(out, [hit]);
+        let end = start + (ms(sent) + REACT_LOCAL).min(WINDOW);
+        reaction.track(start, &contacts, end);
+        assert_eq!(blend_hit(reaction.age(start, end)), 0.);
+        assert_eq!(blend_hit(reaction.age(start, end + ms(40))), 0.5);
+        assert_eq!(blend_hit(reaction.age(start, end + ms(80))), 1.);
+        assert_eq!(reaction.age(end, end + ms(20)), ms(20));
+    }
 }

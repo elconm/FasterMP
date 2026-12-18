@@ -166,7 +166,8 @@ export default function Directory() {
       if (Array.isArray(values)) save(values);
     } catch {}
     refresh();
-    const timer = setInterval(refresh, 15000);
+    // Once a minute, and not while the tab is hidden.
+    const timer = setInterval(() => { if (!document.hidden) refresh(); }, 60000);
     function shortcut(e) {
       if (e.key === "/" && document.activeElement !== input.current) {
         e.preventDefault();

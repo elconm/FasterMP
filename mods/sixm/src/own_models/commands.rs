@@ -8,13 +8,14 @@ pub enum Command<'a> {
     Find(&'a str),
     Watch(Seconds),
     Server(bool),
+    Grow(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seconds(pub(super) u16);
 
 pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
-    const USAGE: &str = "models [status | on | off | server on|off | find <model> | watch <1..300>]";
+    const USAGE: &str = "models [status | on | off | server on|off | grow on|off | find <model> | watch <1..300>]";
     if line.len() > 128 || line.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
         return Err(USAGE);
     }
@@ -28,6 +29,8 @@ pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
         (Some("off"), None, None) => Ok(Command::Enable(false)),
         (Some("server"), Some("on"), None) => Ok(Command::Server(true)),
         (Some("server"), Some("off"), None) => Ok(Command::Server(false)),
+        (Some("grow"), Some("on"), None) => Ok(Command::Grow(true)),
+        (Some("grow"), Some("off"), None) => Ok(Command::Grow(false)),
         // Catalogue key only. Never derive a filesystem name from it.
         (Some("find"), Some(name), None)
             if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
@@ -121,6 +124,8 @@ mod tests {
         assert_eq!(parse("models status"), Ok(Command::Status));
         assert_eq!(parse("models on"), Ok(Command::Enable(true)));
         assert_eq!(parse("models off"), Ok(Command::Enable(false)));
+        assert_eq!(parse("models grow off"), Ok(Command::Grow(false)));
+        assert_eq!(parse("models grow on"), Ok(Command::Grow(true)));
         assert_eq!(parse("models find test_1"), Ok(Command::Find("test_1")));
         assert_eq!(parse("models watch 300"), Ok(Command::Watch(Seconds(300))));
         assert_eq!(parse("models find x"), Ok(Command::Find("x")));

@@ -121,6 +121,20 @@ a preference to stop voice altogether; `voice on` restores it.
   compatible clients. F9 `outfit` inspects yours; `outfit 12` inspects
   player 12's data. Neither changes your clothes.
 
+### Kissing and holding hands
+
+In Free Roam, face a nearby player on level ground and choose **Interact**.
+Use the mouse wheel, **Tab** or the D-pad to highlight **Kiss** or **Hold hands**.
+Press **Enter** or **A** to send the request. The other player can face you,
+choose **Respond** and select the reply. Requests expire after 15 seconds.
+
+Stand still while you line up. With both players and the server updated,
+the gesture starts once both players are ready. The kiss ends on its own.
+For **Hold hands and follow**, the person who sent the request leads. The other
+player walks alongside automatically and can steer manually. Either player can
+press **Backspace** or **B** to stop. Moving too far apart also ends the gesture.
+Both clients and the server need support for these interactions.
+
 ### Barber shops and salons
 
 In Free Roam, follow the game's prompts to sit down and choose a cut.
@@ -158,6 +172,7 @@ and press the D-pad direction. A dash means no default.
 | `roster` | Player list | Backtick | RB + Down |
 | `talk` | Hold to talk | N | — |
 | `radio` | Hold to talk on a radio channel (where a server has them) | — | — |
+| `radio2` | Hold to talk on a second radio channel (where a server gives you two radios) | — | — |
 | `up` | Move up | Up | D-pad Up |
 | `down` | Move down | Down | D-pad Down |
 | `left` | Move left | Left | D-pad Left |

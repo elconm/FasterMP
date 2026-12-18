@@ -11,6 +11,10 @@ pub const T_PAD: u8 = 10;
 pub const T_HIT: u8 = 11;
 /// PS5 -> bridge (M15b): u8 flags (1 = typed and sent, 2 = cancelled), u8 len, UTF-8 text from the PS5 keyboard.
 pub const T_TEXT: u8 = 12;
+/// PS5 -> bridge (Leonida Duo M15b5): u8 0, u16 320, 320 x i16: 20 ms of the PS5's mic, 16 kHz mono.
+pub const T_MIC: u8 = 13;
+/// Bridge -> PS5: u8 flags (1: push-to-talk held), u16 n, n x i16 at 16 kHz mono to play (n 0: flags only).
+pub const T_SPEAK: u8 = 14;
 
 pub const CMD_SKIN: u8 = 1;
 pub const CMD_TELEPORT: u8 = 2;

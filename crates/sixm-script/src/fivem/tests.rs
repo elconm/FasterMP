@@ -828,3 +828,24 @@ fn random_numbers_stay_in_their_range() {
         );
     }
 }
+
+#[test]
+fn a_player_id_that_is_nobody_finds_nobody() {
+    // FiveM scripts pass -1, 0 or nil for "nobody". The host's `player` takes
+    // only whole numbers from 0, so those must not reach it and raise.
+    let (server, _) = vm(true, &Info::default());
+    server.load_fivem("s.lua", "").unwrap();
+    let found = server.eval(
+        r#"local at = GetEntityCoords(0)
+        return {GetPlayerName(-1) == nil, GetPlayerPed(-1), GetPlayerPed(1.5), DoesEntityExist(0),
+            at.x == 0 and at.y == 0 and at.z == 0, GetPlayerName("x") == nil, GetPlayerName(3)}"#,
+    );
+    assert_eq!(found.unwrap(), json!([true, 0, 0, false, true, true, "p"]));
+    let (client, _) = vm(false, &Info::default());
+    client.load_fivem("c.lua", "").unwrap();
+    let found = client.eval(
+        r#"return {GetPlayerFromServerId(-1), GetPlayerFromServerId("x"), NetworkIsPlayerActive(-1),
+            GetPlayerName(-1), GetPlayerFromServerId(7)}"#,
+    );
+    assert_eq!(found.unwrap(), json!([-1, -1, false, "**Invalid**", 7]));
+}

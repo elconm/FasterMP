@@ -11,6 +11,7 @@
 //! Ideas and numbers from SixMP's research notes (sixmp.online, "other models'
 //! moves", CC BY 4.0, title 1.0.2.1); no code from there. The writer below was
 //! checked in our own database.
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use larp_mod_api::script::ped;
@@ -83,16 +84,33 @@ pub(crate) fn brawl(m: &Mod, g: Guid) -> Option<i32> {
     of(m, g).map(|moves| moves.brawl as i32)
 }
 
-/// The player's own ped. `_SET_PED_PERSONALITY` refuses players, so the
-/// personality goes through the writer it calls; the brawling style is
-/// `skin`'s ([`brawl`]).
+/// Leave the player's native-guarded brawl and interaction behaviour alone
+/// when an owner opts out of the build-pinned personality writer.
+static PLAYER_PERSONALITY_OFF: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("SIXM_NO_PLAYER_PERSONALITY").as_deref() == Ok("1")
+});
+
+fn player_personalities(
+    moves: Moves,
+    internal_off: bool,
+    write: impl FnOnce(u32) -> bool,
+    interaction: impl FnOnce(u32) -> bool,
+) -> bool {
+    let personality = internal_off || write(moves.personality);
+    let interaction = moves.interaction.is_none_or(interaction);
+    personality && interaction
+}
+
+/// The player's own ped. Finding from SixMP's research (Kane & Kai, CC BY
+/// 4.0): other-models-moves.md. The player-only personality path uses the
+/// byte- and slot-checked internal writer; brawl is handled by `skin`.
 pub(crate) fn apply_player(m: &Mod, g: Guid) -> bool {
     let Some(moves) = of(m, g) else { return false };
-    let personality = crate::outfit::set_player_personality(g, moves.personality).is_some();
-    if let Some(i) = moves.interaction {
-        ped::set_ped_interaction_personality(m, g, i as i32);
-    }
-    personality
+    player_personalities(
+        moves, *PLAYER_PERSONALITY_OFF,
+        |p| crate::outfit::set_player_personality(g, p).is_some(),
+        |i| ped::set_ped_interaction_personality(m, g, i as i32).is_some(),
+    )
 }
 
 /// Another player's copy: an ordinary ped here, so the natives take it.
@@ -108,6 +126,26 @@ pub(crate) fn apply_copy(m: &Mod, g: Guid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_writer_opt_out_keeps_interaction_and_normal_errors() {
+        assert!(player_personalities(
+            LUCIA, true,
+            |_| panic!("must not enter the internal writer"),
+            |i| Some(i) == LUCIA.interaction,
+        ));
+        assert!(!player_personalities(LUCIA, true, |_| panic!("writer called"), |_| false));
+        assert!(!player_personalities(LUCIA, false, |p| {
+            assert_eq!(p, LUCIA.personality);
+            false
+        }, |_| true));
+        assert!(player_personalities(
+            JASON, false,
+            |p| p == JASON.personality,
+            |_| panic!("no interaction override for this model"),
+        ));
+    }
+
     #[test]
     fn a_copy_is_tried_again_until_its_moves_go_on() {
         let (a, b) = (Guid { low: 1, high: 1 }, Guid { low: 2, high: 1 });

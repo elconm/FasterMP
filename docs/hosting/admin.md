@@ -296,7 +296,8 @@ is, and without the five-second wait.
 
 An admin types `/god` in chat to switch god mode on or off for their own
 character, or `/god on` and `/god off`. While it is on, their character can't
-be hurt, by the world or by other players. Chat says whether it is on once
+be hurt, by the world or by other players. Switching it on also heals them to
+full health, once (not if they are dead: that needs a revive). Chat says whether it is on once
 their game confirms it. Only admins can use it: the server checks, not the
 game. Admins also bypass server-side god mode anticheat. It goes off when the admin leaves, when they are no longer an admin
 (within a second of `admin remove`) and when the `god` resource stops. Stop

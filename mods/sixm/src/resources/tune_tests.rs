@@ -28,6 +28,13 @@ struct Game {
     no_native: bool,
     /// Each tune call the game was given: the native, the car and the number.
     calls: Vec<(u64, [u64; 2], f32)>,
+    /// The car's velocity, heading (radians) and whether it is in the air.
+    vel: (f32, f32, f32),
+    heading: f32,
+    in_air: bool,
+    /// Each time the velocity was read, and each velocity the game was given.
+    vel_reads: u32,
+    vel_writes: Vec<(f32, f32, f32)>,
 }
 impl Default for Game {
     fn default() -> Self {
@@ -37,6 +44,11 @@ impl Default for Game {
             dead: false,
             no_native: false,
             calls: vec![],
+            vel: (0.0, 0.0, 0.0),
+            heading: 0.0,
+            in_air: false,
+            vel_reads: 0,
+            vel_writes: vec![],
         }
     }
 }
@@ -67,6 +79,22 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             n::DOES_ENTITY_EXIST => out[0] = 1,
             n::IS_ENTITY_DEAD => out[0] = g.dead.into(),
             n::IS_ENTITY_A_MISSION_ENTITY => {}
+            n::GET_ENTITY_VELOCITY => {
+                g.vel_reads += 1;
+                out[0] = u64::from(g.vel.0.to_bits()) | (u64::from(g.vel.1.to_bits()) << 32);
+                out[1] = u64::from(g.vel.2.to_bits());
+            }
+            n::GET_ENTITY_HEADING => out[0] = u64::from(g.heading.to_bits()),
+            n::IS_ENTITY_IN_AIR => out[0] = g.in_air.into(),
+            n::SET_ENTITY_VELOCITY => {
+                let v = (
+                    f32::from_bits(args[2] as u32),
+                    f32::from_bits((args[2] >> 32) as u32),
+                    f32::from_bits(args[3] as u32),
+                );
+                g.vel_writes.push(v);
+                g.vel = v;
+            }
             POWER | TOP if !g.no_native => {
                 g.calls
                     .push((hash, [args[0], args[1]], f32::from_bits(args[2] as u32)));
@@ -154,7 +182,7 @@ impl Rig {
         crate::story::read_again();
         crate::car_tune::forget();
         // A road car unless a test says otherwise: this host has no class to read.
-        crate::car_tune::fake_class(Some(crate::carinput::VehicleClass::Road));
+        crate::car_tune::fake_game(Some(crate::carinput::VehicleClass::Road), Some(false));
         GAME.with_borrow_mut(|g| {
             *g = Game::default();
             game(g);
@@ -163,10 +191,10 @@ impl Rig {
         let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
         let shared = Rc::new(RefCell::new(Shared::default()));
         car_functions(&vm, &shared, &m).unwrap();
-        shared.borrow_mut().view = Some(View {
+        shared.borrow_mut().view = Some(std::sync::Arc::new(View {
             id: Some(1),
             ..View::default()
-        });
+        }));
         Rig {
             vm,
             shared,
@@ -183,7 +211,11 @@ impl Rig {
     /// One tick of the game, `ms` after the start; the calls it made.
     fn tick(&self, ms: u64) -> Vec<(u64, f32)> {
         let view = self.shared.borrow().view.clone();
-        crate::car_tune::tick(&self.m, view.as_ref(), self.t0 + Duration::from_millis(ms));
+        crate::car_tune::tick(
+            &self.m,
+            view.as_deref(),
+            self.t0 + Duration::from_millis(ms),
+        );
         GAME.with_borrow_mut(|g| {
             std::mem::take(&mut g.calls)
                 .into_iter()
@@ -334,6 +366,7 @@ fn another_resource_keeps_its_tune_when_one_stops() {
         crate::car_tune::Tune {
             power: None,
             top: Some(20.0),
+            grip: None,
         },
     );
     assert_eq!(rig.tick(0), vec![(POWER, 1.0), (TOP, 20.0)]);
@@ -360,16 +393,16 @@ fn only_the_driver_of_a_living_car_in_a_server_is_tuned() {
     GAME.with_borrow_mut(|g| g.in_car = true);
     rig.shared.borrow_mut().view = None;
     assert!(rig.tick(64).is_empty());
-    rig.shared.borrow_mut().view = Some(View {
+    rig.shared.borrow_mut().view = Some(std::sync::Arc::new(View {
         id: None,
         ..View::default()
-    });
+    }));
     assert!(rig.tick(80).is_empty());
     // And once we do drive it, it goes on.
-    rig.shared.borrow_mut().view = Some(View {
+    rig.shared.borrow_mut().view = Some(std::sync::Arc::new(View {
         id: Some(1),
         ..View::default()
-    });
+    }));
     assert_eq!(rig.tick(96), vec![(POWER, 1.0), (TOP, 10.0)]);
     // The car is taken from us mid-drive: what was given is put back.
     GAME.with_borrow_mut(|g| g.driver = OTHER);
@@ -452,11 +485,11 @@ fn given() -> Vec<(u64, f32)> {
     })
 }
 
-fn in_server() -> Option<View> {
-    Some(View {
+fn in_server() -> Option<std::sync::Arc<View>> {
+    Some(std::sync::Arc::new(View {
         id: Some(1),
         ..View::default()
-    })
+    }))
 }
 
 #[test]
@@ -467,6 +500,7 @@ fn the_resource_tick_puts_the_tune_on_and_takes_it_off() {
         crate::car_tune::Tune {
             power: Some(2.0),
             top: Some(10.0),
+            grip: None,
         },
     );
     // Through the tick every resource runs on, not `car_tune::tick` itself:
@@ -521,7 +555,7 @@ fn a_car_another_player_drives_is_not_tuned() {
     // this same shared car.
     {
         let mut s = rig.shared.borrow_mut();
-        let view = s.view.as_mut().unwrap();
+        let view = std::sync::Arc::make_mut(s.view.as_mut().unwrap());
         view.players.insert(
             2,
             PlayerInfo {
@@ -550,9 +584,283 @@ fn a_car_another_player_drives_is_not_tuned() {
         .borrow_mut()
         .view
         .as_mut()
+        .map(std::sync::Arc::make_mut)
         .unwrap()
         .states
         .clear();
     assert_eq!(rig.tick(16), vec![(POWER, 1.0), (TOP, 10.0)]);
     crate::objects::unbind_for_test(9030);
+}
+
+// ---- grip: the slide trim (not tyre grip) ----
+
+/// What the tyres do to a car heading north (side axis +x) in one 16 ms frame
+/// in a 1 g turn: a sideways change of 0.157 m/s.
+const TURN: f32 = 0.157;
+
+/// One frame at `ms`: the game hands back the car at 16.5 m/s with its
+/// sideways speed grown by `TURN` on top of whatever was last written (so a
+/// correction stays in, as it does in the game). Gives the velocities SixM wrote.
+fn frame(rig: &Rig, ms: u64) -> Vec<(f32, f32, f32)> {
+    GAME.with_borrow_mut(|g| {
+        g.vel = (g.vel.0 + TURN, 16.5, 0.0);
+        g.vel_writes.clear();
+    });
+    rig.tick(ms);
+    GAME.with_borrow(|g| g.vel_writes.clone())
+}
+
+#[test]
+fn grip_is_set_read_back_and_clamped_to_point_four_to_one_and_a_half() {
+    let rig = Rig::new("garage", |_| {});
+    rig.run("assert(car.tune({grip = 1.25}) == true)");
+    rig.run("local t = car.tuned(); assert(t.grip == 1.25 and t.power == nil and t.top == nil)");
+    rig.run("car.tune({grip = 9}); assert(car.tuned().grip == 1.5)");
+    rig.run("car.tune({grip = 0.01}); assert(math.abs(car.tuned().grip - 0.4) < 1e-6)");
+    rig.run("car.tune({power = 2}); assert(car.tuned().grip == nil)");
+    for bad in [
+        "car.tune({grip = '1.2'})",
+        "car.tune({grip = 0/0})",
+        "car.tune({grip = {}})",
+    ] {
+        assert!(rig.vm.load("bad", bad).is_err(), "{bad}");
+    }
+    rig.run("car.tune(nil); assert(car.tuned() == nil)");
+}
+
+#[test]
+fn a_grip_of_one_reads_nothing_and_writes_nothing() {
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.0})");
+    for i in 0..10 {
+        assert!(frame(&rig, i * 16).is_empty());
+    }
+    assert_eq!(
+        GAME.with_borrow(|g| g.vel_reads),
+        0,
+        "the car's velocity is never read"
+    );
+    // Nothing is called for power or top either: only grip was asked for.
+    assert!(GAME.with_borrow(|g| g.calls.is_empty()));
+}
+
+#[test]
+fn more_grip_adds_to_the_sideways_change_and_less_grip_takes_from_it() {
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    // The first frame only takes a reading.
+    assert!(frame(&rig, 0).is_empty());
+    let w = frame(&rig, 16);
+    assert_eq!(w.len(), 1, "one write a frame");
+    // (1.5 - 1) x the 0.157 the tyres changed it, on top of what it was.
+    let side = w[0].0 - 2.0 * TURN;
+    assert!((side - 0.5 * TURN).abs() < 1e-4, "{w:?}");
+    assert_eq!(
+        (w[0].1, w[0].2),
+        (16.5, 0.0),
+        "along and up are not touched"
+    );
+
+    drop(rig);
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 0.4})");
+    assert!(frame(&rig, 0).is_empty());
+    let w = frame(&rig, 16);
+    assert!((w[0].0 - 2.0 * TURN + 0.6 * TURN).abs() < 1e-4, "{w:?}");
+}
+
+#[test]
+fn out_of_a_road_car_only_the_grip_is_dropped_and_the_rest_is_set_with_a_reason() {
+    use crate::car_tune::{BOTH_ROAD_ONLY, ROAD_ONLY};
+    use crate::carinput::VehicleClass::*;
+    let rig = Rig::new("garage", |_| {});
+    let mut ms = 0;
+    for (class, why, powered) in [
+        (Bike, ROAD_ONLY, true),
+        (Boat, BOTH_ROAD_ONLY, false),
+        (Heli, BOTH_ROAD_ONLY, false),
+        (Plane, BOTH_ROAD_ONLY, false),
+        (Other, BOTH_ROAD_ONLY, false),
+    ] {
+        crate::car_tune::fake_game(Some(class), Some(false));
+        rig.run(&format!(
+            "local ok, why = car.tune({{grip = 1.5, power = 2}})
+             assert(ok == true and why == {why:?}, tostring(why))
+             local t = car.tuned()
+             assert(t.power == 2 and t.grip == nil)"
+        ));
+        // The power goes on a bike, and on nothing else.
+        let calls = rig.tick(ms);
+        assert_eq!(calls.contains(&(POWER, 1.0)), powered, "{class:?}: {calls:?}");
+        ms += 16;
+        // And a grip is not trimmed even if it got in some other way.
+        crate::car_tune::set(
+            "other",
+            crate::car_tune::Tune {
+                power: None,
+                top: None,
+                grip: Some(1.5),
+            },
+        );
+        for _ in 0..4 {
+            assert!(frame(&rig, ms).is_empty(), "{class:?}");
+            ms += 16;
+        }
+        crate::car_tune::release("other");
+        // A grip of 1.0 changes nothing, so it is kept on any vehicle.
+        rig.run(
+            "local ok, why = car.tune({grip = 1.0})
+             assert(ok == true and why == nil)
+             assert(car.tuned().grip == 1.0)",
+        );
+    }
+    // A road car, or no car at all, takes it whole.
+    crate::car_tune::fake_game(Some(Road), Some(false));
+    rig.run("local ok, why = car.tune({grip = 1.5, power = 2}); assert(ok == true and why == nil)");
+    GAME.with_borrow_mut(|g| g.in_car = false);
+    crate::car_tune::fake_game(Some(Boat), Some(false));
+    rig.run(
+        "local ok, why = car.tune({grip = 1.5, power = 2}); assert(ok == true and why == nil)
+         assert(car.tuned().grip == 1.5)",
+    );
+}
+
+#[test]
+fn a_dropped_grip_is_one_field_of_the_call_that_replaces_the_last_tune() {
+    use crate::carinput::VehicleClass::*;
+    let rig = Rig::new("garage", |_| {});
+    rig.run("assert(car.tune({grip = 1.5}) == true)");
+    crate::car_tune::fake_game(Some(Bike), Some(false));
+    // Each call replaces this resource's last tune; on the bike its grip is
+    // dropped, so nothing is left of it.
+    rig.run(
+        "local ok, why = car.tune({grip = 0.4})
+         assert(ok == true and why == 'grip: road cars only')
+         assert(car.tuned() == nil)",
+    );
+    rig.run(
+        "local ok, why = car.tune({power = 2, top = 10, grip = 0.4})
+         assert(ok == true and why == 'grip: road cars only')
+         local t = car.tuned()
+         assert(t.power == 2 and t.top == 10 and t.grip == nil)",
+    );
+    assert_eq!(rig.tick(0), vec![(POWER, 1.0), (TOP, 10.0)]);
+}
+
+#[test]
+fn a_class_read_as_gone_while_getting_in_is_read_again_and_trimmed() {
+    use crate::carinput::VehicleClass::*;
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    // Read as gone (`Other`) on the first frames: no trim.
+    crate::car_tune::fake_game(Some(Other), Some(false));
+    for ms in (0..=960).step_by(16) {
+        assert!(frame(&rig, ms).is_empty(), "{ms}");
+    }
+    // The game says road car now; read again within a second, then trimmed.
+    crate::car_tune::fake_class(Some(Road));
+    let mut wrote = false;
+    for ms in (976..=2000).step_by(16) {
+        wrote |= !frame(&rig, ms).is_empty();
+    }
+    assert!(wrote, "trimmed once the class was read again");
+}
+
+#[test]
+fn only_the_car_we_drive_and_run_is_trimmed_and_leaving_it_forgets_the_reading() {
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    frame(&rig, 0);
+    assert_eq!(frame(&rig, 16).len(), 1);
+    // Someone else drives it: no write, and when we drive again the first frame
+    // only takes a reading.
+    GAME.with_borrow_mut(|g| g.driver = OTHER);
+    assert!(frame(&rig, 32).is_empty());
+    GAME.with_borrow_mut(|g| g.driver = ME);
+    assert!(frame(&rig, 48).is_empty(), "a reading first");
+    assert_eq!(frame(&rig, 64).len(), 1);
+    // The tune cleared (or the resource stopped): the trim stops, nothing is put back.
+    crate::car_tune::release("garage");
+    assert!(frame(&rig, 80).is_empty());
+    assert!(
+        GAME.with_borrow(|g| g.calls.is_empty()),
+        "nothing was ever called on the car"
+    );
+}
+
+#[test]
+fn in_the_air_nothing_is_done_and_the_landing_is_only_read() {
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    frame(&rig, 0);
+    GAME.with_borrow_mut(|g| g.in_air = true);
+    for i in 1..5 {
+        assert!(frame(&rig, i * 16).is_empty());
+    }
+    GAME.with_borrow_mut(|g| g.in_air = false);
+    assert!(
+        frame(&rig, 100).is_empty(),
+        "the landing frame is only read"
+    );
+    assert_eq!(frame(&rig, 116).len(), 1);
+}
+
+#[test]
+fn the_handbrake_makes_a_grip_above_one_count_as_one_and_not_below() {
+    use crate::carinput::VehicleClass::Road;
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    frame(&rig, 0);
+    crate::car_tune::fake_game(Some(Road), Some(true));
+    assert!(frame(&rig, 16).is_empty(), "held: grip 1");
+    crate::car_tune::fake_game(Some(Road), Some(false));
+    for ms in (32..=496).step_by(16) {
+        assert!(
+            frame(&rig, ms).is_empty(),
+            "within the half second after: {ms}"
+        );
+    }
+    assert_eq!(frame(&rig, 528).len(), 1, "then it is back");
+    // A loose car stays loose with the handbrake on.
+    rig.run("car.tune({grip = 0.4})");
+    crate::car_tune::fake_game(Some(Road), Some(true));
+    assert_eq!(frame(&rig, 544).len(), 1);
+}
+
+#[test]
+fn a_hit_is_skipped_and_below_walking_pace_nothing_is_nudged() {
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    frame(&rig, 0);
+    // A jolt of 2 m/s in one frame is a wall, not the tyres.
+    GAME.with_borrow_mut(|g| g.vel.0 += 2.0);
+    assert!(frame(&rig, 16).is_empty());
+    assert!(frame(&rig, 32).is_empty(), "and the reading starts again");
+    assert_eq!(frame(&rig, 48).len(), 1);
+    // Below 3 m/s: nothing.
+    drop(rig);
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    for i in 0..5 {
+        GAME.with_borrow_mut(|g| g.vel = (g.vel.0 + 0.1, 2.0, 0.0));
+        rig.tick(i * 16);
+    }
+    assert!(GAME.with_borrow(|g| g.vel_writes.is_empty()));
+}
+
+#[test]
+fn when_sixm_moves_the_car_itself_the_reading_is_dropped() {
+    let rig = Rig::new("garage", |_| {});
+    rig.run("car.tune({grip = 1.5})");
+    frame(&rig, 0);
+    assert_eq!(frame(&rig, 16).len(), 1);
+    // A teleport or a race reset sets the car's velocity.
+    let car = larp_mod_api::Guid {
+        low: CAR[0],
+        high: CAR[1],
+    };
+    crate::world::set_velocity(&rig.m, car, larp_mod_api::Vector3::default());
+    GAME.with_borrow_mut(|g| g.vel_writes.clear());
+    assert!(frame(&rig, 32).is_empty(), "the frame after only reads");
+    assert_eq!(frame(&rig, 48).len(), 1);
 }

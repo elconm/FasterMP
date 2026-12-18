@@ -149,10 +149,10 @@ fn script(game: impl FnOnce(&mut Game)) -> (Vm, Rc<RefCell<Shared>>, Mod) {
 }
 
 fn connected(shared: &Rc<RefCell<Shared>>) {
-    shared.borrow_mut().view = Some(View {
+    shared.borrow_mut().view = Some(std::sync::Arc::new(View {
         id: Some(1),
         ..View::default()
-    });
+    }));
 }
 
 /// What a call answers: `true`, or `false` and the reason.
@@ -204,6 +204,7 @@ fn share(shared: &Rc<RefCell<Shared>>, net: &NetObject) {
         .borrow_mut()
         .view
         .as_mut()
+        .map(std::sync::Arc::make_mut)
         .unwrap()
         .objects
         .insert(net.id, net.clone());
@@ -267,7 +268,7 @@ fn a_door_asked_again_at_once_is_asked_of_the_game_once() {
     let ask = |ms: u64| {
         crate::car_doors::set(
             &m,
-            view.as_ref(),
+            view.as_deref(),
             None,
             5,
             true,
@@ -289,7 +290,7 @@ fn a_door_asked_again_at_once_is_asked_of_the_game_once() {
     assert_eq!(
         crate::car_doors::set(
             &m,
-            view.as_ref(),
+            view.as_deref(),
             None,
             5,
             false,

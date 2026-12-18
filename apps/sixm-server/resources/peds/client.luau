@@ -212,6 +212,8 @@ local function roster()
 end
 
 local serial, waiting, deadline = 0, nil, 0
+-- The newest ticket answered: an answer is kept even once its menu closed.
+local heard = 0
 local large = false
 -- The page directory is a snapshot. Selection sends only a stable row id
 -- back to the VM that published it, never a command from a label.
@@ -302,13 +304,19 @@ function rebuild()
 end
 
 net.on("peds:pages", function(ticket, allow)
-    if not open or not waiting or waiting ~= ticket or type(allow) ~= "table" then return end
-    waiting = nil
-    if now() >= deadline then return end
+    local n = tonumber(ticket)
+    if not n or n > serial or n <= heard or type(allow) ~= "table" then return end
+    heard = n
+    -- Kept for the next opening too: the server answers at most every half
+    -- second, so F3 pressed fast opened menus that never heard which pages
+    -- this player has (and showed only everyone's).
     for _, key in {"looks", "players", "cars", "settings", "controls", "scale"} do
         allowed[key] = allow[key] == true
     end
     admin = allow.admin == true
+    if not open or waiting ~= ticket then return end
+    waiting = nil
+    if now() >= deadline then return end
     rebuild()
     if #stack == 1 then
         draw()
@@ -399,7 +407,8 @@ function show(on: boolean)
     end
     if on then
         stack = {{title=ROOT, items={}, at=1, id=fresh()}}
-        admin, allowed, added = false, {}, nil
+        -- The pages last heard of until the server answers again.
+        added = nil
         rowIds, rowCount = {}, 0
         rebuild()
         serial = serial % 999999999 + 1

@@ -1,5 +1,5 @@
 //! Read-only host diagnostics. No startup helpers, name resolution or resource VM.
-use super::{Args, World, config, reach, set_time, weather_hash};
+use super::{Args, World, config, reach, set_time, split_public, weather_hash};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -223,8 +223,8 @@ pub fn before(mut args: Args, given: &clap::ArgMatches) {
     if args.weather.as_deref().is_some_and(|w| weather_hash(w).is_err()) {
         println!("broken: check weather; try cycle");
     }
-    if args.public.as_deref().and_then(|p| p.rsplit_once(':')).is_some_and(|(h, p)| !h.contains(':') && p.parse::<u16>().is_err()) {
-        println!("broken: check the public port number");
+    if args.public.as_deref().is_some_and(|p| split_public(p).is_err()) {
+        println!("broken: check the public address and port");
     }
     println!("{}", port(&args.bind, |a| std::net::UdpSocket::bind(a).map(drop)));
     if args.who == Some(reach::Who::Home) || args.who.is_none() {

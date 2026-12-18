@@ -532,7 +532,7 @@ const MOVE_BLEND: f32 = 4.;
 const STICK_MOVES: f32 = 0.35;
 
 /// Whether the player asks to walk: W, A, S or D, or the left stick.
-fn moving_input(m: &Mod) -> bool {
+pub(crate) fn moving_input(m: &Mod) -> bool {
     const WASD: [u32; 4] = [0x57, 0x41, 0x53, 0x44];
     WASD.iter().any(|&k| m.key_down(k))
         || crate::pad_source::sample(m).is_some_and(|p| p.left_x.hypot(p.left_y) > STICK_MOVES)

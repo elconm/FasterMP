@@ -103,6 +103,12 @@ post({type:'sixm-roster-start',id:9,total:2});part(9,1,[{...fake[0],level:12},{.
 const badges=[...by('members').querySelectorAll('.level')];
 assert(!badges[0].hidden&&badges[0].textContent==='Lv 12'&&badges[0].title==='Level 12','The level badge');
 assert(badges[1].hidden,'A number that is no level shows no badge');
+// The key under Esc, named only once its character came (too late, or none
+// on this layout): still Backtick.
+post({type:'sixm-roster-start',id:10,total:1,closeKey:String.fromCharCode(96)});part(10,1,fake.slice(0,1));post({type:'sixm-roster-commit',id:10});
+dispatchEvent(new KeyboardEvent('keydown',{key:'Unidentified',code:'Backquote'}));
+await Promise.resolve();
+assert(sent.length===5&&sent[4][0].endsWith('/roster-close'),'Backtick closes the roster by its place');
 `,'roster');
 // A server keeps a host's edited files one by one: the new script with a
 // page from before #server and #close-key, and a script that wires #close

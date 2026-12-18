@@ -81,7 +81,7 @@ fn manual(n: &larp_net::NetObject) -> bool {
     n.kind == larp_net::ObjectKind::Vehicle && n.tag == 0
 }
 
-fn tick_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>, only: Option<u32>)
+fn tick_vehicles(objects: &larp_net::sharded::ShardedMap<larp_net::NetObject>, only: Option<u32>)
     -> impl Iterator<Item = (&u32, &larp_net::NetObject)>
 {
     // While travelling only one key is eligible. Keep both passes for normal ticks.
@@ -90,7 +90,7 @@ fn tick_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>, only: Option<u32>
     one.into_iter().chain(only.is_none().then(|| ordered_vehicles(objects)).into_iter().flatten())
 }
 
-fn ordered_vehicles(objects: &BTreeMap<u32, larp_net::NetObject>) -> impl Iterator<Item = (&u32, &larp_net::NetObject)> {
+fn ordered_vehicles(objects: &larp_net::sharded::ShardedMap<larp_net::NetObject>) -> impl Iterator<Item = (&u32, &larp_net::NetObject)> {
     // Parked cars and owner-driven replicas can share the same native
     // creation throttle. Give explicit spawn requests first use of it.
     objects.iter().filter(|(_, n)| manual(n)).chain(objects.iter().filter(|(_, n)| {
@@ -1537,13 +1537,13 @@ mod spawn_tests {
     fn manual_vehicles_run_before_parked_traffic() {
         let entry = |id, kind, tag| NetObject { auto_place: false, id, kind, tag, owner: 1, model: 123,
             pos: [0.0; 3], heading: 0.0, parked_source:None,street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
-        let objects = BTreeMap::from([
+        let objects: larp_net::sharded::ShardedMap<_> = [
             (1, entry(1, ObjectKind::Vehicle, PARKED_TAG | 1)),
             (2, entry(2, ObjectKind::Ped, 0)),
             (3, entry(3, ObjectKind::Vehicle, 0)),
             (4, entry(4, ObjectKind::Vehicle, 0)),
             (5, entry(5, ObjectKind::Vehicle, PARKED_TAG | 2)),
-        ]);
+        ].into_iter().collect();
         for only in [None, Some(1), Some(2), Some(4), Some(999)] {
             let expected: Vec<_> = ordered_vehicles(&objects)
                 .filter(|(id, _)| only.is_none_or(|k| k == **id)).map(|(id, _)| *id).collect();

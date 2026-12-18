@@ -74,15 +74,10 @@ pub(super) fn allowed(npc: bool, id: u32, at: Instant) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(npc, id))
-        .and_then(|l| l.cut)
-        .is_none_or(|cut| at >= cut)
+        .is_none_or(|l| l.cut.is_none_or(|cut| at >= cut) && l.faded.is_none_or(|old| at > old))
 }
 pub(super) fn usable(id: u32, at: Instant) -> bool {
-    LANES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(false, id))
-        .is_none_or(|l| l.cut.is_none_or(|cut| at >= cut) && l.faded.is_none_or(|old| at > old))
+    allowed(false, id, at)
 }
 #[test]
 fn stale_pose_cannot_own_a_swing() {
@@ -95,6 +90,10 @@ fn stale_pose_cannot_own_a_swing() {
         .or_default()
         .faded = Some(at);
     assert!(!usable(id, at));
+    // The fallback path can redisplay the cached frame at full weight.
+    // It must honor the same fade as the swing and pose owner checks.
+    assert!(!allowed(false, id, at));
+    assert!(allowed(false, id, at + Duration::from_millis(1)));
     assert!(usable(id, at + Duration::from_millis(1)));
     reset(false, id);
 }
@@ -119,7 +118,9 @@ fn a_panic_elsewhere_does_not_take_the_poses_away() {
         .faded = Some(at);
     assert!(!usable(77, at));
     assert!(usable(77, at + Duration::from_millis(1)));
-    assert!(allowed(false, 77, at));
+    // Recover both the fade boundary and the first usable frame after it.
+    assert!(!allowed(false, 77, at));
+    assert!(allowed(false, 77, at + Duration::from_millis(1)));
     assert_eq!(
         flow(false).lines().filter(|l| l.contains("#77:")).count(),
         1

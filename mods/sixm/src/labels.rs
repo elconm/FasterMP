@@ -47,14 +47,14 @@ pub(crate) enum IdRef<'a> {
 }
 
 impl IdRef<'_> {
-    fn is(self, id: &Id) -> bool {
+    pub(crate) fn is(self, id: &Id) -> bool {
         match (self, id) {
             (IdRef::Number(a), Id::Number(b)) => a == *b,
             (IdRef::Text(a), Id::Text(b)) => a == b,
             _ => false,
         }
     }
-    fn own(self) -> Id {
+    pub(crate) fn own(self) -> Id {
         match self {
             IdRef::Number(n) => Id::Number(n),
             IdRef::Text(t) => Id::Text(t.to_owned()),

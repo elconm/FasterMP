@@ -922,6 +922,12 @@ pub mod fire {
     /// `void ADD_EXPLOSION_WITH_USER_VFX(Vector3 p0, int p1, int p2, float p3, int p4, bool p5, float p6)`
     pub const ADD_EXPLOSION_WITH_USER_VFX: u64 = 0xc5985661ac45da60;
     /// `void ADD_EXPLOSION(Vector3 p0, int p1, float p2, bool p3, bool p4, float p5)`
+    ///
+    /// Finding from SixMP's research (Kane & Kai, CC BY 4.0): thrown-weapons.md. Reported tags in build
+    /// 1.0.2.1: 0 grenade, 1 sticky bomb, 2 molotov, 53 flashbang. Not locally verified; there is no
+    /// confirmed damage-free replay mode.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
     pub const ADD_EXPLOSION: u64 = 0x6256dacf8290a709;
     /// `void ADD_OWNED_EXPLOSION(Vector3 p0, Vector3 p1, int p2, float p3, int p4, int p5, float p6)`
     pub const ADD_OWNED_EXPLOSION: u64 = 0x9b2b2fe927b56e85;

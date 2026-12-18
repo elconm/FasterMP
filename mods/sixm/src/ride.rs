@@ -581,11 +581,11 @@ pub(crate) fn forget_session() {
 
 /// Keeps `CVehicleSeatManager::SetExclusiveDriver` synced with whether remote
 /// player `player_id` (currently puppet `ped`) is actively driving a vehicle copy.
-pub(crate) fn sync_driver(m: &Mod, player_id: u32, ped: Guid, driving_veh: Option<Guid>) {
-    sync_driver_in_mode(m, player_id, ped, driving_veh, crate::story::free(m))
+pub(crate) fn sync_driver(m: &Mod, player_id: u32, ped: Guid, driving_veh: Option<Guid>, relation: world::OccupantRelation) {
+    sync_driver_in_mode(m, player_id, ped, driving_veh, crate::story::free(m), relation)
 }
 
-fn sync_driver_in_mode(m: &Mod, player_id: u32, ped: Guid, driving_veh: Option<Guid>, free: bool) {
+fn sync_driver_in_mode(m: &Mod, player_id: u32, ped: Guid, driving_veh: Option<Guid>, free: bool, relation: world::OccupantRelation) {
     if !free { return; }
     let action = ride_state()
         .exclusive
@@ -593,7 +593,7 @@ fn sync_driver_in_mode(m: &Mod, player_id: u32, ped: Guid, driving_veh: Option<G
     match action {
         ExclAction::None => {}
         ExclAction::Set { veh, ped } => {
-            world::make_liked(m, ped);
+            world::set_occupant(m, ped, relation);
             world::set_exclusive_driver(m, veh, ped);
         }
         ExclAction::Clear(old) => {
@@ -605,7 +605,7 @@ fn sync_driver_in_mode(m: &Mod, player_id: u32, ped: Guid, driving_veh: Option<G
             if world::exists(m, old) {
                 world::clear_exclusive_drivers(m, old);
             }
-            world::make_liked(m, ped);
+            world::set_occupant(m, ped, relation);
             world::set_exclusive_driver(m, new, ped);
         }
     }
@@ -883,6 +883,7 @@ fn warp_passenger(m: &Mod, me: Guid, car: Guid, seat: i32, driver: Option<Guid>)
         && drv != me
     {
         world::make_liked(m, drv);
+        puppets::entry_profile_written(drv);
         if world::set_exclusive_driver(m, car, drv) {
             ride_state().entry_overrides.insert(car, drv);
         }
@@ -1129,6 +1130,7 @@ fn claim_seat(m: &Mod, me: Guid, car: Guid) -> Result<(i32, Option<Guid>), SeatR
     let driver = world::ped_in_seat(m, car, -1).filter(|&d| d != me);
     if let Some(drv) = driver {
         world::make_liked(m, drv);
+        puppets::entry_profile_written(drv);
         if world::set_exclusive_driver(m, car, drv) {
             ride_state().entry_overrides.insert(car, drv);
         }
@@ -2111,14 +2113,32 @@ mod tests {
         let m = Mod::new(&MOCK_API, "friend-test").unwrap();
         MOCK.with_borrow_mut(|h| *h = MockHost { friend: Some([0,1,0,1]), ..MockHost::default() });
         let ped = Guid { low: 7, high: 1 };
-        assert_eq!(world::repair_friend(&m, ped), 0b1011);
-        assert_eq!(world::repair_friend(&m, ped), 0);
+        assert_eq!(world::repair_friend(&m, ped, world::OccupantRelation::Entry), 0b1011);
+        assert_eq!(world::repair_friend(&m, ped, world::OccupantRelation::Entry), 0);
         assert_eq!(calls_of(n::SET_PED_CONFIG_FLAG), 2);
         assert_eq!(calls_of(n::SET_PED_RELATIONSHIP_GROUP_HASH), 1);
     }
 
+    #[test]
+    fn driver_repair_keeps_the_live_shootable_profile() {
+        let _guard = RIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Mod::new(&MOCK_API, "occupant-test").unwrap();
+        let ped = Guid { low: 7, high: 1 };
+        MOCK.with_borrow_mut(|h| *h = MockHost {
+            friend: Some([world::REL_GROUP_FRIEND, 0, 1, 0]), read_193: true, ..MockHost::default()
+        });
+        let shoot = world::OccupantRelation::Shootable;
+        assert_eq!(world::repair_friend(&m, ped, shoot), 0b0101);
+        assert_eq!(world::friend_state(&m, ped), [Some(0xB94F_C338), Some(0), Some(0), Some(0)]);
+        assert_eq!(world::repair_friend(&m, ped, shoot), 0);
+        assert_eq!(world::repair_friend(&m, ped, world::OccupantRelation::Entry), 0b0101);
+        assert_eq!(world::friend_state(&m, ped), [Some(world::REL_GROUP_FRIEND), Some(0), Some(1), Some(0)]);
+        assert_eq!(calls_of(n::SET_VEHICLE_EXCLUSIVE_DRIVER), 0);
+    }
+
     struct MockHost {
         friend: Option<[u32;4]>,
+        read_193: bool,
         passengers: Option<i32>,
         model_seats: Option<i32>,
         occupants: HashMap<i32, Guid>,
@@ -2132,6 +2152,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 friend: None,
+                read_193: false,
                 passengers: Some(15),
                 model_seats: Some(16),
                 occupants: HashMap::new(),
@@ -2228,9 +2249,10 @@ mod tests {
                 n::GET_PED_RELATIONSHIP_GROUP_HASH | n::GET_PED_CONFIG_FLAG
                 | n::SET_PED_RELATIONSHIP_GROUP_HASH | n::SET_PED_CONFIG_FLAG => {
                     let read = matches!(hash, n::GET_PED_RELATIONSHIP_GROUP_HASH | n::GET_PED_CONFIG_FLAG);
+                    let read_193 = h.read_193;
                     let Some(values) = &mut h.friend else { return !read };
                     let flag = matches!(hash, n::GET_PED_CONFIG_FLAG | n::SET_PED_CONFIG_FLAG);
-                    let i = if flag { match slice[2] { 183 => 1, 464 => 3, _ => return false } } else { 0 };
+                    let i = if flag { match slice[2] { 183 => 1, 193 if read_193 => 2, 464 => 3, _ => return false } } else { 0 };
                     if read { unsafe { out.write(u64::from(values[i])); } }
                     else { values[i] = slice[if flag { 3 } else { 2 }] as u32; }
                 }
@@ -2395,7 +2417,7 @@ mod tests {
         let ped = Guid { low: 22, high: 1 };
         forget_session();
         MOCK.with_borrow_mut(|h| *h = MockHost::default());
-        sync_driver_in_mode(&m, 9, ped, Some(car), false);
+        sync_driver_in_mode(&m, 9, ped, Some(car), false, world::OccupantRelation::Shootable);
         assert!(ride_state().exclusive.entries_for(car).is_empty());
         ride_state().entry_overrides.insert(car, ped);
         release_entry_override_in_mode(&m, false);
@@ -2424,7 +2446,7 @@ mod tests {
         reset_in_mode(&m, true);
 
         // Remote driver starts driving `car` with `ped1`.
-        sync_driver_in_mode(&m, pid, ped1, Some(car), true);
+        sync_driver_in_mode(&m, pid, ped1, Some(car), true, world::OccupantRelation::Entry);
         assert!(is_vehicle_protected_in_mode(&m, car, true));
 
         // Puppet ped is replaced mid-drive (e.g. character switch or cull/respawn):
@@ -2434,11 +2456,18 @@ mod tests {
             h.occupants.insert(-1, ped2);
             h.calls.clear();
         });
-        sync_driver_in_mode(&m, pid, ped2, Some(car), true);
+        sync_driver_in_mode(&m, pid, ped2, Some(car), true, world::OccupantRelation::Shootable);
         assert!(is_vehicle_protected_in_mode(&m, car, true));
         MOCK.with_borrow(|h| {
             assert!(h.calls.iter().any(|(hash, args)| {
                 *hash == n::SET_VEHICLE_EXCLUSIVE_DRIVER && args[2] == ped2.low && args[4] == 0
+            }));
+            assert!(h.calls.iter().any(|(hash, args)| {
+                *hash == n::SET_PED_RELATIONSHIP_GROUP_HASH && args[..2] == [ped2.low, ped2.high]
+                    && args[2] == 0xB94F_C338
+            }));
+            assert!(!h.calls.iter().any(|(hash, args)| {
+                *hash == n::SET_PED_RELATIONSHIP_GROUP_HASH && args[2] == u64::from(world::REL_GROUP_FRIEND)
             }));
         });
 
@@ -2447,7 +2476,7 @@ mod tests {
             h.occupants.clear();
             h.calls.clear();
         });
-        sync_driver_in_mode(&m, pid, ped2, None, true);
+        sync_driver_in_mode(&m, pid, ped2, None, true, world::OccupantRelation::Entry);
         assert!(!is_vehicle_protected_in_mode(&m, car, true));
         MOCK.with_borrow(|h| {
             assert!(
@@ -2463,7 +2492,7 @@ mod tests {
             h.missing.clear();
             h.occupants.insert(-1, ped2);
         });
-        sync_driver_in_mode(&m, pid, ped2, Some(car), true);
+        sync_driver_in_mode(&m, pid, ped2, Some(car), true, world::OccupantRelation::Entry);
         assert!(is_vehicle_protected_in_mode(&m, car, true));
         MOCK.with_borrow_mut(|h| {
             h.missing.insert(ped2);

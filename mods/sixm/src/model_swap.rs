@@ -681,6 +681,7 @@ fn step_pending_swap(
     s: &PlayerState,
     in_vehicle: bool,
     player: u32,
+    relation: world::OccupantRelation,
 ) {
     let Some(mut swap) = p.pending_swap.take() else {
         return;
@@ -717,8 +718,7 @@ fn step_pending_swap(
             world::set_heading(m, new_guid, swap_heading);
             world::make_obedient(m, new_guid);
             if let Some((veh, seat)) = preserved_seat {
-                world::make_liked(m, new_guid);
-                p.liked = true;
+                world::set_occupant(m, new_guid, relation);
                 if crate::ride::may_board(world::seat_occupant(m, veh, i32::from(seat))) {
                     world::put_in(m, new_guid, veh, i32::from(seat));
                 }
@@ -854,6 +854,7 @@ pub(super) fn on_keep(
     s: &PlayerState,
     in_vehicle: bool,
     player: u32,
+    relation: world::OccupantRelation,
 ) {
     if p.pending_swap.is_some() {
         step_pending_swap(
@@ -865,6 +866,7 @@ pub(super) fn on_keep(
             s,
             in_vehicle,
             player,
+            relation,
         );
     }
     p.model_swap.evaluate(had, model, None, Instant::now());
@@ -880,11 +882,12 @@ pub(super) fn drive_pending_without_old(
     target: Vector3,
     s: &PlayerState,
     player: u32,
+    relation: world::OccupantRelation,
 ) -> bool {
     if p.pending_swap.is_none() {
         return false;
     }
-    step_pending_swap(m, p, None, model, target, s, false, player);
+    step_pending_swap(m, p, None, model, target, s, false, player, relation);
     true
 }
 
@@ -902,6 +905,7 @@ pub(super) fn step_model_swap(
     s: &PlayerState,
     in_vehicle: bool,
     player: u32,
+    relation: world::OccupantRelation,
 ) {
     // 1. If a replacement CREATE_PED is already in flight, always finish resolving it
     //    (even if the desired model changed) so no script ped is ever leaked.
@@ -915,6 +919,7 @@ pub(super) fn step_model_swap(
             s,
             in_vehicle,
             player,
+            relation,
         );
         return;
     }

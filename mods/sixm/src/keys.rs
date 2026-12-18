@@ -37,10 +37,11 @@ pub enum Action {
     HotMic,
     VoiceMap,
     Radio,
+    Radio2,
 }
 use Action::*;
 
-const N: usize = 21;
+const N: usize = 22;
 const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (
         Menu,
@@ -99,6 +100,7 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (HotMic, "hotmic", "Hot mic on / off", 0, 0),
     (VoiceMap, "voicemap", "Voice range map", vk::F11, 0),
     (Radio, "radio", "Radio (hold to talk)", 0, 0),
+    (Radio2, "radio2", "Radio 2 (hold to talk)", 0, 0),
 ];
 const KEYS: &[(&str, u32)] = &[
     ("Enter", vk::ENTER),
@@ -390,7 +392,7 @@ pub fn takes(id: &str, k: u32) -> bool {
 }
 /// Whether the action `id` is held, so it can have a mouse button.
 fn holds(id: &str) -> bool {
-    matches!(index(id), Some(Talk | Radio))
+    matches!(index(id), Some(Talk | Radio | Radio2))
 }
 /// The mouse buttons held that the action `id` can have: larp reports none.
 pub fn mouse_held(id: &str) -> Option<u32> {
@@ -460,7 +462,7 @@ fn validate_saved(p: &Profile) -> Result<(), String> {
 fn validate_on(p: &Profile, under: Option<u32>) -> Result<(), String> {
     for (i, (action, _, label, _, _)) in ACTIONS.iter().enumerate() {
         let b = p[i];
-        if !(key_ok(b.key) || matches!(action, Talk | Radio) && hold_key(b.key)) || !pad_ok(b.pad) {
+        if !(key_ok(b.key) || matches!(action, Talk | Radio | Radio2) && hold_key(b.key)) || !pad_ok(b.pad) {
             return Err(format!("{label}: unsupported key or controller binding."));
         }
         if matches!(action, Menu | Console)
@@ -650,6 +652,11 @@ pub fn talk_held(m: &Mod, was: bool) -> bool {
 pub fn radio_held(m: &Mod, was: bool) -> bool {
     held(m, Radio, was)
 }
+/// Whether the second Radio key or button is held, as [`radio_held`] says of the first's.
+/// Nothing but the key, mouse button or pad button the player bound to it makes this true.
+pub fn radio2_held(m: &Mod, was: bool) -> bool {
+    held(m, Radio2, was)
+}
 fn held(m: &Mod, action: Action, was: bool) -> bool {
     let b = all(m)[action as usize];
     let k = of(m, action);
@@ -821,7 +828,7 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
 /// Shortcuts added after the first saved bindings, oldest first: a file from
 /// before one has no row for it. It gets its default key, or none if the
 /// player gave that key to another shortcut.
-const ADDED: [Action; 3] = [Talk, VoiceMap, Radio];
+const ADDED: [Action; 4] = [Talk, VoiceMap, Radio, Radio2];
 
 fn parse_saved(mut body: Value) -> Result<Profile, String> {
     if let Some(rows) = body["rows"].as_array_mut()
@@ -1548,7 +1555,7 @@ mod tests {
     #[test]
     fn only_talking_and_the_radio_take_the_hold_keys() {
         for k in HOLD_KEYS {
-            for held in [Talk, Radio] {
+            for held in [Talk, Radio, Radio2] {
                 let mut p = defaults();
                 p[held as usize].key = k.1;
                 assert!(validate(&p).is_ok(), "{}", k.0);
@@ -1558,7 +1565,10 @@ mod tests {
                 assert!(validate(&p).is_err(), "{}", k.0);
             }
             assert!(
-                takes("radio", k.1) && takes("talk", k.1) && !takes("chat", k.1),
+                takes("radio", k.1)
+                    && takes("radio2", k.1)
+                    && takes("talk", k.1)
+                    && !takes("chat", k.1),
                 "{}",
                 k.0
             );
@@ -1602,6 +1612,79 @@ mod tests {
         assert_eq!(
             (p[Radio as usize].key, p[Talk as usize].key, moved),
             (b'N' as u32, 0x14, vec![Talk])
+        );
+    }
+    #[test]
+    fn the_second_radio_key_shares_a_key_with_neither_talk_nor_the_radio() {
+        let d = defaults();
+        assert!(
+            ACTIONS
+                .iter()
+                .any(|a| a.0 == Radio2 && a.1 == "radio2" && a.2 == "Radio 2 (hold to talk)")
+        );
+        // No key until one is chosen, like the first radio; it takes the hold keys and the mouse.
+        assert_eq!((d[Radio2 as usize].key, d[Radio2 as usize].pad), (0, 0));
+        assert!(
+            holds("radio2")
+                && takes("radio2", 0x05)
+                && takes("radio2", vk::SHIFT)
+                && takes("radio2", b'Y' as u32)
+        );
+        assert!(!takes("chat", 0x05), "only the held ones take the mouse");
+        // One key on two of them is refused, whichever pair.
+        for (a, b) in [(Radio2, Talk), (Radio2, Radio), (Radio, Talk)] {
+            let mut same = d.clone();
+            (same[a as usize].key, same[b as usize].key) = (0x14, 0x14);
+            assert!(validate(&same).is_err(), "{a:?} and {b:?} on Caps Lock");
+        }
+        // Giving it the key Radio has swaps them; giving it Talk's does the same.
+        let (p, _) = assign(&d, Radio, false, 0x14).unwrap();
+        let (p, moved) = assign(&p, Radio2, false, 0x14).unwrap();
+        assert_eq!(
+            (p[Radio2 as usize].key, p[Radio as usize].key, moved),
+            (0x14, 0, vec![Radio])
+        );
+        assert!(validate(&p).is_ok());
+        let (p, moved) = assign(&d, Radio2, false, b'N' as u32).unwrap();
+        assert_eq!(
+            (p[Radio2 as usize].key, p[Talk as usize].key, moved),
+            (b'N' as u32, 0, vec![Talk])
+        );
+        // A mouse button is its own to take, and the first radio keeps what it had.
+        let (p, _) = assign(&d, Radio2, false, 0x05).unwrap();
+        assert_eq!(
+            (
+                p[Radio2 as usize].key,
+                p[Radio as usize].key,
+                validate(&p).is_ok()
+            ),
+            (0x05, 0, true)
+        );
+    }
+    #[test]
+    fn a_file_saved_before_the_second_radio_key_gets_its_row_with_no_key() {
+        let rows = ACTIONS
+            .iter()
+            .filter(|r| r.0 != Radio2)
+            .map(|(a, id, _, key, pad)| {
+                let key = match a {
+                    Radio => 0x14,
+                    Chat => b'U' as u32,
+                    _ => *key,
+                };
+                json!({"id":id,"key":key,"pad":pad})
+            })
+            .collect::<Vec<_>>();
+        let p = parse_saved(json!({"rows":rows})).unwrap();
+        assert_eq!(
+            (
+                p[Radio2 as usize].key,
+                p[Radio as usize].key,
+                p[Chat as usize].key,
+                p[Talk as usize].key
+            ),
+            (0, 0x14, b'U' as u32, b'N' as u32),
+            "what they had stays, and the new row has no key"
         );
     }
     #[test]

@@ -79,6 +79,51 @@ fn is_current(at: &Option<(String, Option<String>)>, server: &Listed) -> bool {
     connected(at).is_some_and(|c| c.is(&server.listing.fingerprint, &server.join))
 }
 
+/// A size in words: "320 KB", "4.2 MB".
+pub(crate) fn size_text(bytes: u64) -> String {
+    const MB: f64 = 1_000_000.0;
+    match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        1_000..1_000_000 => format!("{} KB", bytes.div_ceil(1_000)),
+        _ if bytes < 100_000_000 => format!("{:.1} MB", bytes as f64 / MB),
+        _ => format!("{:.0} MB", bytes as f64 / MB),
+    }
+}
+
+/// The player's answer to a server's files, from the browser: `download`, `without` (optional
+/// files only) or `leave`, for the offer named by `code`.
+fn answer_files(m: &Mod, choice: &str, code: &str) -> Result<(), String> {
+    match choice {
+        "leave" => {
+            // Only for the question still asked: a Leave from an old page (a question
+            // from an earlier connection) never drops the one the player is in now.
+            if net::download_prompt().is_none_or(|p| p.code != code) {
+                return Err("That question has ended.".into());
+            }
+            leave(m);
+            Ok(())
+        }
+        "download" | "without" => {
+            net::streams(Some(choice), Some(code))?;
+            // In already (optional files): back to the game. Still joining: the browser follows
+            // the join, and closes when it is in.
+            if net::joined() {
+                set_open(m, false);
+            }
+            Ok(())
+        }
+        _ => Err("Choose Download, Join without or Leave.".into()),
+    }
+}
+
+/// The server's files the player is asked about, for the page.
+fn files_model() -> serde_json::Value {
+    match net::download_prompt() {
+        Some(p) => serde_json::json!({"code": p.code, "required": p.required, "files": p.files, "size": size_text(p.bytes)}),
+        None => serde_json::Value::Null,
+    }
+}
+
 /// Leaves the server from the browser, as the console's `disconnect` does.
 fn leave(m: &Mod) {
     // A join under way ends here, not later as one that got no answer.
@@ -165,6 +210,8 @@ const MENU_KEY_ECHO: Duration = Duration::from_millis(250);
 #[derive(Default)]
 struct State {
     launch: Option<crate::launch::Choice>,
+    /// The code of the server's files the browser last opened to ask about: it opens once for each.
+    files_asked: Option<String>,
     open: bool,
     rebinds: bool,
     settings_controls: bool,
@@ -634,7 +681,8 @@ fn directory_model(m: &Mod, servers: &[Listed], reading: bool, error: bool) -> s
          "setup":setup, "joining":joining, "confirm":confirm, "total":servers.len(),
          "closeKey":keys::name(m, keys::Action::Menu), "talkKey":keys::talk_name(m),
          "community":crate::fluxer::COMMUNITY,
-         "player":player, "history":history, "news":news, "fluxer":fluxer_model(m)})
+         "player":player, "history":history, "news":news, "fluxer":fluxer_model(m),
+         "files":files_model(), "progress":net::download_progress()})
 }
 
 /// Signing in with Fluxer, for the page.
@@ -656,6 +704,7 @@ fn general_model(m: &Mod) -> serde_json::Value {
         "autojoin": net::autojoin_on(m),
         "pings": browse::pings_on(m),
         "discord": crate::discord::preferences(),
+        "discordServers": crate::discord::server_preferences(),
         "updates": crate::update::enabled(m),
         "build": crate::update::BUILD,
         "updateNote": crate::update::said(),
@@ -684,6 +733,7 @@ fn general_setting(m: &Mod, action: crate::ui::settings::Action) -> Result<Strin
             .to_owned()
         }),
         Action::Discord(on) => crate::discord::save(m, on),
+        Action::DiscordServers(on) => crate::discord::save_servers(m, on),
         Action::Updates(on) => crate::update::set_enabled(m, on),
         Action::CheckUpdates => Ok(crate::update::check_now(m)),
         Action::Nameplates(on) => crate::nameplates::set_shown(m, on),
@@ -970,6 +1020,7 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                 "close-key"=>{if with(|s| s.page_key_closes(Instant::now())) {crate::keys::wheel_stop();} Ok(json!({"ok":true}))},
                 "autojoin"=>flag("on").and_then(|on| saved(general_setting(m, Action::Autojoin(on)))),
                 "discord"=>flag("on").and_then(|on| saved(general_setting(m, Action::Discord(on)))),
+                "discord-servers"=>flag("on").and_then(|on| saved(general_setting(m, Action::DiscordServers(on)))),
                 "updates"=>flag("on").and_then(|on| saved(general_setting(m, Action::Updates(on)))),
                 "nameplates"=>flag("on").and_then(|on| saved(general_setting(m, Action::Nameplates(on)))),
                 "pings"=>flag("on").and_then(|on| saved(browse::set_pings(m, on))),
@@ -1002,6 +1053,12 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
         }
         if let Some(result) = fluxer_route(m, &route) {
             crate::nui::reply(crate::directory::OWNER, token, result);
+            continue;
+        }
+        if route == "files" {
+            let text = |key: &str| data[key].as_str().filter(|v| v.len() <= 32).unwrap_or_default();
+            let result = answer_files(m, text("choice"), text("code"));
+            crate::nui::reply(crate::directory::OWNER, token, result.map(|()| json!({"ok":true})));
             continue;
         }
         let result = match route.as_str() {
@@ -1108,7 +1165,35 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
         );
     }
 }
+/// What the browser does about a server's files this tick.
+#[derive(Debug, PartialEq, Eq)]
+enum Question {
+    /// Nothing is asked.
+    None,
+    /// A question it hasn't opened for yet: open.
+    Ask,
+    /// Open already, or closed with Not now: F8 shows it again.
+    Asked,
+}
+
 impl State {
+    /// Opens once for each question, and asks again after it ends: answered, expired or the
+    /// connection gone. A server that restarts with the same files offers them under the same
+    /// code, so the code alone would keep a new connection from asking.
+    fn files_question(&mut self, pending: Option<String>) -> Question {
+        match pending {
+            None => {
+                self.files_asked = None;
+                Question::None
+            }
+            Some(code) if self.files_asked.as_ref() == Some(&code) => Question::Asked,
+            Some(code) => {
+                self.files_asked = Some(code);
+                Question::Ask
+            }
+        }
+    }
+
     fn retire_for_fallback(&mut self, use_page: bool) -> bool {
         !use_page && std::mem::take(&mut self.directory_ready)
     }
@@ -1346,6 +1431,21 @@ pub fn tick(m: &Mod) {
     // console.
     if follow_join(m) {
         return;
+    }
+    // A server's files waiting for the player's yes: the browser opens to ask.
+    match with(|s| s.files_question(net::download_prompt().map(|p| p.code))) {
+        Question::Ask => {
+            // In front of everything, the console too: a player who doesn't use the console
+            // would otherwise never see it.
+            if console::is_open() {
+                console::set_open(false);
+            }
+            if !is_open() {
+                set_open(m, true);
+            }
+            with(|s| s.rebinds = false);
+        }
+        Question::Asked | Question::None => {}
     }
     if !is_open() {
         if crate::directory::idle() && !with(|s| std::mem::replace(&mut s.prewarmed, true)) {
@@ -1663,6 +1763,7 @@ fn settings_tick(m: &Mod) {
         general: General {
             name: if unset_name(&name) { "" } else { &name },
             discord: crate::discord::preferences(),
+            discord_servers: crate::discord::server_preferences(),
             autojoin: net::autojoin_on(m),
             updates: crate::update::enabled(m),
             build: crate::update::BUILD,
@@ -1693,7 +1794,7 @@ fn settings_tick(m: &Mod) {
             Action::Microphone(chosen) => crate::microphones::choose(m, chosen)
                 .map(|()| "Microphone saved: it's used the next time you talk.".to_owned()),
             // What is said is what was saved, read back.
-            a @ (Action::Autojoin(_) | Action::Discord(_) | Action::Updates(_) | Action::CheckUpdates
+            a @ (Action::Autojoin(_) | Action::Discord(_) | Action::DiscordServers(_) | Action::Updates(_) | Action::CheckUpdates
                 | Action::Nameplates(_) | Action::NameplateRange(_)) => general_setting(m, a),
             Action::ChatIds(on) => crate::chat_ids::set_shown(m, on),
             // The mode chosen here is the one the game starts in, too.
@@ -1785,6 +1886,8 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
     });
     let saved = if valid_name(&name) { name.clone() } else { String::new() };
     let rules = basic_rules();
+    let files = net::download_prompt();
+    let files_size = files.as_ref().map(|p| size_text(p.bytes)).unwrap_or_default();
     let fluxer = crate::fluxer::view();
     let (menu_key, console_key) = (keys::name(m, keys::Action::Menu), keys::name(m, keys::Action::Console));
     let chord = keys::pad_pressed(m, keys::Action::Menu);
@@ -1808,6 +1911,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
         confirm: confirm.as_deref(),
         joining: joining.as_deref(),
         naming: setup.as_ref().map(|(server, note)| Naming { server: server.as_deref(), note: *note, saved: &saved, required: unset_name(&name), hint: NAME_HINT, rules: &rules, valid: valid_name }),
+        files: files.as_ref().map(|p| crate::ui::browser::Files { code: &p.code, required: p.required, files: p.files, size: &files_size }),
         name: &name,
         version: larp_net::proto::VERSION,
         now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -1868,6 +1972,11 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
                 });
                 crate::ui::hide();
                 return;
+            }
+            Action::Files { choice, code } => {
+                if let Err(e) = answer_files(m, choice, &code) {
+                    with(|s| s.note = Some((e, Tone::RED)));
+                }
             }
             Action::Name(name) => submit_name(m, &name),
             Action::Back => with(|s| s.setup = None),
@@ -2262,6 +2371,34 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_size_reads_in_words() {
+        assert_eq!(size_text(0), "0 bytes");
+        assert_eq!(size_text(999), "999 bytes");
+        assert_eq!(size_text(1_000), "1 KB");
+        assert_eq!(size_text(320_001), "321 KB");
+        assert_eq!(size_text(4_200_000), "4.2 MB");
+        assert_eq!(size_text(250_000_000), "250 MB");
+    }
+
+    #[test]
+    fn the_browser_asks_once_a_question_and_again_on_the_next_connection() {
+        let mut s = State::default();
+        let code = || Some("abc".to_owned());
+        assert_eq!(s.files_question(None), Question::None);
+        assert_eq!(s.files_question(code()), Question::Ask);
+        assert_eq!(s.files_question(code()), Question::Asked, "Not now: not opened again");
+        // The server restarts with the same files: the same code on a new connection.
+        assert_eq!(s.files_question(None), Question::None, "the connection is gone");
+        assert_eq!(s.files_question(code()), Question::Ask, "asked again");
+        assert_eq!(s.files_question(Some("def".into())), Question::Ask, "another offer");
+    }
+
+    #[test]
+    fn with_no_download_asked_the_page_has_no_question() {
+        assert_eq!(files_model(), serde_json::Value::Null);
+    }
 
     #[test]
     fn the_page_closes_on_the_key_only_when_the_game_did_not_see_that_press() {

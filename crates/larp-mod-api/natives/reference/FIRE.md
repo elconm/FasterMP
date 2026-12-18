@@ -3,7 +3,7 @@
 | hash | name | signature | status | notes |
 |---|---|---|---|---|
 | C5985661AC45DA60 | ADD_EXPLOSION_WITH_USER_VFX | void ADD_EXPLOSION_WITH_USER_VFX(Vector3 p0, int p1, int p2, float p3, int p4, bool p5, float p6) | db | title+0x3c048a0 |
-| 6256DACF8290A709 | ADD_EXPLOSION | void ADD_EXPLOSION(Vector3 p0, int p1, float p2, bool p3, bool p4, float p5) | db | title+0x3c04930 |
+| 6256DACF8290A709 | ADD_EXPLOSION | void ADD_EXPLOSION(Vector3 p0, int p1, float p2, bool p3, bool p4, float p5) | untested | Finding from SixMP's research (Kane & Kai, CC BY 4.0): thrown-weapons.md. Reported tags in build 1.0.2.1: 0 grenade, 1 sticky bomb, 2 molotov, 53 flashbang. Not locally verified; there is no confirmed damage-free replay mode. |
 | 9B2B2FE927B56E85 | ADD_OWNED_EXPLOSION | void ADD_OWNED_EXPLOSION(Vector3 p0, Vector3 p1, int p2, float p3, int p4, int p5, float p6) | db | title+0x3c04bb0 |
 | EB4BDA9D2F48B992 |  | slots `f f f` -> `-` |  | title+0x3c04c40 |
 | 56DA22EEE710CD38 |  | slots `v v f f f f` -> `-` |  | title+0x3c04ca0 |

@@ -32,7 +32,11 @@ use larp_net::{Client, View};
 
 use crate::{pool, puppets};
 
+#[path = "gesture_pose.rs"]
+pub(crate) mod gesture_pose;
+
 pub(crate) mod playback;
+pub(crate) mod grapple;
 const MAGIC: [u8; 4] = *b"SXR2";
 const MAX_SHARED: usize = 4095;
 type Local = ([f32; 4], [f32; 4]);
@@ -236,6 +240,9 @@ fn unpack(b: &[u8], shared: usize) -> Option<Pose> {
 #[derive(Clone)]
 struct Target {
     weight: f32,
+    // Paired samples can be selected well behind the latest packet.
+    // Keep the display time separate from the source receipt.
+    paired_at: Option<Instant>,
     ped: Guid,
     // Last actual local bone assignment and its source packet. Each
     // continuous actor/body/rig shares one cell, never acquired blocking.
@@ -531,6 +538,8 @@ extern "system" fn hooked(skeleton: usize, b: usize, c: usize, d: usize) -> usiz
         unsafe { write(skeleton, b, c, &target) };
         APPLIED.fetch_add(1, Ordering::Relaxed);
     }
+    // SAFETY: same live skeleton and frame as write above.
+    unsafe { gesture_pose::apply(skeleton, b, c, true) };
     compose(skeleton, b, c, d)
 }
 
@@ -601,13 +610,20 @@ extern "system" fn drivers(job: usize) -> usize {
     let Some((skeleton, frame, map)) = parts.filter(|p| p.0 != 0) else { return run(job) };
     if let Some(target) = target_of(skeleton) {
         // SAFETY: the job's own data.
-        unsafe { write(skeleton, frame, map, &target) };
+        unsafe {
+            write(skeleton, frame, map, &target);
+            gesture_pose::apply(skeleton, frame, map, false);
+        }
         DRIVEN.fetch_add(1, Ordering::Relaxed);
         return learned(skeleton, frame, map, &target.bones, || run(job));
     }
     let learning = LEARNING.read().ok().and_then(|l| l.as_ref()?.get(&skeleton).cloned());
     match learning {
-        Some(bones) => learned(skeleton, frame, map, &bones, || run(job)),
+        Some(bones) => {
+            // SAFETY: this is the same live driver job passed to learned.
+            unsafe { gesture_pose::apply(skeleton, frame, map, false) };
+            learned(skeleton, frame, map, &bones, || run(job))
+        }
         None => run(job),
     }
 }
@@ -643,6 +659,7 @@ fn learned(skeleton: usize, frame: usize, map: usize, bones: &Bones, run: impl F
 /// Before the mod unloads: the title's entries as they were, and time for
 /// the threads in ours to leave.
 pub fn unhook() {
+    gesture_pose::clear();
     if let Ok(mut s) = SENDS.lock() { s.clear(); }
     if let Ok(mut t) = TARGETS.write() {
         *t = None;
@@ -821,6 +838,7 @@ fn encode(model: u64, print: u32, m: &Motion, worth: &[bool], most: usize) -> Ve
 
 #[derive(Default)]
 struct Sending {
+    grapple: grapple::Sending,
     last: Option<Instant>,
     seq: u32,
     rigs: HashMap<u32, Motion>,
@@ -912,12 +930,23 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
     }
 }
 
+fn player_body(view: &View, id: u32, at: Instant) -> Option<Guid> {
+    if view.states.get(&id).is_some_and(|(s, _)| s.flags & larp_net::flags::DEAD != 0) {
+        return None;
+    }
+    puppets::pose_body(id, at)
+}
+
 /// Every tick while connected: our pose out, others' onto their puppets.
 pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
     crate::anim::tidy(m);
     if OFF.load(Ordering::Acquire) {
         if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
+    }
+    let alive = !crate::combat::dead();
+    if alive && view.mod_bits & larp_net::world::GRAPPLE != 0 {
+        crate::combat::guard_grab(m, me);
     }
     let mut learning = LEARNING.read().ok().and_then(|l| l.clone()).unwrap_or_default();
     {
@@ -926,7 +955,10 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         let watched = here.is_some_and(|h| view.states.iter().any(|(id, (st, at))| Some(*id) != view.id
             && at.elapsed().as_secs() < 3 && (st.pos[0] - h.x).hypot(st.pos[1] - h.y) < AUDIENCE_M));
         let sampled=Instant::now();
-        if watched && s.last.is_none_or(|at| at.elapsed().as_millis() >= EVERY_MS)
+        // Each client simulates the fall on death. Keep relaying nearby NPCs.
+        if !alive {
+            s.grapple = Default::default();
+        } else if watched && s.last.is_none_or(|at| at.elapsed().as_millis() >= EVERY_MS)
             && let Some(model) = crate::world::model_of(m, me)
             && let Some((print, locals, _, reach)) = crate::low_fps::span("pose_sample", || sample(me))
         {
@@ -944,8 +976,10 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
             s.bytes = Some(packet.len());
             s.last = Some(Instant::now());
             s.seq = crate::net::rising_seq(s.seq);
-            client.send_pose(s.seq, packet);
-            crate::combat::fall::pose_sent(client,me,s.seq,sampled);
+            let seq = s.seq;
+            client.send_pose(seq, packet);
+            s.grapple.send(m, me, client, view, seq);
+            crate::combat::fall::pose_sent(client,me,seq,sampled);
         }
     }
     send_npcs(m, client, view, &mut learning);
@@ -965,12 +999,9 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         let ped = if npc {
             puppets::clone_of(id)
         } else {
-            view.players.contains_key(&id).then(|| puppets::pose_body(id, *at)).flatten()
+            view.players.contains_key(&id).then(|| player_body(view, id, *at)).flatten()
         };
         let Some(ped) = ped else { continue };
-        // The game plays the hit we gave it; its player's bones come after.
-        let handback = if npc { 1. } else { puppets::hit_weight(id) };
-        let reacting = handback == 0.;
         let Some(skeleton) = pool::with_skeleton(ped, |s| s) else { continue };
         let now = Instant::now();
         let Some((model, shared, print, body)) = unwire(bytes) else { continue };
@@ -982,9 +1013,6 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         };
         let rig = (model, shared, print);
         let compatible = same_rig(m, ped, model, shared, print);
-        if !reacting && let Some(allowed) = player_clips(npc, compatible, &clips) {
-            crate::low_fps::span("anim_drive", || crate::anim::drive(m, id, ped, allowed, *at));
-        }
         if !compatible { continue }
         let before = old.get(&skeleton).filter(|b| b.ped == ped && b.player == id && b.npc == npc && b.rig == rig && now.saturating_duration_since(b.at).as_millis() <= STALE_MS);
         if decoded.is_none() && unpack(body,shared).is_none() { continue }
@@ -992,7 +1020,7 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         let before=before.filter(|b| playback::allowed(npc,id,b.at) && view.pose_windows.get(&(npc,id))
             .is_none_or(|q|q.iter().any(|p|p.2==b.at)));
         let mut target = if let Some((from,to,started,gap,source,weight))=playback::pair(view,npc,id,now,rig) {
-            Target { ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player:id,npc,rig,seq:*seq,from,to,at:source,started,gap,weight,bones:bones_of(print,shared) }
+            Target { paired_at: None, ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player:id,npc,rig,seq:*seq,from,to,at:source,started,gap,weight,bones:bones_of(print,shared) }
         } else {
             let before=before.filter(|b| playback::read(bytes).is_none() || b.at==*at);
             match before {
@@ -1005,10 +1033,18 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
                 });
                 let from = before.map_or_else(|| to.clone(), |b| b.displayed(now));
                 let gap = before.map_or(0.05, |b| at.saturating_duration_since(b.at).as_secs_f32().clamp(0.02, 0.15));
-                Target { weight: 1., ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player: id, npc, rig, seq: *seq, from, to, at: *at, started: now, gap, bones: bones_of(print, shared) }
+                Target { paired_at: None, weight: 1., ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player: id, npc, rig, seq: *seq, from, to, at: *at, started: now, gap, bones: bones_of(print, shared) }
             }
         }};
-        if !npc && target.bones.known() && playback::usable(id,*at) { usable.push((id,ped,*at)); }
+        // A faded sample must not restart its clip or claim a later swing.
+        if target.weight <= 0. || !playback::allowed(npc,id,*at) { continue; }
+        // The pose clock can be behind the newest packet during a hit.
+        let handback = if npc { 1. } else { puppets::hit_weight(id, target.at) };
+        let reacting = handback == 0.;
+        if !reacting && let Some(allowed) = player_clips(npc, compatible, &clips) {
+            crate::low_fps::span("anim_drive", || crate::anim::drive(m, id, ped, allowed, *at));
+        }
+        if !npc && target.bones.known() { usable.push((id,ped,*at)); }
         // target.seq can refer to the newest packet, ahead of the playback
         // cursor. Match the actual selected source time back to its sequence.
         if !npc && reacting && target.weight>0. && target.bones.known()
@@ -1020,6 +1056,7 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         target.weight = target.weight.min(handback);
         new.insert(skeleton, target);
     }
+    if alive { grapple::show(m, me, view, &old, &mut new); }
     if (sending || !new.is_empty() || !usable.is_empty()) && !hook() {
         if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
@@ -1038,7 +1075,7 @@ pub(crate) fn fitting(m: &Mod, view: &View, id: u32, ped: Guid) -> bool {
     let Some((_,bytes,at)) = view.poses.get(&id) else { return false };
     if OFF.load(Ordering::Acquire) || !HOOKED.load(Ordering::Acquire)
         || !playback::usable(id,*at) || at.elapsed().as_millis() > STALE_MS
-        || puppets::pose_body(id,*at) != Some(ped) { return false }
+        || player_body(view,id,*at) != Some(ped) { return false }
     let Some((model,n,print,b)) = unwire(bytes) else { return false };
     same_rig(m,ped,model,n,print) && bones_of(print,n).known() && (clip_pose(b,n).is_some() || unpack(b,n).is_some())
 }
@@ -1320,7 +1357,7 @@ mod tests {
     fn early_pose_arrival_blends_from_the_displayed_frame() {
         let now = Instant::now();
         let pose = |x| Arc::new(Pose { q: vec![Some(ID); 4], t: vec![(0, [x, 0., 0.])], age: Vec::new() });
-        let mut target = Target { weight: 1., ped: Guid::NONE, applied: Default::default(), player: 4, npc: false, rig: (1, 4, 2), seq: 2, started: now, at: now, from: pose(0.), to: pose(1.), gap: 0.1, bones: Arc::new(Bones::new(4)) };
+        let mut target = Target { paired_at: None, weight: 1., ped: Guid::NONE, applied: Default::default(), player: 4, npc: false, rig: (1, 4, 2), seq: 2, started: now, at: now, from: pose(0.), to: pose(1.), gap: 0.1, bones: Arc::new(Bones::new(4)) };
         let mid = now + std::time::Duration::from_millis(25);
         target.from = target.displayed(mid);
         target.to = pose(2.);
@@ -1390,7 +1427,7 @@ mod tests {
         let half_turn = [0., 0., 1., 0.];
         let from = Arc::new(Pose { q: vec![Some(ID), Some(ID), None], t: vec![(0,[0.;3]), (1,[1.;3])], age: Vec::new() });
         let to = Arc::new(Pose { q: vec![Some(half_turn), None, Some(ID)], t: vec![(0,[1.;3]), (2,[2.;3])], age: Vec::new() });
-        let target = Target { weight: 1., ped: Guid::NONE, applied: Default::default(), player: 1, npc: false, rig: (1,3,2), started: now, at: now, gap: 0.1, seq: 3, from, to, bones: Arc::new(Bones::new(3)) };
+        let target = Target { paired_at: None, weight: 1., ped: Guid::NONE, applied: Default::default(), player: 1, npc: false, rig: (1,3,2), started: now, at: now, gap: 0.1, seq: 3, from, to, bones: Arc::new(Bones::new(3)) };
         let start = target.displayed(now);
         assert_eq!(start.q, vec![Some(ID), None, Some(ID)]);
         assert_eq!(start.t, vec![(0,[0.;3]), (2,[2.;3])]);

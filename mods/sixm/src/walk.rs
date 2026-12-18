@@ -1620,7 +1620,7 @@ fn achieve_heading(m: &Mod, ped: Guid, deg: f32) -> bool {
     .is_some()
 }
 
-fn script_task_status(m: &Mod, ped: Guid, cmd_id: u32) -> Option<i32> {
+pub(crate) fn script_task_status(m: &Mod, ped: Guid, cmd_id: u32) -> Option<i32> {
     m.call(
         n::GET_SCRIPT_TASK_STATUS,
         &Args::new().guid(ped).int(cmd_id as i32).u64(0),

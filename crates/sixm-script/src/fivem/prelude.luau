@@ -647,6 +647,13 @@ exports = setmetatable({}, {
 
 -- the server's players ----------------------------------------------------
 
+-- A player id as the host's `player` takes it: a whole number from 0. FiveM
+-- scripts pass -1, 0, nil or text for "nobody": those find nobody, never raise.
+local function player_id(id)
+    local n = tonumber(id)
+    return if n and n >= 0 and n <= 0xffffffff and n % 1 == 0 then n else nil
+end
+
 if SIDE_SERVER then
     local sixm_players, sixm_player, sixm_kick, sixm_admin = players, player, kick, is_admin
     players, player, kick = nil, nil, nil
@@ -660,7 +667,10 @@ if SIDE_SERVER then
         local p = sixm_players()[i + 1]
         return if p then tostring(p.id) else nil
     end
-    local function who(id) return sixm_player(tonumber(id) or 0) end
+    local function who(id)
+        local n = player_id(id)
+        return if n then sixm_player(n) else nil
+    end
     function GetPlayerName(id)
         local p = who(id)
         return if p then p.name else nil
@@ -820,18 +830,22 @@ function PlayerId()
     return if m then m.id else 0
 end
 function GetPlayerServerId(i) return if i and i >= 0 then i else 0 end
+local function who(id)
+    local n = player_id(id)
+    return if n then sixm_player(n) else nil
+end
 function GetPlayerFromServerId(id)
-    id = tonumber(id) or -1
-    return if sixm_player(id) then id else -1
+    local n = player_id(id)
+    return if n and sixm_player(n) then n else -1
 end
 function GetActivePlayers()
     local out = {}
     for _, p in sixm_players() do table.insert(out, p.id) end
     return out
 end
-function NetworkIsPlayerActive(i) return sixm_player(i) ~= nil end
+function NetworkIsPlayerActive(i) return who(i) ~= nil end
 function GetPlayerName(i)
-    local p = sixm_player(i)
+    local p = who(i)
     return if p then p.name else "**Invalid**"
 end
 function NetworkIsSessionStarted() return sixm_me() ~= nil end

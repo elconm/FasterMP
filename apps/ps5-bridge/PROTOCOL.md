@@ -65,6 +65,15 @@ type 12 TEXT  : (M15b) u8 flags (1 = typed and sent, 2 = cancelled), u8 len, tex
                 <= 200 bytes). Sent when the PS5 keyboard closes after a CAPTURE with typing = 1:
                 the bridge types the text into the open box and presses Enter (flag 1), or
                 presses Escape (flag 2).
+type 13 MIC   : (Leonida Duo M15b5) u8 0, u16 320, 320 x i16: 20 ms of the PS5's mic, 16 kHz
+                mono. Sent only while the last SPEAK had flag 1 (feature `voice-link`).
+type 14 SPEAK : bridge -> PS5. u8 flags (1: push-to-talk held), u16 n, n x i16 at 16 kHz mono
+                to play (n = 0: the flags alone, on a change and every half second).
+                The flags come every half second while the PS5 is linked, with flag 0 while
+                voice is off (not joined, no voice resource). The bridge also sends flag 0 when
+                the PS5 goes quiet for 5 s and to an old address when a new session starts.
+                The game should stop its mic when no SPEAK with flag 1 came for 1.5 s. Until a
+                game side does, the bridge uses the PS5's mic only with `--ps5-voice`.
 
 Deaths need no message: the STATE flag DEAD (128) going on makes the bridge
 report the death (with whoever hit us in the last 10 s); going off, the respawn.

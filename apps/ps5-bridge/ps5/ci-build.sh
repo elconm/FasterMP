@@ -21,7 +21,7 @@ unzip -q "$W/sdk.zip" -d "$W"
 SDK="$(dirname "$(find "$W" -path '*/bin/prospero-clang' -print -quit)")/.."
 SDK="$(cd "$SDK" && pwd)"
 rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
-PS5_NIGHTLY="$NIGHTLY" PS5_PAYLOAD_SDK="$SDK" LLVM_DIR=/usr/lib/llvm-18 bash "$D/ps5/build-bridge-ps5.sh"
+PS5_FEATURES=ps5-voice PS5_NIGHTLY="$NIGHTLY" PS5_PAYLOAD_SDK="$SDK" LLVM_DIR=/usr/lib/llvm-18 bash "$D/ps5/build-bridge-ps5.sh"
 E="${CARGO_TARGET_DIR:-$D/../../target}/x86_64-sie-ps5-std/release/sixm-ps5-bridge"
 cp "$E" "$OUT/sixm-bridge-ps5.elf"
 (cd "$OUT" && sha256sum sixm-bridge-ps5.elf > sixm-bridge-ps5.elf.sha256 && cat sixm-bridge-ps5.elf.sha256)

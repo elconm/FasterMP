@@ -183,6 +183,7 @@ mod wanted;
 mod world;
 mod labels;
 mod stream_mount;
+mod stream_sounds;
 mod nameplates;
 mod player_data;
 mod chat_ids;
@@ -192,7 +193,9 @@ mod seat;
 mod race_organizers;
 mod list_menu;
 mod game_interaction;
+mod gestures;
 mod game_prompt;
+mod script_lights;
 mod script_markers;
 mod world_markers;
 mod sky_cam;
@@ -273,7 +276,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
     state().spawned.iter().any(|s| s.guid == g)
 }
 
-const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | streams [download CODE|without CODE|cancel] | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|held [log on|off]|held <#id> [put|task|create <state>|destroy]|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | serverradio [on|off|status] (a server's own radio station in cars; off keeps it off) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | quit | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
+const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | streams [download CODE|without CODE|cancel] | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|held [log on|off]|held <#id> [put|task|create <state>|destroy]|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | serverradio [on|off|status] (a server's own radio station in cars; off keeps it off) | sounds [on|off|status|volume 0..100] (sounds a server's scripts play; off keeps them off) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | quit | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
 update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
@@ -332,6 +335,16 @@ pub(crate) fn timed<R>(m: &Mod, what: &'static str, f: impl FnOnce() -> R) -> R 
     r
 }
 
+/// Forgets the presses carried from ticks let pass once the tick that read
+/// them ends, however it ends.
+struct PressesRead<'a>(&'a Mod);
+
+impl Drop for PressesRead<'_> {
+    fn drop(&mut self) {
+        self.0.drop_carried();
+    }
+}
+
 fn main(m: Mod, provider: *const ()) {
     // First: a watcher thread an older copy left behind wakes in freed code.
     let ended = titlecrash::end_old_watchers();
@@ -351,6 +364,8 @@ fn main(m: Mod, provider: *const ()) {
     m.on_unload(voice::stop);
     server_radio::start(&m);
     m.on_unload(server_radio::stop);
+    stream_sounds::start(&m);
+    m.on_unload(stream_sounds::unload);
     if native_task_order::active() { m.log("native task order: native lock -> task registry -> entity"); }
     crashfix::apply(&m);
     live_pause::start(&m);
@@ -383,6 +398,18 @@ fn main(m: Mod, provider: *const ()) {
     let ticker = m.clone();
     let mut checked = false;
     m.on_tick(move || {
+        // Once a game frame: a runner that ticks more often (larp, once per
+        // script collection) would have the whole of sixm run twice a frame.
+        let game_frame = ticker.call(larp_mod_api::natives::GET_FRAME_COUNT, &larp_mod_api::Args::new()).map(|r| r.uint());
+        if !low_fps::first_in_frame(game_frame) {
+            // The runner forgets presses every tick: one pressed on this
+            // tick is kept for the frame's tick that runs (F8, F3 and the
+            // player list's key were missed now and then).
+            ticker.carry_presses();
+            return;
+        }
+        let _presses = PressesRead(&ticker);
+        net::begin_frame();
         let frame = low_fps::begin();
         let _working = crash_place::Working::now();
         // Not while the mod loads: it asks for the title, which may not be
@@ -417,7 +444,7 @@ fn main(m: Mod, provider: *const ()) {
         low_fps::part(frame, "drive", || drive::tick(&ticker));
         timed(&ticker, "spawns", || tick(&ticker));
         timed(&ticker, "net", || net::tick(&ticker));
-        if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
+        if discord::available() { discord::sample(net::joined(), story::active(&ticker), net::discord()); }
         timed(&ticker, "tp", || tp::tick(&ticker));
         noclip::tick(&ticker);
         sky_cam::tick(&ticker);
@@ -812,6 +839,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "reconnect" => net::reconnect(m),
         "players" => Ok(net::players()),
         "serverradio" => server_radio::command(m, w.next()),
+        "sounds" => stream_sounds::command(m, &w.collect::<Vec<_>>()),
         "voice" if resources::voice_running() => voice::command(m, w.next(), w.next()),
         "voice" => Err("This server isn't running the voice resource.".into()),
         "tp" => {
@@ -851,7 +879,8 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "save" => free_save::command(m, w.next()),
         "discord" if discord::available() => match (w.next(), w.next()) {
             (Some(arg @ ("on" | "off")), None) => discord::save(m, arg == "on"),
-            _ => Err("discord on|off".into()),
+            (Some("servers"), Some(arg @ ("on" | "off"))) => discord::save_servers(m, arg == "on"),
+            _ => Err("discord on|off, or discord servers on|off".into()),
         },
         "bind" => keys::command(m, w.next(), w.next()),
         "rebinds" | "settings" => {menu::open_rebinds(m,line.split_whitespace().next()==Some("rebinds"));Ok("FasterMP settings opened.".into())},
@@ -898,10 +927,11 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "ui" => ui::command(m, w.next(), w.next()),
         "update" => Ok(update::command(m, w.next())),
         "nameplates" => Ok(nameplates::command(w.next())),
-        "objects" => Ok(objects::report(net::view().as_ref())),
+        "costs" => Ok(low_fps::command()),
+        "objects" => Ok(objects::report(net::view().as_deref())),
         "slowtime" => slow_time::command(m),
         "crashcam" => crash_cam::command(m),
-        "npcs" => Ok(npcs::report(net::view().as_ref())),
+        "npcs" => Ok(npcs::report(net::view().as_deref())),
         "traffic" => Ok(npcs::traffic_report(m)),
         "ghosts" => Ok(npcs::set_ghosts(w.next() != Some("off"))),
         "handover" => Ok(npcs::set_handover(w.next() != Some("off"))),
@@ -923,7 +953,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             Some("flow") => pose::playback::flow(w.next() == Some("clear")),
             Some("off") => pose::set_on(false),
             Some("on") => pose::set_on(true),
-            _ => pose::report(m, net::view().as_ref()),
+            _ => pose::report(m, net::view().as_deref()),
         }),
         "damage" => Ok(damage::report()),
         "maps" => Ok(map_objects::status()),
@@ -945,7 +975,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "doorprobe" => door_probe::report(m, w.next()),
         "dooropen" => door_probe::open_command(m, w.map(str::to_owned)),
         "iplnear" => ipl_probe::report(m, w.next()),
-        "fights" => Ok(combat::report(net::view().as_ref())),
+        "fights" => Ok(combat::report(net::view().as_deref())),
         "spawnpoint" => combat::set_spawn_point(m, w.next().unwrap_or("here")),
         "ping" => net::ping(w.next().unwrap_or("all")),
         "resources" => Ok(resources::report()),

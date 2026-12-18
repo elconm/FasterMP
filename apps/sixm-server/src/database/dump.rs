@@ -358,6 +358,7 @@ mod tests {
     #[test]
     fn import_stream_and_rollback() {
         let dir = std::env::temp_dir().join(format!("sixm-dump-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let path = dir.join("test.sql");
         let dbfile = dir.join("x.db");
@@ -404,9 +405,10 @@ mod tests {
             71
         );
         drop(db);
-        fs::remove_file(path).unwrap();
-        fs::remove_file(dbfile).unwrap();
-        fs::remove_dir(dir).unwrap();
+        // A virus scanner can hold SQLite's deleted journal a moment longer
+        // (seen on Windows as `X.DB-JOURNAL.tmp`), so the folder is not empty
+        // yet. Tidying up is not what this test checks.
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// The three programs owners export with, the way their files really look.

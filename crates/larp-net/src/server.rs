@@ -29,7 +29,7 @@ use crate::feed::{Feed, Thing};
 use crate::identity;
 use crate::outbox::{GATHER, Kind, Lane, Outbox, Said, said};
 use crate::idle::{Go, Idle};
-use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, World, write_msg};
+use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, VoiceKey, World, write_msg};
 use crate::{Error, tls};
 
 #[path = "character_names.rs"]
@@ -129,6 +129,9 @@ pub struct ServerOptions {
     pub console: crate::proto::ConsoleAccess,
     /// Server-side god mode detection mode (default: off; opt-in `log` or `kick`).
     pub anticheat: AnticheatMode,
+    /// `[discord] app`: the server's own Discord application, sent in the
+    /// welcome. None: players' Discord shows SixM's stock words.
+    pub discord: Option<u64>,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -221,7 +224,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: AnticheatMode::Off }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: AnticheatMode::Off, discord: None }
     }
 }
 
@@ -352,10 +355,12 @@ pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 mod admin_moves;
 mod population;
 mod wanted;
+mod gestures;
 pub use admin_moves::Moves;
 
 struct Peer {
     mobility: admin_moves::Status,
+    gesture: Option<gestures::Link>,
     // For duplicate checks only. Scripts and role checks use info.key.
     claimed_key: String,
     admitted_at: Instant,
@@ -478,41 +483,63 @@ pub enum VoiceHow {
     Talk,
     /// The channel hears them only while they hold their Radio key.
     Radio,
+    /// The channel hears them only while they hold their second Radio key.
+    Radio2,
     /// The channel never hears them.
     Listen,
 }
 
 impl VoiceHow {
-    /// The word a script says: `"talk"`, `"radio"` or `"listen"`.
+    /// The word a script says: `"talk"`, `"radio"`, `"radio2"` or `"listen"`.
     pub fn parse(word: &str) -> Option<Self> {
         match word {
             "talk" => Some(Self::Talk),
             "radio" => Some(Self::Radio),
+            "radio2" => Some(Self::Radio2),
             "listen" => Some(Self::Listen),
             _ => None,
+        }
+    }
+
+    /// The Radio key that opens a channel on this word, if it is a radio word.
+    fn key(self) -> Option<VoiceKey> {
+        match self {
+            Self::Radio => Some(VoiceKey::Radio),
+            Self::Radio2 => Some(VoiceKey::Radio2),
+            Self::Talk | Self::Listen => None,
         }
     }
 }
 
 /// Whether a frame from a talker on `talker`'s channels reaches a listener on
-/// `listener`'s: they share one the talker's word lets the frame onto. A
-/// `radio` frame is one sent while the Radio key is held.
-fn channel_carries(talker: &[(u32, VoiceHow)], listener: &[(u32, VoiceHow)], radio: bool) -> bool {
+/// `listener`'s: they share one the talker's word lets the frame onto. `key` is
+/// the Radio key the frame was sent with, none for a plain one: a `radio` channel
+/// takes only the first key's frames and a `radio2` channel only the second's.
+fn channel_carries(
+    talker: &[(u32, VoiceHow)],
+    listener: &[(u32, VoiceHow)],
+    key: Option<VoiceKey>,
+) -> bool {
     talker.iter().any(|(channel, how)| {
-        (*how == VoiceHow::Talk || (*how == VoiceHow::Radio && radio))
+        (*how == VoiceHow::Talk || (key.is_some() && how.key() == key))
             && listener.iter().any(|(c, _)| c == channel)
     })
 }
 
-fn on_radio(channels: &[(u32, VoiceHow)]) -> bool {
-    channels.iter().any(|(_, how)| *how == VoiceHow::Radio)
+fn on_radio(channels: &[(u32, VoiceHow)], key: VoiceKey) -> bool {
+    channels.iter().any(|(_, how)| how.key() == Some(key))
 }
 
-/// Whether a player's Radio key does anything: they and the server both take
-/// radio voice frames (`mod_bits`, [`crate::world::RADIO_VOICE`]) and they are on a
-/// radio channel. They are told so; a frame sent when it is not so is dropped.
-fn radio_live(mod_bits: u32, channels: &[(u32, VoiceHow)]) -> bool {
-    mod_bits & crate::world::RADIO_VOICE != 0 && on_radio(channels)
+/// Whether a player's Radio key (`key`) does anything: they and the server both
+/// take its voice frames (`mod_bits`, [`crate::world::RADIO_VOICE`] or
+/// [`crate::world::RADIO2_VOICE`]) and they are on a channel with its word. They
+/// are told so; a frame sent when it is not so is dropped.
+fn radio_live(mod_bits: u32, channels: &[(u32, VoiceHow)], key: VoiceKey) -> bool {
+    let bit = match key {
+        VoiceKey::Radio => crate::world::RADIO_VOICE,
+        VoiceKey::Radio2 => crate::world::RADIO2_VOICE,
+    };
+    mod_bits & bit != 0 && on_radio(channels, key)
 }
 
 /// The most often a player is told about their radio. A change in between
@@ -523,15 +550,16 @@ const RADIO_TELL_EVERY: Duration = Duration::from_millis(500);
 /// What a player was last told about their radio, and when.
 #[derive(Default)]
 struct RadioTell {
-    told: bool,
+    /// For the first Radio key, and for the second.
+    told: (bool, bool),
     at: Option<Instant>,
 }
 
 impl RadioTell {
     /// What to tell the player now, given whether they are on a radio channel
-    /// (`live`): nothing when they were told that already or were told something
-    /// a moment ago.
-    fn due(&mut self, live: bool, now: Instant) -> Option<bool> {
+    /// for each key (`live`): nothing when they were told that already or were told
+    /// something a moment ago.
+    fn due(&mut self, live: (bool, bool), now: Instant) -> Option<(bool, bool)> {
         if live == self.told
             || self
                 .at
@@ -545,14 +573,19 @@ impl RadioTell {
 }
 
 impl Peer {
-    /// Tells a player who takes radio voice frames ([`crate::world::RADIO_VOICE`])
-    /// whether they are on a radio channel now, if they are not told so yet.
+    /// Tells a player who takes radio voice frames ([`crate::world::RADIO_VOICE`],
+    /// [`crate::world::RADIO2_VOICE`]) whether they are on a radio channel for each
+    /// key now, if they are not told so yet. A game from before the second key reads
+    /// only the first argument.
     fn sync_radio(&mut self, now: Instant) {
-        let live = radio_live(self.mod_bits, &self.voice_channels);
-        if let Some(on) = self.radio_tell.due(live, now) {
+        let live = (
+            radio_live(self.mod_bits, &self.voice_channels, VoiceKey::Radio),
+            radio_live(self.mod_bits, &self.voice_channels, VoiceKey::Radio2),
+        );
+        if let Some((on, on2)) = self.radio_tell.due(live, now) {
             let _ = self.tx.send(ServerMsg::Event {
                 name: VOICE_RADIO_EVENT.to_owned(),
-                args: vec![serde_json::Value::Bool(on)],
+                args: vec![serde_json::Value::Bool(on), serde_json::Value::Bool(on2)],
             });
         }
     }
@@ -718,6 +751,8 @@ impl ObjectRelay {
 struct Hub {
     /// [`ServerOptions::console`].
     console: crate::proto::ConsoleAccess,
+    /// [`ServerOptions::discord`].
+    discord: Option<u64>,
     /// Cars a server script made (`spawn_car`): no player may drop one,
     /// whoever drives it now.
     script_cars: std::collections::HashSet<u32>,
@@ -936,6 +971,7 @@ impl Hub {
             return true;
         }
         let Some(next_view)=me.mod_view.checked_add(1) else {return false};
+        self.end_gesture(id);
         self.retire_things(id);
         if let Some(view)=self.peers.get_mut(&id).and_then(|p|p.things.as_mut()) {
             for (id,rev) in std::mem::take(view) { let _=tx.send(ServerMsg::ThingGone{id,rev}); }
@@ -1054,11 +1090,11 @@ impl Hub {
     }
 
     /// Who gets a voice frame of player `id`: those in its zone within its
-    /// range or on one of its voice channels (`radio`: sent with the Radio key
-    /// held, which opens its radio channels too), each hearing at most
+    /// range or on one of its voice channels (`key`: the Radio key the frame was sent
+    /// with, which opens its channels of that word too), each hearing at most
     /// [`VOICE_TALKERS`], the nearest. None for one who sends too fast or
     /// has not said where they are (nor does a listener who has not).
-    fn listeners(&mut self, id: u32, radio: bool, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm)> {
+    fn listeners(&mut self, id: u32, key: Option<VoiceKey>, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
         let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
         let (since, count) = match talker.voice_sent {
@@ -1071,9 +1107,11 @@ impl Hub {
         if count > VOICE_PER_SECOND {
             return Vec::new();
         }
-        // The Radio key counts only for a player who takes radio frames and is on a radio channel
+        // A Radio key counts only for a player who takes its frames and is on a channel with its word
         // (the client is told so, a moment late when a script changes it often): else it is dropped.
-        if radio && !radio_live(talker.mod_bits, &talker.voice_channels) {
+        if let Some(key) = key
+            && !radio_live(talker.mod_bits, &talker.voice_channels, key)
+        {
             return Vec::new();
         }
         let channels = talker.voice_channels.clone();
@@ -1082,7 +1120,7 @@ impl Hub {
             let Some(far) = p.pos.map(|q| dist(q, at)) else { continue };
             // On a channel they hear however far, but still in the zone: the
             // players a client knows of are those of its zone.
-            let on_channel = channel_carries(&channels, &p.voice_channels, radio);
+            let on_channel = channel_carries(&channels, &p.voice_channels, key);
             if *other == id || p.zone != zone || !far.is_finite() || (far > range && !on_channel) {
                 continue;
             }
@@ -2217,6 +2255,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         resources: BTreeMap::new(),
         held: options.held,
         console: options.console,
+        discord: options.discord,
         script_cars: Default::default(),
         wanted: options.wanted,
         idle: options.idle,
@@ -2251,7 +2290,17 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
             let introduce = options.introduce.clone();
             let roles = admins.clone();
             let serving = serving.clone();
-            let waiting = door.wait(incoming.remote_address());
+            let waiting = door.wait(incoming.remote_address(), Instant::now());
+            if waiting.shut {
+                // Too many attempts from one address: nothing is started for this one.
+                if waiting.say {
+                    log2(format!(
+                        "{}: too many attempts to connect from one address; the rest are left unanswered until it slows down",
+                        incoming.remote_address()
+                    ));
+                }
+                continue;
+            }
             tokio::spawn(async move {
                 let _serving = serving;
                 let from = incoming.remote_address();
@@ -2740,41 +2789,93 @@ fn one_radio_key_reaches_only_the_chosen_channel() {
     let officer = [(police, Radio), (ems, Listen)];
     let on_police = [(police, Talk)];
     let on_ems = [(ems, Talk)];
-    assert!(channel_carries(&officer, &on_police, true), "the key reaches the chosen net");
-    assert!(!channel_carries(&officer, &on_ems, true), "and not the one they only listen to");
-    assert!(!channel_carries(&officer, &on_police, false), "no key, no one");
-    assert!(!channel_carries(&officer, &on_ems, false));
+    let key = Some(VoiceKey::Radio);
+    assert!(
+        channel_carries(&officer, &on_police, key),
+        "the key reaches the chosen net"
+    );
+    assert!(
+        !channel_carries(&officer, &on_ems, key),
+        "and not the one they only listen to"
+    );
+    assert!(
+        !channel_carries(&officer, &on_police, None),
+        "no key, no one"
+    );
+    assert!(!channel_carries(&officer, &on_ems, None));
     // They still hear both: every word hears the whole channel.
-    assert!(channel_carries(&on_police, &officer, false));
-    assert!(channel_carries(&on_ems, &officer, false));
+    assert!(channel_carries(&on_police, &officer, None));
+    assert!(channel_carries(&on_ems, &officer, None));
     // Switching the choice is a join with the other words.
     let switched = [(police, Listen), (ems, Radio)];
-    assert!(!channel_carries(&switched, &on_police, true));
-    assert!(channel_carries(&switched, &on_ems, true));
-    assert!(on_radio(&officer) && on_radio(&switched));
+    assert!(!channel_carries(&switched, &on_police, key));
+    assert!(channel_carries(&switched, &on_ems, key));
+    assert!(on_radio(&officer, VoiceKey::Radio) && on_radio(&switched, VoiceKey::Radio));
+}
+
+/// Two keys, a net each, at once: each key reaches only the nets the talker is on by its word,
+/// and neither one carries the other's.
+#[test]
+fn each_radio_key_reaches_only_its_own_channels() {
+    use VoiceHow::{Listen, Radio, Radio2, Talk};
+    let (crew, site, other) = (1, 2, 3);
+    let driver = [(crew, Radio), (site, Radio2), (other, Listen)];
+    let (on_crew, on_site, on_other) = ([(crew, Talk)], [(site, Talk)], [(other, Talk)]);
+    let (first, second) = (Some(VoiceKey::Radio), Some(VoiceKey::Radio2));
+    assert!(
+        channel_carries(&driver, &on_crew, first) && !channel_carries(&driver, &on_site, first)
+    );
+    assert!(
+        channel_carries(&driver, &on_site, second) && !channel_carries(&driver, &on_crew, second)
+    );
+    for key in [first, second, None] {
+        assert!(
+            !channel_carries(&driver, &on_other, key),
+            "a listen channel hears no key"
+        );
+    }
+    assert!(
+        !channel_carries(&driver, &on_crew, None) && !channel_carries(&driver, &on_site, None),
+        "no key, no one"
+    );
+    // A channel the talker is on by the other key's word is not reached: one word, one key.
+    assert!(!channel_carries(&[(crew, Radio2)], &on_crew, first));
+    assert!(!channel_carries(&[(crew, Radio)], &on_crew, second));
+    // They hear both whatever the key: every word hears the whole channel.
+    assert!(channel_carries(&on_crew, &driver, None) && channel_carries(&on_site, &driver, None));
+    assert!(on_radio(&driver, VoiceKey::Radio) && on_radio(&driver, VoiceKey::Radio2));
+    assert!(
+        !on_radio(&[(1, Radio)], VoiceKey::Radio2) && !on_radio(&[(1, Radio2)], VoiceKey::Radio)
+    );
+    // A talk channel is reached by either key.
+    assert!(
+        channel_carries(&[(crew, Talk)], &on_crew, first)
+            && channel_carries(&[(crew, Talk)], &on_crew, second)
+    );
 }
 
 #[test]
 fn a_channel_carries_a_frame_by_the_talkers_word() {
-    use VoiceHow::{Listen, Radio, Talk};
-    // (the talker's word, whether the frame is a radio one, whether it reaches a member of the channel)
-    for (how, radio, reaches) in [
-        (Talk, false, true),
-        (Talk, true, true),
-        (Radio, false, false),
-        (Radio, true, true),
-        (Listen, false, false),
-        (Listen, true, false),
+    use VoiceHow::{Listen, Radio, Radio2, Talk};
+    let key = Some(VoiceKey::Radio);
+    // (the talker's word, the key the frame was sent with, whether it reaches a member of the channel)
+    for (how, sent, reaches) in [
+        (Talk, None, true),
+        (Talk, key, true),
+        (Radio, None, false),
+        (Radio, key, true),
+        (Listen, None, false),
+        (Listen, key, false),
     ] {
         // Whatever word the listener is on the channel by, it hears.
-        for theirs in [Talk, Radio, Listen] {
+        for theirs in [Talk, Radio, Radio2, Listen] {
             assert_eq!(
-                channel_carries(&[(1, how)], &[(1, theirs)], radio),
+                channel_carries(&[(1, how)], &[(1, theirs)], sent),
                 reaches,
-                "{how:?} {radio} to {theirs:?}"
+                "{how:?} {sent:?} to {theirs:?}"
             );
             assert!(
-                !channel_carries(&[(1, how)], &[(2, theirs)], radio),
+                !channel_carries(&[(1, how)], &[(2, theirs)], sent),
                 "another channel"
             );
         }
@@ -2782,26 +2883,43 @@ fn a_channel_carries_a_frame_by_the_talkers_word() {
     // The channel the frame goes by is one they share, in the word that carries it.
     let talker = [(1, Radio), (2, Talk), (3, Listen)];
     assert!(
-        channel_carries(&talker, &[(2, Listen)], false),
+        channel_carries(&talker, &[(2, Listen)], None),
         "a talk channel, key or no key"
     );
     assert!(
-        !channel_carries(&talker, &[(1, Talk), (3, Talk)], false),
+        !channel_carries(&talker, &[(1, Talk), (3, Talk)], None),
         "not by radio or listen entries"
     );
     assert!(
-        channel_carries(&talker, &[(1, Talk), (3, Talk)], true),
+        channel_carries(&talker, &[(1, Talk), (3, Talk)], key),
         "with the key, by the radio one"
     );
     assert!(
-        !channel_carries(&talker, &[(3, Radio)], true),
+        !channel_carries(&talker, &[(3, Radio)], key),
         "never by the listen entry"
     );
-    assert!(!channel_carries(&[], &[(1, Talk)], true) && !channel_carries(&talker, &[], true));
-    assert!(on_radio(&talker) && !on_radio(&[(1, Talk), (2, Listen)]) && !on_radio(&[]));
+    assert!(!channel_carries(&[], &[(1, Talk)], key) && !channel_carries(&talker, &[], key));
+    let radio = VoiceKey::Radio;
+    assert!(
+        on_radio(&talker, radio)
+            && !on_radio(&[(1, Talk), (2, Listen)], radio)
+            && !on_radio(&[], radio)
+    );
     assert_eq!(
-        ["talk", "radio", "listen", "Radio", "", "scan"].map(VoiceHow::parse),
-        [Some(Talk), Some(Radio), Some(Listen), None, None, None]
+        [
+            "talk", "radio", "radio2", "listen", "Radio", "radio3", "", "scan"
+        ]
+        .map(VoiceHow::parse),
+        [
+            Some(Talk),
+            Some(Radio),
+            Some(Radio2),
+            Some(Listen),
+            None,
+            None,
+            None,
+            None
+        ]
     );
 }
 
@@ -2814,9 +2932,37 @@ fn the_radio_key_is_live_only_with_the_bit_and_a_radio_channel() {
     );
     assert_eq!(new & crate::world::RADIO_VOICE, crate::world::RADIO_VOICE);
     // A client from before the bit, on a radio channel: not told, and its radio frames are dropped.
-    assert!(!radio_live(old, &[(1, Radio)]) && !radio_live(0, &[(1, Radio)]));
-    assert!(radio_live(new, &[(1, Talk), (2, Radio)]));
-    assert!(!radio_live(new, &[(1, Talk), (2, Listen)]) && !radio_live(new, &[]));
+    let key = VoiceKey::Radio;
+    assert!(!radio_live(old, &[(1, Radio)], key) && !radio_live(0, &[(1, Radio)], key));
+    assert!(radio_live(new, &[(1, Talk), (2, Radio)], key));
+    assert!(!radio_live(new, &[(1, Talk), (2, Listen)], key) && !radio_live(new, &[], key));
+}
+
+#[test]
+fn the_second_radio_key_is_live_only_with_its_own_bit_and_a_radio2_channel() {
+    use VoiceHow::{Radio, Radio2, Talk};
+    let (first, second) = (VoiceKey::Radio, VoiceKey::Radio2);
+    let new = crate::world::offer().unwrap();
+    assert_eq!(new & crate::world::RADIO2_VOICE, crate::world::RADIO2_VOICE);
+    // A client from before the second key: the first still works, the second never does.
+    let old = new & !crate::world::RADIO2_VOICE;
+    assert!(radio_live(old, &[(1, Radio)], first));
+    assert!(
+        !radio_live(old, &[(1, Radio2)], second),
+        "an old client on a radio2 channel: not told, frames dropped"
+    );
+    assert!(
+        !radio_live(crate::world::RADIO2_VOICE, &[(1, Radio)], first),
+        "the bits are separate"
+    );
+    // Each key needs a channel by its own word.
+    assert!(radio_live(new, &[(1, Radio2)], second) && !radio_live(new, &[(1, Radio2)], first));
+    assert!(radio_live(new, &[(1, Radio)], first) && !radio_live(new, &[(1, Radio)], second));
+    assert!(
+        !radio_live(new, &[(1, Talk)], second)
+            && !radio_live(new, &[], second)
+            && !radio_live(0, &[(1, Radio2)], second)
+    );
 }
 
 #[test]
@@ -2825,37 +2971,46 @@ fn a_player_is_told_about_their_radio_at_most_twice_a_second() {
     let at = |ms: u64| start + Duration::from_millis(ms);
     let mut tell = RadioTell::default();
     assert_eq!(
-        tell.due(false, at(0)),
+        tell.due((false, false), at(0)),
         None,
         "nothing to say of a radio they never had"
     );
     assert_eq!(
-        tell.due(true, at(1)),
-        Some(true),
+        tell.due((true, false), at(1)),
+        Some((true, false)),
         "told at once the first time"
     );
-    assert_eq!(tell.due(true, at(2)), None, "not twice");
+    assert_eq!(tell.due((true, false), at(2)), None, "not twice");
     // A script that changes the word every frame: the changes wait, and the last state is what is told.
     for ms in 3..400 {
-        assert_eq!(tell.due(ms % 2 == 0, at(ms)), None, "{ms}");
+        assert_eq!(tell.due((ms % 2 == 0, false), at(ms)), None, "{ms}");
     }
     assert_eq!(
-        tell.due(true, at(401)),
+        tell.due((true, false), at(401)),
         None,
         "back to what they were told: nothing to say"
     );
-    assert_eq!(tell.due(false, at(450)), None, "inside the window");
+    assert_eq!(tell.due((false, false), at(450)), None, "inside the window");
     assert_eq!(
-        tell.due(false, at(501)),
-        Some(false),
+        tell.due((false, false), at(501)),
+        Some((false, false)),
         "once the window has passed"
     );
-    assert_eq!(tell.due(false, at(5000)), None);
+    assert_eq!(tell.due((false, false), at(5000)), None);
     assert_eq!(
-        tell.due(true, at(5000)),
-        Some(true),
+        tell.due((true, false), at(5000)),
+        Some((true, false)),
         "a change long after is told at once"
     );
+    // The second key is told with the first, in one message, and by the same limit.
+    assert_eq!(tell.due((true, true), at(5100)), None, "inside the window");
+    assert_eq!(tell.due((true, true), at(5600)), Some((true, true)));
+    assert_eq!(
+        tell.due((false, true), at(6200)),
+        Some((false, true)),
+        "one key off, the other on"
+    );
+    assert_eq!(tell.due((false, true), at(9000)), None, "not twice");
 }
 
 #[test]
@@ -3264,6 +3419,21 @@ const JOINING_MOST: usize = 256;
 /// there that has been at it longest goes. This machine's own and private addresses are not
 /// counted ([`counted`]).
 const JOINING_PER_ADDRESS: usize = 16;
+/// How many handshakes one address may start at once, and how fast it gets one back: one more
+/// every [`STARTS_EVERY`]. Starting a handshake is work done for whoever asks, before the game has
+/// said a word: a signature, and a connection's state. The door holds at most
+/// [`JOINING_PER_ADDRESS`] from one address, but the one it sends away has cost that already. So
+/// an address that sends connection packets as fast as it can gets a handshake a few times a
+/// second, not one per packet. Players who arrive together from one address (a school, a phone
+/// network) get in a few at a time: a game whose first packet was left unanswered sends it again.
+/// Made-up addresses get a turn each. Fewer would take every player proving its address first (a
+/// QUIC Retry), which costs everyone a round trip.
+const STARTS_AT_ONCE: usize = 16;
+const STARTS_EVERY: Duration = Duration::from_millis(31);
+/// The addresses kept, so a flood from made-up addresses costs no more than this.
+const STARTS_KEPT: usize = 4096;
+/// How long before the server says again that one address is held back.
+const STARTS_SAID_EVERY: Duration = Duration::from_secs(10);
 /// The longest proof read: two signatures and a Fluxer pass.
 const MAX_PROOF: usize = 64 * 1024;
 /// Pings and answers passed on for one player. A game pings every player every
@@ -3274,17 +3444,39 @@ const PING_LIMIT: Limit = Limit { burst: 600.0, every: Duration::from_millis(5) 
 /// counted under, if it is (none: this machine's own, or a private address).
 type Places = VecDeque<(Option<IpAddr>, Arc<tokio::sync::Notify>)>;
 
+/// The door: who is joining ([`Places`]), and how often each address started a handshake lately.
 #[derive(Clone, Default)]
-struct Door(Arc<Mutex<Places>>);
+struct Door {
+    line: Arc<Mutex<Places>>,
+    starts: Arc<Mutex<Starts>>,
+}
 
 impl Door {
     fn line(&self) -> std::sync::MutexGuard<'_, Places> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait(&self, from: SocketAddr) -> Waiting {
-        let go = Arc::new(tokio::sync::Notify::new());
+    fn starts(&self) -> std::sync::MutexGuard<'_, Starts> {
+        self.starts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait(&self, from: SocketAddr, now: Instant) -> Waiting {
         let from = counted(from.ip()).then(|| crate::meet::one_address(from.ip()));
+        if let Some(at) = from {
+            let mut starts = self.starts();
+            if !starts.start(at, now) {
+                // No place, and no handshake: this address started too many lately.
+                let said = starts.unsaid(at, now);
+                return Waiting {
+                    door: self.clone(),
+                    go: Arc::new(tokio::sync::Notify::new()),
+                    till: tokio::time::Instant::now(),
+                    shut: true,
+                    say: said,
+                };
+            }
+        }
+        let go = Arc::new(tokio::sync::Notify::new());
         let mut line = self.line();
         let from_there = line.iter().filter(|(at, _)| from.is_some() && *at == from).count();
         // One more from there: the one that has been at it longest makes way.
@@ -3301,7 +3493,90 @@ impl Door {
             }
         }
         drop(line);
-        Waiting { door: self.clone(), go, till: tokio::time::Instant::now() + JOIN_IN }
+        Waiting {
+            door: self.clone(),
+            go,
+            till: tokio::time::Instant::now() + JOIN_IN,
+            shut: false,
+            say: false,
+        }
+    }
+}
+
+/// The handshakes each counted address started lately: how many it may start now, and when it
+/// last got one back. A game joins with one, so players never meet this; a script that sends
+/// connection packets in a loop does.
+#[derive(Default)]
+struct Starts {
+    kept: HashMap<IpAddr, Bucket>,
+    swept: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct Bucket {
+    left: u32,
+    at: Instant,
+    said: Option<Instant>,
+}
+
+impl Starts {
+    /// Whether `from` may start one more handshake at `now`; counts it.
+    fn start(&mut self, from: IpAddr, now: Instant) -> bool {
+        if self.kept.len() >= STARTS_KEPT && !self.kept.contains_key(&from) {
+            // Full: those with every handshake back are forgotten, at most once every
+            // [`STARTS_EVERY`]. Still full (thousands of made-up addresses in half a second), and
+            // a new one waits: it loses a moment, and no address is given back a turn it used.
+            if self
+                .swept
+                .is_none_or(|t| now.saturating_duration_since(t) >= STARTS_EVERY)
+            {
+                self.kept.retain(|_, b| {
+                    now.saturating_duration_since(b.at) < STARTS_EVERY * STARTS_AT_ONCE as u32
+                });
+                self.swept = Some(now);
+            }
+            if self.kept.len() >= STARTS_KEPT {
+                // Full of addresses still in their turn (thousands at once,
+                // most likely made up): a new one goes on uncounted, as before
+                // this limit, rather than every new player being shut out.
+                // The waiting line's own limits still hold.
+                return true;
+            }
+        }
+        let fresh = Bucket {
+            left: STARTS_AT_ONCE as u32,
+            at: now,
+            said: None,
+        };
+        let b = self.kept.entry(from).or_insert(fresh);
+        let waited = now.saturating_duration_since(b.at).as_nanos() / STARTS_EVERY.as_nanos();
+        let back = waited.min(u128::from(STARTS_AT_ONCE as u32 - b.left)) as u32;
+        b.left += back;
+        // A full turn takes the clock up to now: time waited beyond it is not kept.
+        b.at = if back as u128 == waited {
+            b.at + STARTS_EVERY * back
+        } else {
+            now
+        };
+        if b.left == 0 {
+            return false;
+        }
+        b.left -= 1;
+        true
+    }
+
+    /// Whether the server has not said for [`STARTS_SAID_EVERY`] that `from` is held back.
+    fn unsaid(&mut self, from: IpAddr, now: Instant) -> bool {
+        let Some(b) = self.kept.get_mut(&from) else {
+            return false;
+        };
+        if b.said
+            .is_some_and(|t| now.saturating_duration_since(t) < STARTS_SAID_EVERY)
+        {
+            return false;
+        }
+        b.said = Some(now);
+        true
     }
 }
 
@@ -3322,11 +3597,19 @@ struct Waiting {
     door: Door,
     go: Arc<tokio::sync::Notify>,
     till: tokio::time::Instant,
+    /// No place was given: the handshake is not started.
+    shut: bool,
+    /// Whether to say this address is held back: once in a while for each address.
+    say: bool,
 }
 
 impl Waiting {
-    /// What `f` gives, or `None` if time is up or others need the place.
+    /// What `f` gives, or `None` if time is up, others need the place, or no place was given.
     async fn until<F: std::future::Future>(&self, f: F) -> Option<F::Output> {
+        if self.shut {
+            // Held back at the door: `f` is never started.
+            return None;
+        }
         tokio::select! {
             biased;
             () = self.go.notified() => None,
@@ -3337,45 +3620,165 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.door.line().retain(|(_, w)| !Arc::ptr_eq(w, &self.go));
+        if !self.shut {
+            self.door.line().retain(|(_, w)| !Arc::ptr_eq(w, &self.go));
+        }
     }
 }
 
 /// One address has so many places at once: one more, and the one from there that has waited
 /// longest makes way. One IPv6 network is one address. This machine's own and private addresses
-/// are not counted; the rest of the loopback range is.
+/// are not counted; the rest of the loopback range is. Each here starts a moment apart, so the
+/// door's other rule, how often one may start, keeps out of this.
 #[test]
 fn the_door_holds_so_many_from_one_address() {
     let there = |s: &str| s.parse::<SocketAddr>().unwrap();
     let door = Door::default();
     let in_line = |w: &Waiting| door.line().iter().any(|(_, go)| Arc::ptr_eq(go, &w.go));
-    let from = |i: usize| door.wait(there(&format!("192.0.2.1:{}", 1000 + i)));
-    let first = from(0);
-    let held: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(from).collect();
-    let other = door.wait(there("192.0.2.2:9"));
+    let mut now = Instant::now();
+    let mut wait = |at: SocketAddr| {
+        now += STARTS_EVERY;
+        door.wait(at, now)
+    };
+    let first = wait(there("192.0.2.1:1000"));
+    let held: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(|i| wait(there(&format!("192.0.2.1:{}", 1000 + i)))).collect();
+    let other = wait(there("192.0.2.2:9"));
     // One more from there: the oldest makes way, and nobody else does.
-    let latest = door.wait(there("192.0.2.1:9"));
+    let latest = wait(there("192.0.2.1:9"));
     assert!(!in_line(&first) && in_line(&latest), "the oldest from there");
     assert!(held.iter().all(in_line) && in_line(&other), "the rest keep their places");
     // An IPv4 address written as IPv6 is that address.
-    let mapped = door.wait(there("[::ffff:192.0.2.1]:9"));
+    let mapped = wait(there("[::ffff:192.0.2.1]:9"));
     assert!(!in_line(&held[0]) && in_line(&mapped), "the next oldest from there");
     // One IPv6 network is one address; another is not.
-    let network = |i: usize| door.wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
+    let mut network = |i: usize| wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
     let first_net = network(0);
     let _rest: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(network).collect();
-    let latest_net = door.wait(there("[2001:db8:1:2:ffff::]:5"));
+    let latest_net = wait(there("[2001:db8:1:2:ffff::]:5"));
     assert!(!in_line(&first_net) && in_line(&latest_net), "one network is one address");
-    assert!(in_line(&door.wait(there("[2001:db8:1:3::1]:5"))), "another network");
+    assert!(in_line(&wait(there("[2001:db8:1:3::1]:5"))), "another network");
     // The rest of the loopback range is counted: a tunnel may bring every player in from an address of their own there.
-    let tunnel: Vec<Waiting> = (0..JOINING_PER_ADDRESS).map(|i| door.wait(there(&format!("127.0.0.2:{}", 2000 + i)))).collect();
-    let _one_more = door.wait(there("127.0.0.2:9"));
+    let tunnel: Vec<Waiting> = (0..JOINING_PER_ADDRESS).map(|i| wait(there(&format!("127.0.0.2:{}", 2000 + i)))).collect();
+    let _one_more = wait(there("127.0.0.2:9"));
     assert!(!in_line(&tunnel[0]), "the oldest from one loopback address makes way");
     // This machine's own (a server's bots) and private addresses are not counted: after a restart, more come back at once than the limit.
     for at in ["127.0.0.1:5", "[::1]:5", "10.1.2.3:5", "172.16.0.1:5", "172.31.9.9:5", "192.168.1.4:5", "[fd00::1]:5"] {
-        let back: Vec<Waiting> = (0..JOINING_PER_ADDRESS + 1).map(|_| door.wait(there(at))).collect();
+        let back: Vec<Waiting> = (0..JOINING_PER_ADDRESS + 1).map(|_| wait(there(at))).collect();
         assert!(back.iter().all(in_line), "{at} is not counted");
     }
+}
+
+/// One address starts so many handshakes at once, then gets one back every so often. One more is
+/// given no place and starts no handshake, and it is said, once in a while. Another address, this
+/// machine's own and private ones are not held back; one IPv6 network is one address.
+#[tokio::test]
+async fn the_door_starts_so_many_handshakes_for_one_address() {
+    let there = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let door = Door::default();
+    let start = Instant::now();
+    let in_line = |w: &Waiting| door.line().iter().any(|(_, go)| Arc::ptr_eq(go, &w.go));
+    let first: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|_| door.wait(there("192.0.2.1:1000"), start))
+        .collect();
+    assert!(first.iter().all(in_line), "a full turn at once");
+    // One more at the same moment: no place, no handshake, and it is said.
+    let one_more = door.wait(there("192.0.2.1:1001"), start);
+    assert!(!in_line(&one_more) && one_more.shut && one_more.say);
+    assert!(
+        one_more
+            .until(async {
+                panic!("a handshake was started");
+            })
+            .await
+            .is_none()
+    );
+    // Said once in a while, not for every packet.
+    let again = door.wait(there("192.0.2.1:1002"), start);
+    assert!(again.shut && !again.say);
+    // Nothing back a moment before one is due; one then, and not two.
+    let almost = start + STARTS_EVERY - Duration::from_millis(1);
+    assert!(door.wait(there("192.0.2.1:1003"), almost).shut);
+    let back = door.wait(there("192.0.2.1:1004"), start + STARTS_EVERY);
+    assert!(in_line(&back));
+    assert!(
+        door.wait(there("192.0.2.1:1005"), start + STARTS_EVERY)
+            .shut,
+        "one back, not two"
+    );
+    // Left alone, the address has its full turn again.
+    drop((first, one_more, again, back));
+    let rested = start + STARTS_EVERY * STARTS_AT_ONCE as u32 + STARTS_EVERY;
+    let rest: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|_| door.wait(there("192.0.2.1:1006"), rested))
+        .collect();
+    assert!(rest.iter().all(in_line), "a full turn again");
+    assert!(door.wait(there("192.0.2.1:1007"), rested).shut);
+    // Another address is not held back, nor this machine's own and private ones.
+    assert!(in_line(&door.wait(there("192.0.2.2:9"), start)));
+    for at in ["127.0.0.1:5", "[::1]:5", "10.1.2.3:5"] {
+        let free: Vec<Waiting> = (0..STARTS_AT_ONCE + 1)
+            .map(|_| door.wait(there(at), start))
+            .collect();
+        assert!(free.iter().all(in_line), "{at} is not counted");
+    }
+    // One IPv6 network is one address; another is not held back.
+    let net = |i: usize| there(&format!("[2001:db8:1:2::{:x}]:5", i + 1));
+    let ones: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|i| door.wait(net(i), start))
+        .collect();
+    assert!(ones.iter().all(in_line));
+    assert!(
+        door.wait(there("[2001:db8:1:2:ffff::]:5"), start).shut,
+        "one network is one address"
+    );
+    assert!(
+        in_line(&door.wait(there("[2001:db8:1:3::1]:5"), start)),
+        "another network"
+    );
+    // A while after it was said, it is said again.
+    let later = start + STARTS_SAID_EVERY;
+    let _turns: Vec<Waiting> = (0..STARTS_AT_ONCE)
+        .map(|_| door.wait(there("192.0.2.1:1008"), later))
+        .collect();
+    assert!(
+        door.wait(there("192.0.2.1:1009"), later).say,
+        "said again after a while"
+    );
+}
+
+/// However many addresses send connection packets, no more than so many are kept. Full: those
+/// with every handshake back are forgotten, at most once every so often. Still full, and a new
+/// address waits: no address is given back a turn it used.
+#[test]
+fn too_many_addresses_are_kept_down_to_so_many() {
+    let at = |i: u32| IpAddr::V4(Ipv4Addr::from(i));
+    let mut starts = Starts::default();
+    let now = Instant::now();
+    for i in 0..STARTS_KEPT as u32 {
+        assert!(starts.start(at(i), now));
+    }
+    // Full: a new address isn't shut out (a flood of made-up addresses must
+    // not keep real players away), and isn't kept either.
+    assert!(
+        starts.start(at(u32::MAX), now),
+        "full, and none has a handshake back: let in uncounted"
+    );
+    assert!(
+        starts.start(at(u32::MAX - 1), now + Duration::from_millis(1)),
+        "not swept again so soon, still let in"
+    );
+    assert_eq!(starts.kept.len(), STARTS_KEPT);
+    // What is kept keeps its count: a turn is the most.
+    for from in starts.kept.keys().copied().collect::<Vec<_>>() {
+        for _ in 1..STARTS_AT_ONCE {
+            assert!(starts.start(from, now));
+        }
+        assert!(!starts.start(from, now), "{from} had its turn");
+    }
+    // A full turn later all are forgotten, and a new one gets its turn.
+    let later = now + STARTS_EVERY * STARTS_AT_ONCE as u32 + STARTS_EVERY;
+    assert!(starts.start(at(u32::MAX), later));
+    assert_eq!(starts.kept.len(), 1);
 }
 
 /// What the door counts, address by address.
@@ -3441,8 +3844,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let required = hub(&shared).fluxer.clone().filter(|o| o.required);
     // Files are offered only to a game that offered to take them.
     let streams = crate::world::accepted(mod_v1).is_some_and(|b| b & crate::world::STREAM_FILES != 0);
+    // FasterMP's own sounds only to a game that said it uses them.
+    let takes = crate::streams::Takes::of(crate::world::accepted(mod_v1).unwrap_or(0));
     let store = hub(&shared).streams.clone();
-    let offer = store.offer(streams);
+    let offer = store.offer(streams, takes);
     let catalogue = offer.as_ref().map(|o| o.json.clone());
     waiting.until(write_msg(&mut send, &ServerMsg::Challenge {
         nonce: tls::hex(&nonce),
@@ -3519,7 +3924,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Serialize the snapshot comparison and ID allocation with stream publication.
         // No network or disk waits while either lock is held.
         let _catalogue = if streams {
-            Some(store.admission(&offer)?)
+            Some(store.admission(&offer, takes)?)
         } else { None };
         // The pre-proof check is only a fast rejection. Reserve under this
         // lock together with admission, after proving the player's identity.
@@ -3553,6 +3958,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             id: next_id, players: others, world: world_for_peer(h.world_now(), bits.unwrap_or(0)),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
+            discord: h.discord,
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         // A Fluxer name is the account's, not a character name to claim.
@@ -3591,8 +3997,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Passed on to the other players, for a link to the profile.
         let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
         h.retire_things(id);
+        h.end_gesture(id);
         let admitted_at = Instant::now();
         let stale = h.peers.insert(id, Peer {
+            gesture: None,
             mobility: Default::default(),
             claimed_key,
             fluxer: account.clone(),
@@ -3755,6 +4163,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut street_limit=Allowance::new(Some(Limit{burst:4.,every:Duration::from_millis(350)}));
     let mut vehicle_paint = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut vehicle_looks = Allowance::new(Some(Limit { burst: 24.0, every: Duration::from_millis(150) }));
+    let mut invites = Allowance::new(Some(Limit { burst: 1.0, every: Duration::from_secs(4) }));
     let mut actions = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(500) }));
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
     let mut stars = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(250) }));
@@ -3777,6 +4186,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if stars.take() && level <= 6 {
                             hub(&shared).report_wanted(id, session, object, level);
                         }
+                    }
+                    ClientMsg::Gesture { other, token, action } => {
+                        let allowed = !matches!(action, crate::proto::GestureAction::Invite(_)) || invites.take();
+                        hub(&shared).gesture(id, session, other, token, action, allowed);
                     }
                     ClientMsg::Things { action } => {
                         if actions.take() { hub(&shared).thing_action(id, session, action); }
@@ -4046,6 +4459,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(match killer { Some(k) => format!("#{id} was killed by #{k}"), None => format!("#{id} died") });
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, false) { continue; }
+                        h.end_gesture(id);
                         if let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_died();
                         }
@@ -4060,6 +4474,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(format!("#{id} respawned"));
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, true) { continue; }
+                        h.end_gesture(id);
                         if let Some(p) = h.peers.get_mut(&id) {
                             p.anticheat.on_respawned(Instant::now());
                         }
@@ -4100,11 +4515,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     }
                 }
                 Ok(bytes) if crate::proto::decode_voice_marked(&bytes).is_some() => {
-                    if let Some((radio, seq, frame)) = crate::proto::decode_voice_marked(&bytes) {
+                    if let Some((key, seq, frame)) = crate::proto::decode_voice_marked(&bytes) {
                         // Only a server makes compact frames. One from a game is dropped:
                         // an older listener could not tell it apart.
                         if frame.first() == Some(&crate::proto::OPUS_VOICE_MARKER) { continue; }
-                        let others = hub(&shared).listeners(id, radio, Instant::now());
+                        let others = hub(&shared).listeners(id, key, Instant::now());
                         if others.is_empty() { continue; }
                         let forms = voice_forms(frame);
                         let packets = [VoiceForm::Legacy, VoiceForm::Dual, VoiceForm::Compact].map(|f|
@@ -4117,9 +4532,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                     }
                 }
-                Ok(bytes) if bytes.first() == Some(&crate::grapple::TAG) => {
-                    if grab_frames.take() && let Some(f) = crate::grapple::Frame::decode(&bytes)
-                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f)
+                Ok(bytes) if matches!(bytes.first(), Some(&crate::grapple::TAG | &crate::grapple::RENEW_TAG)) => {
+                    if grab_frames.take() && let Some((f, bytes, renew)) = crate::grapple::Frame::from_actor(bytes, negotiated)
+                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f, renew)
                     {
                         out.direct(&conn, Lane::Pose, bytes);
                     }
@@ -4311,6 +4726,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 if peer.things_ready!=Some(true) { h.retire_things(id); }
                                 h.sync_things();
                             }
+                            h.check_gesture(id);
                             // Standing still: one now and then (crate::idle). The
                             // server's own record above is kept up all the same.
                             let beat = match idle.state(&state, Instant::now()) {
@@ -4394,7 +4810,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     };
     // Away for a moment: hold the place until the same key comes back.
     writer.abort();
-    hub(&shared).reset_things(id, session, false);
+    {
+        let mut h = hub(&shared);
+        if h.reset_things(id, session, false) { h.end_gesture(id); }
+    }
     let mine = |h: &Hub| h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id());
     if proven && ended == "away for a moment" {
         let until = Instant::now() + AWAY_HOLD;
@@ -4513,6 +4932,9 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
     let id = me.id;
     let (handed, removed, scripts) = {
         let mut h = hub(shared);
+        if h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection) {
+            h.end_gesture(id);
+        }
         let Some(peer) = take_if_current(&mut h.peers, id, |p| p.conn.stable_id() == connection) else { return false };
         h.retire_things(id);
         let zone = peer.zone;
@@ -4540,7 +4962,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::GRAPPLE_RENEW | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);
@@ -4597,7 +5019,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
         console: Some(crate::proto::console::ALL),
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
-        same_build: None,
+        same_build: None, discord: None,
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
     let all: Vec<_> = (0..4992u32).map(|i| NetObject { auto_place: false,
@@ -4840,7 +5262,7 @@ mod car_looks_tests {
         assert!(!upload.parts_complete);
         let mut hello = ServerMsg::Welcome { console: None, id: 3, players: vec![], world: World::default(),
             objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
-            mod_v1: None, vehicle_looks: Some(true), same_build: None };
+            mod_v1: None, vehicle_looks: Some(true), same_build: None, discord: None };
         project_looks(&mut hello, old);
         let ServerMsg::Welcome { objects, .. } = hello else { panic!() };
         assert_eq!(objects[0].looks.as_ref(), Some(&upload));

@@ -8,6 +8,10 @@
 //! resource is told (`state`) is only what the game has done: an off whose
 //! undoing still fails is not off yet.
 //!
+//! Switching it on also heals the player to full health, once: the
+//! character in hand then, or the first one there is. A heal that fails is
+//! tried again while it stays on; turning it off first calls it off.
+//!
 //! A resource's `ped.set` (see [`crate::ped_flags`]) is the other way to ask
 //! for it: one protection for both, on while either asks.
 
@@ -61,6 +65,8 @@ trait Game {
     fn set(&mut self, ped: Guid, on: bool) -> Option<()>;
     /// Whether it is still there: None if it could not be read.
     fn exists(&mut self, ped: Guid) -> Option<bool>;
+    /// Heals it to full health (nothing for a dead one): None if it failed.
+    fn heal(&mut self, ped: Guid) -> Option<()>;
 }
 
 /// The character god mode is on.
@@ -81,10 +87,15 @@ pub struct God {
     held: Option<Held>,
     /// Characters it was set on whose undoing hasn't worked yet.
     undo: Vec<Guid>,
+    /// The `god` resource switched it on: a heal to full health is owed.
+    /// Not for `ped.set`, which only keeps a character from harm.
+    heal: bool,
 }
 
 impl God {
     pub fn want(&mut self, on: bool) {
+        // Owed on a switch from off to on, not when on is asked again.
+        self.heal = on && (self.heal || !self.want);
         self.want = on;
     }
 
@@ -155,6 +166,9 @@ impl God {
                 None => {}
             },
         }
+        if self.heal && g.heal(ped).is_some() {
+            self.heal = false;
+        }
     }
 
     /// Whether what is wanted is done: on once the character is set (or
@@ -218,6 +232,9 @@ impl Game for Live<'_> {
     fn exists(&mut self, ped: Guid) -> Option<bool> {
         crate::world::existence(self.0, ped)
     }
+    fn heal(&mut self, ped: Guid) -> Option<()> {
+        crate::combat::heal_full(self.0, ped)
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +255,8 @@ mod tests {
         failing: bool,
         unreadable: bool,
         sets: usize,
+        /// Characters healed, in order.
+        healed: Vec<u64>,
     }
 
     impl Game for Fake {
@@ -255,12 +274,67 @@ mod tests {
         fn exists(&mut self, ped: Guid) -> Option<bool> {
             (!self.failing).then(|| !self.gone.contains(&ped.low))
         }
+        fn heal(&mut self, ped: Guid) -> Option<()> {
+            (!self.failing).then(|| self.healed.push(ped.low))
+        }
     }
 
     impl Fake {
         fn on(&self, ped: Guid) -> bool {
             self.invincible.get(&ped.low) == Some(&true)
         }
+    }
+
+    #[test]
+    fn switching_it_on_heals_once() {
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        assert_eq!(game.healed, [A.low]);
+        // Asked again while on, and the refresh: no more heals.
+        g.want(true);
+        g.step(&mut game, Some(A), t + REFRESH);
+        g.step(&mut game, Some(B), t + REFRESH);
+        assert_eq!(game.healed, [A.low]);
+        // Off and on again: healed again.
+        g.want(false);
+        g.step(&mut game, Some(B), t + REFRESH);
+        g.want(true);
+        g.step(&mut game, Some(B), t + REFRESH);
+        assert_eq!(game.healed, [A.low, B.low]);
+    }
+
+    #[test]
+    fn the_heal_waits_for_a_character_and_retries_a_failure() {
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        g.want(true);
+        g.step(&mut game, None, t);
+        assert!(game.healed.is_empty(), "no character yet");
+        game.failing = true;
+        g.step(&mut game, Some(A), t);
+        assert!(game.healed.is_empty());
+        game.failing = false;
+        g.step(&mut game, Some(A), t);
+        assert_eq!(game.healed, [A.low], "tried again once it can be");
+        // Off before a heal worked: it is not owed any more.
+        g.want(false);
+        g.step(&mut game, Some(A), t);
+        game.failing = true;
+        g.want(true);
+        g.step(&mut game, Some(A), t);
+        g.want(false);
+        game.failing = false;
+        g.step(&mut game, Some(A), t);
+        assert_eq!(game.healed, [A.low]);
+    }
+
+    #[test]
+    fn ped_set_alone_heals_nothing() {
+        let (mut g, mut game, t) = (God::default(), Fake::default(), Instant::now());
+        g.also(true);
+        g.step(&mut game, Some(A), t);
+        assert!(game.on(A));
+        assert!(game.healed.is_empty());
     }
 
     #[test]

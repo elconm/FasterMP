@@ -4,7 +4,7 @@
 
 Edit the file in the working folder, then restart. A matching command-line flag wins.
 Use `--config other.toml` to select a different file; it must exist. Unknown keys
-stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]`, `[admin_tag]`, `[convars]` and `[convars_players]`.
+stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]`, `[admin_tag]`, `[convars]`, `[convars_players]` and `[discord]`.
 
 Defaults below mean **key omitted**. The [template](../../apps/sixm-server/server.toml)
 written by `sixm-server init` makes three important choices: home, **32** players
@@ -275,6 +275,22 @@ with `console_access(id)` on the server and `console_access()` on the client.
 | `console.moves` | string | `"all"` | FasterMP's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
 | `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
 | `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
+
+## Discord
+
+The optional `[discord]` table. Without it, a player's Discord shows SixM and
+never your server. With your own Discord application, your client scripts can
+show your server's name and their own words on the profiles of players here
+([`discord.presence`](../modding/reference.md#client)). Make the application in
+Discord's developer portal; its name is what profiles show, and its Rich
+Presence art assets are the images scripts can name. Only players who turned
+on **Let servers show their own status on Discord** (off by default) show it;
+the others show SixM's words, or nothing if they turned Discord off. Older
+games ignore it.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `discord.app` | string | unset | Your Discord application ID (digits). Anything else stops startup. | `"1374503052933075015"` |
 
 ## A welcome message and your own blocked names
 

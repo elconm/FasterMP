@@ -1575,6 +1575,8 @@ pub mod fire {
         m.call(crate::natives::fire::ADD_EXPLOSION_WITH_USER_VFX, &Args::new().vector(p0).int(p1).int(p2).float(p3).int(p4).bool(p5).float(p6)).map(|_| ())
     }
     /// `void ADD_EXPLOSION(Vector3 p0, int p1, float p2, bool p3, bool p4, float p5)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn add_explosion(m: &Mod, p0: Vector3, p1: i32, p2: f32, p3: bool, p4: bool, p5: f32) -> Option<()> {
         m.call(crate::natives::fire::ADD_EXPLOSION, &Args::new().vector(p0).int(p1).float(p2).bool(p3).bool(p4).float(p5)).map(|_| ())
     }

@@ -76,10 +76,8 @@ impl State {
 
     fn finish(&mut self, now: Instant, tick: Duration) -> Option<String> {
         self.active = false;
-        let previous = self.last.take();
-        if self.joined { self.last = Some(now); }
-        let Some(last) = previous.filter(|_| self.joined) else {
-            // Not joined: start over, with the list's memory kept.
+        // Counted joined or not: `costs` in F9 compares the two.
+        let Some(last) = self.last.replace(now) else {
             let mut parts = std::mem::take(&mut self.window.parts);
             parts.clear();
             self.window = Window { parts, ..Default::default() };
@@ -94,23 +92,73 @@ impl State {
         w.frames += 1;
         if w.elapsed < Duration::from_secs(5) { return None; }
         let mut parts = std::mem::take(&mut w.parts);
-        let report = if u128::from(w.frames) * 1_000_000_000 < 15 * w.elapsed.as_nanos()
+        let fps = w.frames as f64 / w.elapsed.as_secs_f64();
+        let avg = |d: Duration| d.as_secs_f64() * 1000. / w.frames as f64;
+        parts.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
+        let list = |n: usize| parts.iter().take(n).map(|(name, d)| {
+            format!("{}={:.2}", name.replace(['/', ' '], "_"), avg(*d))
+        }).collect::<Vec<_>>().join(" ");
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+            "{} ticks a second over {:.1} s ({}), {:.1} ms apart, worst {} ms, ours {:.2} ms a tick, {} repeat ticks in a frame skipped: {}",
+            fps.round(), w.elapsed.as_secs_f64(), if self.joined { "joined" } else { "not joined" },
+            1000. / fps, w.worst.as_millis(), avg(w.ours),
+            REPEATS.swap(0, std::sync::atomic::Ordering::Relaxed), list(12)));
+        let report = if self.joined && u128::from(w.frames) * 1_000_000_000 < 15 * w.elapsed.as_nanos()
             && self.sent.is_none_or(|t| now - t >= Duration::from_secs(30))
         {
             self.sent = Some(now);
-            let fps = w.frames as f64 / w.elapsed.as_secs_f64();
-            let avg = |d: Duration| d.as_secs_f64() * 1000. / w.frames as f64;
-            parts.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
-            let top = parts.iter().take(5).map(|(name, d)| {
-                format!("{}={:.2}", name.replace(['/', ' '], "_"), avg(*d))
-            }).collect::<Vec<_>>().join(" ");
-            Some(format!("ev=low_fps fps={fps:.2} shown={} ours_ms={:.2} worst_frame_ms={} parts={top}",
-                self.shown, avg(w.ours), w.worst.as_millis()))
+            Some(format!("ev=low_fps fps={fps:.2} shown={} ours_ms={:.2} worst_frame_ms={} parts={}",
+                self.shown, avg(w.ours), w.worst.as_millis(), list(5)))
         } else { None };
         parts.clear();
         self.window = Window { parts, ..Default::default() };
         report
     }
+}
+
+/// The game's frame of the last tick that ran. The runner may call the tick
+/// more than once a frame (larp: once per script collection, about twice):
+/// everything sixm does is per frame, so a second tick in the same frame is
+/// skipped. `SIXM_EVERY_TICK=1` runs every tick as before.
+static FRAME: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+static REPEATS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// False for a tick in a frame that already had one (`frame` from
+/// GET_FRAME_COUNT; none: every tick runs).
+pub fn first_in_frame(frame: Option<u32>) -> bool {
+    static EVERY: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SIXM_EVERY_TICK").as_deref() == Ok("1"));
+    if *EVERY { return true; }
+    let mut last = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    if repeat(&mut last, frame) {
+        REPEATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+fn repeat(last: &mut Option<u32>, frame: Option<u32>) -> bool {
+    if frame.is_some() && *last == frame { return true; }
+    *last = frame;
+    false
+}
+
+#[test]
+fn a_second_tick_in_a_frame_is_a_repeat() {
+    let mut last = None;
+    assert!(!repeat(&mut last, Some(7)));
+    assert!(repeat(&mut last, Some(7)));
+    assert!(!repeat(&mut last, Some(8)));
+    assert!(!repeat(&mut last, None) && !repeat(&mut last, None), "no frame count: every tick runs");
+}
+
+/// The last 5 s window, joined or not, for `costs` in F9.
+static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// `costs` in F9: the frame rate and what sixm's own tick took, by part.
+pub fn command() -> String {
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        .unwrap_or_else(|| "no 5 s window yet: try again in a few seconds".to_owned())
 }
 
 pub fn end(start: Option<Instant>) {

@@ -189,7 +189,7 @@ struct Args {
     /// A PNG the list shows for it: square, 128×128 recommended, at most 256×256 and 16 KiB.
     #[arg(long)]
     icon: Option<String>,
-    /// Where players reach it, `host[:port]`, when not where its heartbeats come from (a tunnel).
+    /// Where players reach it, `host[:port]` or `[ipv6]:port`, when not where its heartbeats come from (a tunnel).
     #[arg(long)]
     public: Option<String>,
     /// The server's key file, what the list knows it by (made if missing).
@@ -388,6 +388,7 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
         Ok(Some(c)) => {
             if let Err(e) = c.rules(file) { problems.push(e); }
             if let Err(e) = c.admin_tag() { problems.push(e); }
+            if let Err(e) = c.discord() { problems.push(e); }
             if let Err(e) = c.convars() { problems.push(e); }
             config::apply(args, given, c);
         }
@@ -491,6 +492,7 @@ fn main() {
     let mut admin_tag = config::AdminTag::default();
     let mut convars = config::Convars::default();
     let mut console = larp_net::proto::ConsoleAccess::default();
+    let mut discord = None;
     if args.command.is_none() {
         // The first start, opened by hand: ask, and write the settings.
         if std::env::args_os().len() == 1 && !config_path.exists() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -516,6 +518,10 @@ fn main() {
                     Err(e) => return stop(e),
                 };
                 console = c.console();
+                discord = match c.discord() {
+                    Ok(d) => d,
+                    Err(e) => return stop(e),
+                };
                 config::apply(&mut args, &given, c);
             }
             Ok(None) => println!("{} no {} here: the defaults and flags (`sixm-server init` writes one)", stamp(), config_path.display()),
@@ -641,7 +647,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, convars, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat.unwrap_or_default().into()), character_names, rules, fluxer, console) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, convars, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat.unwrap_or_default().into()), character_names, rules, fluxer, (console, discord)) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -1162,12 +1168,36 @@ fn an_icon_is_read_only_when_the_list_would_take_it() {
 }
 
 fn public_address(args: &Args) -> Result<(Option<String>, u16), String> {
-    Ok(match &args.public {
-        None => (None, 0),
-        Some(p) => match p.rsplit_once(':') {
-            Some((h, port)) if !h.contains(':') => (Some(h.to_owned()), port.parse::<u16>().map_err(|_| format!("--public {p}: the port"))?),
-            _ => (Some(p.clone()), 0),
-        },
+    match &args.public {
+        None => Ok((None, 0)),
+        Some(p) => split_public(p).map(|(host, port)| (Some(host), port)),
+    }
+}
+
+/// `--public`'s host and port, 0 for the port it binds. An IPv6 address in
+/// brackets (`[2001:db8::1]:30120`, as players type it) loses its brackets:
+/// the list takes a host or an ip and writes them back in the join itself. A
+/// bare IPv6 address has no port.
+fn split_public(p: &str) -> Result<(String, u16), String> {
+    let bad_port = || format!("--public {p}: the port");
+    if let Some(rest) = p.strip_prefix('[') {
+        let (ip, after) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("--public {p}: no closing ]"))?;
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("--public {p}: brackets hold an IPv6 address"));
+        }
+        if after.is_empty() {
+            return Ok((ip.to_owned(), 0));
+        }
+        let port = after.strip_prefix(':').and_then(|t| t.parse::<u16>().ok());
+        return Ok((ip.to_owned(), port.ok_or_else(bad_port)?));
+    }
+    Ok(match p.rsplit_once(':') {
+        Some((h, text)) if !h.contains(':') => {
+            (h.to_owned(), text.parse::<u16>().map_err(|_| bad_port())?)
+        }
+        _ => (p.to_owned(), 0),
     })
 }
 
@@ -1253,7 +1283,7 @@ fn serve(
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
     fluxer: larp_net::server::FluxerOptions,
-    console: larp_net::proto::ConsoleAccess,
+    (console, discord): (larp_net::proto::ConsoleAccess, Option<u64>),
 ) -> Option<restart::Prepared> {
     // A new build that ended before it had started last time gives way.
     restart::starting();
@@ -1274,7 +1304,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, console, fluxer: Some(fluxer.clone()), anticheat, ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, console, discord, fluxer: Some(fluxer.clone()), anticheat, ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
@@ -1352,9 +1382,10 @@ fn serve(
             println!("{} games in your home won't see it by themselves (too many servers on this PC)", stamp());
         }
         let mut near_beat = tokio::time::interval(Duration::from_secs(3));
-        // On the list: a heartbeat now and every 30 s (a request of its own,
-        // off the server's threads).
-        let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
+        // On the list: a heartbeat now, then as often as the list's answer
+        // asks (`beat_every`: every 90 s on today's list, 30 s on one that
+        // doesn't say); a request of its own, off the server's threads.
+        let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_OLD);
         let mut last_beat: Option<tokio::time::Instant> = None;
         // The last thing said about the icon.
         let mut icon_said: Option<String> = None;
@@ -1444,6 +1475,8 @@ fn serve(
                 }
                 _ = beats.tick(), if reach.on_list() && !reach.waiting() => {
                     last_beat = Some(tokio::time::Instant::now());
+                    // The slowest rate every list that answered allows.
+                    let mut every: Option<Duration> = None;
                     for (to, last, mode) in &mut entries {
                         let mut listing = entry(to, *mode);
                         // Seen on the list before it goes.
@@ -1484,6 +1517,8 @@ fn serve(
                         // Said when it changes: listed, or why not.
                         let now = match said {
                             Ok(body) => {
+                                let e = larp_net::list::beat_every(&body);
+                                every = Some(every.map_or(e, |x| x.min(e)));
                                 // Where it is listed is kept, not shown.
                                 if let Some(at) = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["join"].as_str().map(str::to_owned)) {
                                     reach.listed(&at);
@@ -1496,6 +1531,14 @@ fn serve(
                             println!("{} {now}", stamp());
                             *last = Some(now);
                         }
+                    }
+                    // Failed beats keep the rate; a list that answers sets it.
+                    if let Some(every) = every
+                        && every != beats.period()
+                    {
+                        // From when this beat started, not when its answers came back.
+                        let from = last_beat.unwrap_or_else(tokio::time::Instant::now);
+                        beats = tokio::time::interval_at(from + every, every);
                     }
                 }
                 line = lines.recv(), if console => match line {
@@ -2413,6 +2456,51 @@ fn bot(
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod public_tests {
+    use super::*;
+
+    fn public(p: &str) -> Result<(Option<String>, u16), String> {
+        public_address(&Args::parse_from(["sixm-server", "--public", p]))
+    }
+
+    #[test]
+    fn a_public_address_is_split_into_host_and_port() {
+        assert_eq!(
+            public("example.com:12345"),
+            Ok((Some("example.com".into()), 12345))
+        );
+        assert_eq!(
+            public("203.0.113.10"),
+            Ok((Some("203.0.113.10".into()), 0)),
+            "no port: the one it binds"
+        );
+        assert!(public("example.com:port").is_err());
+        // A bare IPv6 address has no port: all of it is the host.
+        assert_eq!(public("2001:db8::1"), Ok((Some("2001:db8::1".into()), 0)));
+    }
+
+    #[test]
+    fn an_ipv6_address_in_brackets_keeps_its_port_and_loses_the_brackets() {
+        // The list takes a host or an ip, never brackets, and writes them back itself.
+        assert_eq!(
+            public("[2001:db8::1]:30121"),
+            Ok((Some("2001:db8::1".into()), 30121))
+        );
+        assert_eq!(public("[2001:db8::1]"), Ok((Some("2001:db8::1".into()), 0)));
+        assert!(public("[2001:db8::1]:port").is_err());
+        assert!(
+            public("[2001:db8::1]30121").is_err(),
+            "a port needs its colon"
+        );
+        assert!(public("[2001:db8::1").is_err(), "no closing bracket");
+        assert!(
+            public("[example.com]:30121").is_err(),
+            "brackets hold an IPv6 address"
+        );
     }
 }
 

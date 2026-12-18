@@ -42,8 +42,9 @@ export async function GET(request) {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      // Browsers and Vercel's edge keep it 5 s: the list is not hammered.
-      "Cache-Control": cacheable ? "public, max-age=5, s-maxage=5" : "no-store",
+      // Browsers and Vercel's edge keep it 30 s (and serve the old copy for
+      // 60 s more while a fresh one is made): each miss is a paid function call.
+      "Cache-Control": cacheable ? "public, max-age=30, s-maxage=30, stale-while-revalidate=60" : "no-store",
     },
   });
 }

@@ -176,10 +176,10 @@ fn connected(name: &str, game: impl FnOnce(&mut Game)) -> (Vm, Mod, Rc<RefCell<S
     let m = Mod::new(&API, "car-keys-test").unwrap();
     let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
     let shared = Rc::new(RefCell::new(Shared::default()));
-    shared.borrow_mut().view = Some(View {
+    shared.borrow_mut().view = Some(std::sync::Arc::new(View {
         id: Some(1),
         ..View::default()
-    });
+    }));
     super::car_api(&vm, &m).unwrap();
     super::car_functions(&vm, &shared, &m).unwrap();
     (vm, m, shared)
@@ -448,7 +448,14 @@ fn shared_car(shared: &Rc<RefCell<Shared>>, id: u32, car: [u64; 2], owner: u32) 
         owner_epoch: 0,
         looks: None,
     };
-    shared.borrow_mut().view.as_mut().unwrap().objects.insert(id, object.clone());
+    shared
+        .borrow_mut()
+        .view
+        .as_mut()
+        .map(std::sync::Arc::make_mut)
+        .unwrap()
+        .objects
+        .insert(id, object.clone());
     crate::objects::bind_for_test(&object, Guid { low: car[0], high: car[1] });
 }
 
@@ -513,7 +520,7 @@ fn a_car_another_player_drives_is_refused() {
     // Player 2 says they are at the wheel of the same shared car.
     {
         let mut s = shared.borrow_mut();
-        let view = s.view.as_mut().unwrap();
+        let view = std::sync::Arc::make_mut(s.view.as_mut().unwrap());
         view.players.insert(
             2,
             PlayerInfo {
@@ -532,7 +539,14 @@ fn a_car_another_player_drives_is_refused() {
         view.states.insert(2, (state, Instant::now()));
     }
     refused(&vm, NOT_OURS, "driven by player 2");
-    shared.borrow_mut().view.as_mut().unwrap().states.remove(&2);
+    shared
+        .borrow_mut()
+        .view
+        .as_mut()
+        .map(std::sync::Arc::make_mut)
+        .unwrap()
+        .states
+        .remove(&2);
     allowed(&vm, "player 2 got out");
     crate::objects::unbind_for_test(9433);
     crate::car_keys::release("keys-remote");

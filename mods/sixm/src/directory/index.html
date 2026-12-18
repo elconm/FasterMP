@@ -90,6 +90,21 @@
       <p class="community">Help, bug reports and news: <strong data-community>fluxer.gg/vqpUIvta</strong></p>
     </aside>
   </section>
+  <section class="welcome files" id="files" data-menu-screen="files" aria-labelledby="filesTitle" hidden>
+    <div class="welcome-form">
+      <p class="welcome-kicker">FasterMP &middot; Server files</p>
+      <h2 id="filesTitle">Download files?</h2>
+      <p id="filesCopy"></p>
+      <p id="filesThen"></p>
+      <div class="welcome-actions files-actions">
+        <button class="primary" id="filesDownload" type="button" data-menu-focus>Download</button>
+        <button class="secondary" id="filesWithout" type="button">Join without them</button>
+        <button class="secondary" id="filesLeave" type="button">Leave this server</button>
+        <button class="secondary" id="filesLater" type="button">Not now</button>
+      </div>
+      <small id="filesNote">Not now leaves the question open: F8 asks again, or answer with <code>streams</code> in the console (F9).</small>
+    </div>
+  </section>
   <main id="guide" class="menu-guide" data-menu-screen="guide" aria-labelledby="guideTitle" hidden>
     <header><div><h1 id="guideTitle">Player guide</h1><p>Everything you need, from your first join.</p></div>
       <button class="quiet" id="guideBack" data-menu-focus type="button">Go back <kbd>Esc</kbd></button></header>
@@ -175,6 +190,7 @@
       <div class="voiceSetting"><div><label for="genAutojoin">Join the last server at start</label><small>Once your world is up, FasterMP goes back to the server you were in last. Not in story mode.</small></div><input type="checkbox" id="genAutojoin" class="toggle" role="switch"></div>
       <div class="voiceSetting"><div><label for="genPings">Show ping to servers</label><small>Asks each listed server how far it is while the browser is open. That shows them your internet address, as joining does.</small></div><input type="checkbox" id="genPings" class="toggle" role="switch"></div>
       <div class="voiceSetting" id="genDiscordRow"><div><label for="genDiscord">Show FasterMP on Discord</label><small>Your Discord status shows you playing FasterMP, online or in story mode.</small></div><input type="checkbox" id="genDiscord" class="toggle" role="switch"></div>
+      <div class="voiceSetting" id="genDiscordServersRow"><div><label for="genDiscordServers">Let servers show their own status on Discord</label><small>A server with its own Discord application then shows its name and whatever its scripts choose.</small></div><input type="checkbox" id="genDiscordServers" class="toggle" role="switch"></div>
       <div class="voiceSetting"><div><label id="genModeLabel">Game mode</label><small id="genModeHint">Online is for servers. Story mode plays the story on your own, or on a story server with others. The game starts in the mode chosen here.</small></div><div class="setValue"><div class="segment" role="group" aria-labelledby="genModeLabel"><button id="genOnline" type="button" aria-pressed="true">Online</button><button id="genStory" type="button" aria-pressed="false">Story mode</button></div></div></div>
       <div class="voiceSetting confirm" id="genModeAsk" hidden><div><label>Switch now?</label><small>Switching reloads your last save and leaves the server.</small></div><div class="setValue"><button id="genModeNo" type="button" class="quiet">No</button><button id="genModeYes" type="button" class="primary small">Yes, switch</button></div></div>
       <h3 class="setGroup">Updates</h3>

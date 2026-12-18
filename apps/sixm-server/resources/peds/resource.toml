@@ -1,6 +1,6 @@
 # F3 or /ped: vehicles, characters and optional local tools.
 description = "Player menu: F3 or /ped (vehicles and peds), /ped reset"
-version = "2.1"
+version = "2.3"
 server_scripts = ["server.luau"]
 client_scripts = ["menu.luau", "client.luau"]
 ui_page = "ui/index.html"

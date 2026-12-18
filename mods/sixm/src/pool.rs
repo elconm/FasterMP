@@ -86,6 +86,12 @@ pub(crate) fn title_if_there() -> Option<usize> {
     kept(&BASE, find_title)
 }
 
+/// [`title_if_there`] that gives up between regions once `stop` is set (a search off the game's
+/// threads that an unload must not wait out). Stopped: None, though the title may be there.
+pub(crate) fn title_unless_stopped(stop: &AtomicBool) -> Option<usize> {
+    kept(&BASE, || find_title_until(stop))
+}
+
 /// [`title`] for ticks: one found before, or under larp's name for it. Never
 /// looks through memory.
 pub(crate) fn title_at_hand() -> Option<usize> {
@@ -111,11 +117,18 @@ fn named() -> Option<usize> {
 
 /// Walks all of memory where the title has another name: not for ticks.
 fn find_title() -> Option<usize> {
+    find_title_until(&AtomicBool::new(false))
+}
+
+fn find_title_until(stop: &AtomicBool) -> Option<usize> {
     if let Some(base) = named() { return Some(base); }
     // Under another name, or mapped by hand.
     let mut at = 0x1_0000;
     let mut last = 0;
     while let Some(r) = query(at) {
+        if stop.load(Relaxed) {
+            return None;
+        }
         if r.state != 0x1_0000 && r.allocation != last {
             last = r.allocation;
             if is_title(last) {
@@ -613,5 +626,18 @@ mod found {
         assert_eq!(kept(&slot, || None), None);
         assert_eq!(kept(&slot, || Some(7)), Some(7), "an early miss was kept");
         assert_eq!(kept(&slot, || panic!("looked again")), Some(7));
+    }
+}
+
+#[cfg(test)]
+mod search_stop {
+    use std::sync::atomic::AtomicBool;
+
+    /// A search told to stop ends before its first region: an unload never waits out a walk.
+    #[test]
+    fn a_stopped_search_ends_at_once() {
+        let started = std::time::Instant::now();
+        assert_eq!(super::find_title_until(&AtomicBool::new(true)), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
     }
 }

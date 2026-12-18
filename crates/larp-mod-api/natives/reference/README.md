@@ -23,7 +23,7 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [DRAW](DRAW.md) | 86 | 19 | 1 | 0 |
 | [ENTITY](ENTITY.md) | 514 | 160 | 14 | 5 |
 | [EVENT](EVENT.md) | 43 | 14 | 0 | 0 |
-| [FIRE](FIRE.md) | 38 | 16 | 0 | 0 |
+| [FIRE](FIRE.md) | 38 | 16 | 1 | 0 |
 | [FLOCK](FLOCK.md) | 7 | 4 | 0 | 0 |
 | [GRAPHICS](GRAPHICS.md) | 371 | 73 | 6 | 1 |
 | [HUD](HUD.md) | 88 | 41 | 0 | 2 |

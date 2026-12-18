@@ -48,8 +48,41 @@ jobs:
             ${{ runner.temp }}/ps5/sixm-bridge-ps5.elf.sha256
           retention-days: 3
 
+  # The server for Linux, built beside the release from the same commit: one binary that writes
+  # its folder at the first start, as sixm-server.exe does. A failure here doesn't stop the
+  # release: it goes out without the Linux server.
+  linux:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the server
+        run: cargo build --locked --release -p sixm-server
+      - name: Pack it
+        run: |
+          out="$RUNNER_TEMP/linux"
+          mkdir -p "$out/sixm-server"
+          cp target/release/sixm-server "$out/sixm-server/"
+          chmod +x "$out/sixm-server/sixm-server"
+          tar -C "$out" -czf "$out/sixm-server-linux-x64.tar.gz" sixm-server
+          # The same program under the name the server's own updater fetches (restart.rs asset_name).
+          cp target/release/sixm-server "$out/sixm-server-linux-x86_64"
+          (cd "$out" && sha256sum sixm-server-linux-x64.tar.gz sixm-server-linux-x86_64 > linux.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-server
+          path: |
+            ${{ runner.temp }}/linux/sixm-server-linux-x64.tar.gz
+            ${{ runner.temp }}/linux/sixm-server-linux-x86_64
+            ${{ runner.temp }}/linux/linux.sha256
+          retention-days: 3
+
   release:
-    needs: ps5
+    needs: [ps5, linux]
     # Goes on when the PS5 build failed (the PC release goes out without it), never when the run
     # was cancelled.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
@@ -134,6 +167,32 @@ jobs:
           if ($want -ne $have) { Write-Host "The PS5 bridge doesn't match its checksum: the release goes out without it."; exit 0 }
           Copy-Item -LiteralPath $elf, $sum -Destination release-out
 
+      - name: Fetch the Linux server built beside this job
+        id: linux_fetch
+        if: ${{ needs.linux.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-server
+          path: ${{ runner.temp }}\linux-in
+
+      - name: Take the Linux server if it arrived whole
+        if: ${{ steps.linux_fetch.outcome == 'success' }}
+        run: |
+          $in = Join-Path $env:RUNNER_TEMP 'linux-in'
+          $sum = Join-Path $in 'linux.sha256'
+          $files = 'sixm-server-linux-x64.tar.gz', 'sixm-server-linux-x86_64'
+          if (-not (Test-Path $sum -PathType Leaf)) { Write-Host 'No Linux server: the release goes out without it.'; exit 0 }
+          $want = @{}
+          Get-Content $sum | ForEach-Object { $h, $n = $_ -split '\s+\*?', 2; if ($n) { $want[$n.Trim()] = $h.ToLower() } }
+          foreach ($f in $files) {
+            $p = Join-Path $in $f
+            if (-not (Test-Path $p -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower() -ne $want[$f]) {
+              Write-Host "The Linux server ($f) is missing or doesn't match its checksum: the release goes out without it."; exit 0
+            }
+          }
+          foreach ($f in $files) { Copy-Item -LiteralPath (Join-Path $in $f) -Destination release-out }
+
       - name: Sign the update
         env:
           RELEASE_KEY: ${{ secrets.SIXM_RELEASE_KEY }}
@@ -144,7 +203,8 @@ jobs:
           [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:RELEASE_KEY))
           try {
             # The PS5 bridge's hash goes in the signed manifest (servers), when it was built.
-            $more = @(Get-Item release-out\sixm-bridge-ps5.elf -ErrorAction SilentlyContinue | ForEach-Object FullName)
+            # And the Linux server's, so a Linux host's `restart` can update to it.
+            $more = @(Get-Item release-out\sixm-bridge-ps5.elf, release-out\sixm-server-linux-x86_64 -ErrorAction SilentlyContinue | ForEach-Object FullName)
             $said = & target\release\examples\sign-update.exe $key '${{ steps.plan.outputs.build }}' release-out\sixm.dll release-out @more
             if ($LASTEXITCODE) { throw 'Signing failed.' }
             $public = ([regex]::Match(($said -join "`n"), 'public key (\w+)')).Groups[1].Value
@@ -170,7 +230,7 @@ jobs:
           }
           $voice.Dispose()
           Set-Location release-out
-          $ps5 = @(Get-Item sixm-bridge-ps5.elf -ErrorAction SilentlyContinue | ForEach-Object Name)
+          $ps5 = @(Get-Item sixm-bridge-ps5.elf, sixm-server-linux-x64.tar.gz, sixm-server-linux-x86_64 -ErrorAction SilentlyContinue | ForEach-Object Name)
           Get-FileHash (@('sixm.dll', 'sixm-server.exe', 'sixm_host.dll', 'sixm-voice-resource.zip', 'sixm-mod-p11.zip', 'sixm-server-p11.zip', 'SixM-Windows-Launcher.zip', 'update.json', 'update.sig') + $ps5) |
             ForEach-Object { $_.Hash.ToLower() + ' *' + (Split-Path $_.Path -Leaf) } | Set-Content -Encoding ascii SHA256SUMS.txt
 
@@ -189,7 +249,7 @@ jobs:
         if: ${{ !inputs.dry_run }}
         run: |
           Set-Location release-out
-          $ps5 = @(Get-Item sixm-bridge-ps5.elf, sixm-bridge-ps5.elf.sha256 -ErrorAction SilentlyContinue | ForEach-Object Name)
+          $ps5 = @(Get-Item sixm-bridge-ps5.elf, sixm-bridge-ps5.elf.sha256, sixm-server-linux-x64.tar.gz, sixm-server-linux-x86_64 -ErrorAction SilentlyContinue | ForEach-Object Name)
           gh release create '${{ steps.plan.outputs.tag }}' --repo '${{ github.repository }}' `
             --target '${{ steps.plan.outputs.commit }}' --title '${{ steps.plan.outputs.title }}' `
             --notes-file ..\.github\release-notes.md `

@@ -182,7 +182,7 @@ pub fn forget_asked() {
 
 /// The car a call names: the shared car `obj`, bound here, or the one our
 /// player is in.
-fn find(m: &Mod, view: &View, obj: Option<u32>) -> Result<Guid, Refused> {
+pub(crate) fn find(m: &Mod, view: &View, obj: Option<u32>) -> Result<Guid, Refused> {
     match obj {
         Some(id) => {
             if view

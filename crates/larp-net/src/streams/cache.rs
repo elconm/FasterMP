@@ -158,9 +158,20 @@ fn prepare(root:&Path,rows:&[Row])->io::Result<File> {
     Ok(held)
 }
 
+/// A download waiting for the player's yes: what a browser asks them.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Prompt {
+    /// What the answer must name ([`Downloads::answer`]).
+    pub code:String,
+    /// Needed to join: the player can download them or leave, not join without.
+    pub required:bool,
+    pub files:usize,
+    pub bytes:u64,
+}
+
 #[derive(Default)]
 struct State {
-    prompt:Option<(String,bool)>,
+    prompt:Option<Prompt>,
     approved:bool,
     required:bool,
     activity:Option<(Instant,u64)>,
@@ -201,15 +212,26 @@ impl Downloads {
     }
     pub fn answer(&self,choice:&str,token:&str)->Result<(),String> {
         let mut s=self.state.lock().unwrap();
-        let Some((t,required))=&s.prompt else {return Err("no pending download".into())};
-        if token!=t {return Err("use the current download code".into());}
+        let Some(p)=&s.prompt else {return Err("no pending download".into())};
+        if token!=p.code {return Err("use the current download code".into());}
         match choice {
             "download"=>s.approved=true,
-            "without" if !required=>self.cancel(),
+            "without" if !p.required=>self.cancel(),
             _=>return Err("required files: download or disconnect".into()),
         }
         s.prompt=None;
         Ok(())
+    }
+    /// The download the player is asked about now, if any.
+    pub fn pending(&self)->Option<Prompt> {
+        if self.stop.load(Relaxed) {return None;}
+        let s=self.state.lock().unwrap();
+        s.prompt.clone().filter(|_|!s.approved)
+    }
+    /// How far a download the player agreed to has come, while it runs.
+    pub fn progress(&self)->Option<String> {
+        let running=self.state.lock().unwrap().start.is_some();
+        running.then(||self.status(false)).flatten()
     }
     pub fn status(&self,changes_only:bool)->Option<String> {
         let mut s=self.state.lock().unwrap();
@@ -336,8 +358,9 @@ impl Downloads {
                 let mut s=self.state.lock().unwrap();
                 let alternative=if required {"required to join"} else {"optional; Join without: streams without CODE"};
                 let short=&token[..12];
-                s.note=format!("This server sends game files, not scripts, that replace the game's own while you are on it: {group} of {total} bytes. Download: streams download CODE | {alternative} | Leave: disconnect. CODE {short}");
-                s.prompt=Some((token[..12].to_owned(),required));
+                s.note=format!("This server sends files for its resources, not scripts: textures that replace the game's own and sounds its scripts play, while you are on it: {group} of {total} bytes. Download: streams download CODE | {alternative} | Leave: disconnect. CODE {short}");
+                let files=rows.iter().filter(|r|r.required==required).map(|r|&r.hash).collect::<BTreeSet<_>>().len();
+                s.prompt=Some(Prompt{code:token[..12].to_owned(),required,files,bytes:group});
                 s.changed=true;
             }
             while !self.state.lock().unwrap().approved {
@@ -406,7 +429,7 @@ mod tests {
         {
             let mut s=d.state.lock().unwrap();
             s.required=true;
-            s.prompt=Some(("required-code".into(),true));
+            s.prompt=Some(Prompt{code:"required-code".into(),required:true,files:1,bytes:1});
         }
         assert!(d.waiting_to_join());
         assert!(d.answer("without","required-code").is_err());
@@ -414,6 +437,23 @@ mod tests {
         d.state.lock().unwrap().activity=Some((Instant::now()-Duration::from_secs(181),0));
         assert!(!d.waiting_to_join());
         assert!(d.stop.load(Relaxed));
+    }
+    #[test]
+    fn the_prompt_is_pending_until_answered_or_cancelled() {
+        let d=Downloads::new(PathBuf::new());
+        assert_eq!(d.pending(),None);
+        let p=Prompt{code:"abc".into(),required:false,files:2,bytes:10};
+        d.state.lock().unwrap().prompt=Some(p.clone());
+        assert_eq!(d.pending(),Some(p.clone()));
+        assert!(d.answer("download","xyz").is_err(),"another code");
+        assert_eq!(d.pending(),Some(p.clone()));
+        d.answer("download","abc").unwrap();
+        assert_eq!(d.pending(),None,"agreed");
+        let d=Downloads::new(PathBuf::new());
+        d.state.lock().unwrap().prompt=Some(p);
+        d.answer("without","abc").unwrap();
+        assert_eq!(d.pending(),None,"joined without");
+        assert_eq!(d.progress(),None,"nothing runs");
     }
     #[test]
     fn disk_floor_and_names() {

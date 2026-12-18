@@ -26,7 +26,7 @@ export function LiveProvider({ children }) {
       }
     }
     load();
-    const timer = setInterval(load, 30000);
+    const timer = setInterval(() => { if (!document.hidden) load(); }, 60000);
     return () => {
       alive = false;
       clearInterval(timer);

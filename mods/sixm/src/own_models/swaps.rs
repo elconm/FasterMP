@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
-use super::{fit, format::*, hook::{Find, Found}};
+use super::{fit, format::*, grow, hook::{Find, Found, Grown, Half as GrownHalf, Site, Table}};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 type R<T> = Result<T, &'static str>;
-fn word(b: &[u8], at: usize) -> R<u32> {
+pub(super) fn word(b: &[u8], at: usize) -> R<u32> {
     Ok(u32::from_le_bytes(
         b.get(at..at + 4).ok_or("short block")?.try_into().unwrap(),
     ))
@@ -83,10 +83,10 @@ pub(super) fn bounds(b: &[u8], n: usize) -> Option<([f32; 3], [f32; 3])> {
     }
     Some((low, high))
 }
-fn pack([x, y, z]: [u64; 3]) -> u64 {
+pub(super) fn pack([x, y, z]: [u64; 3]) -> u64 {
     x << 48 | (y >> 8) << 32 | z << 8 | (y & 255)
 }
-fn oct([x, y, z]: [f32; 3]) -> u32 {
+pub(super) fn oct([x, y, z]: [f32; 3]) -> u32 {
     let len = x.abs() + y.abs() + z.abs();
     let (x, y) = (x / len, y / len);
     let (x, y) = if z < 0. {
@@ -116,7 +116,7 @@ fn triangles(b: &mut [u8], n: usize, p: &Part) -> R<()> {
 fn collapsed(b: &mut [u8], n: usize) -> R<()> {
     faces(b, n, &[])
 }
-fn header(b: &[u8], n: usize) -> R<(usize, usize)> {
+pub(super) fn header(b: &[u8], n: usize) -> R<(usize, usize)> {
     let k = (word(b, 0)? ^ 0x80000000) as usize;
     let t = word(b, 4)? as usize;
     if !(1..=2048).contains(&k) || t > MAX_TRIANGLES || word(b, 8)? as usize != n {
@@ -125,7 +125,7 @@ fn header(b: &[u8], n: usize) -> R<(usize, usize)> {
     Ok((k, t))
 }
 /// Writes `list` over the stock faces, row by row (rows past its end: collapsed).
-fn faces(b: &mut [u8], n: usize, list: &[[u32; 3]]) -> R<()> {
+pub(super) fn faces(b: &mut [u8], n: usize, list: &[[u32; 3]]) -> R<()> {
     let (k, t) = header(b, n)?;
     let start = 12 + 16 * k;
     let map = start + 4 * t;
@@ -182,35 +182,40 @@ fn faces(b: &mut [u8], n: usize, list: &[[u32; 3]]) -> R<()> {
     }
     Ok(())
 }
+/// A corner's place in the stock part's packed code: within its box and the code's range.
+pub(super) fn code(b: &[u8], position: [f32; 3], s: Stock) -> R<u64> {
+    let mut code = [0; 3];
+    for a in 0..3 {
+        let f = |j: usize| word(b, 96 + 4 * j).map(|x| f32::from_bits(x) as f64);
+        let (lo, step) = (f(2 - a)?, f(6 - a)?);
+        if !lo.is_finite() || !step.is_finite() || step < 0. {
+            return Err("bad transform");
+        }
+        let v = position[a] as f64;
+        let q = if step == 0. {
+            if v != lo {
+                return Err("flat axis");
+            }
+            0.
+        } else {
+            ((v - lo) / step).round()
+        };
+        let max = if a == 0 { 65535. } else { 16777215. };
+        let back = lo + step * q;
+        if !(0.0..=max).contains(&q) || back < s.low[a] as f64 || back > s.high[a] as f64 {
+            return Err("outside encoded box");
+        }
+        code[a] = q as u64;
+    }
+    Ok(pack(code))
+}
 fn points(b: &mut [u8], p: &Part, s: Stock, n: usize) -> R<()> {
     let normal = (word(b, 8)? >> 7) as usize;
     for i in 0..n {
         let c = p.corners.get(i).unwrap_or(&p.corners[0]);
-        let mut code = [0; 3];
-        for a in 0..3 {
-            let f = |j: usize| word(b, 96 + 4 * j).map(|x| f32::from_bits(x) as f64);
-            let (lo, step) = (f(2 - a)?, f(6 - a)?);
-            if !lo.is_finite() || !step.is_finite() || step < 0. {
-                return Err("bad transform");
-            }
-            let v = c.position[a] as f64;
-            let q = if step == 0. {
-                if v != lo {
-                    return Err("flat axis");
-                }
-                0.
-            } else {
-                ((v - lo) / step).round()
-            };
-            let max = if a == 0 { 65535. } else { 16777215. };
-            let back = lo + step * q;
-            if !(0.0..=max).contains(&q) || back < s.low[a] as f64 || back > s.high[a] as f64 {
-                return Err("outside encoded box");
-            }
-            code[a] = q as u64;
-        }
+        let packed = code(b, c.position, s)?;
         let pos = 128 + i * 8;
-        b[pos..pos + 8].copy_from_slice(&pack(code).to_le_bytes());
+        b[pos..pos + 8].copy_from_slice(&packed.to_le_bytes());
         let at = normal + 4 * i;
         let v = word(b, at)? & !0xfffff | oct(c.normal);
         b[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -285,7 +290,7 @@ impl Find for Swaps {
     fn wants(&self, len: usize) -> bool {
         self.0.iter().any(|x| x.before.len() == len)
     }
-    fn find(&self, b: &[u8], writable: bool) -> Found<'_> {
+    fn find(&self, b: &[u8], writable: bool, _: &dyn Site) -> Found<'_> {
         // Capture already verified SHA-256. Compare every byte on each reload.
         if self.1.load(std::sync::atomic::Ordering::Acquire) {
             return Found::No;
@@ -317,14 +322,29 @@ struct Half {
     after: std::sync::OnceLock<Vec<u8>>,
     offered: AtomicUsize,
 }
+/// A part grown whole (`grow`), per pair: its clusters, then each half as first made.
+#[derive(Default)]
+struct Big {
+    plan: Option<grow::Plan>,
+    corners: std::sync::OnceLock<Option<(Grown, grow::Plan)>>,
+    triangles: std::sync::OnceLock<Option<Grown>>,
+}
 /// Swaps that need no capture: a block of a listed length is hashed, and on a match our shape is
 /// fitted into a copy of it there and then. The corner half comes first and gives the triangle
 /// half its corner count; a triangle half seen before its corners stays stock that time.
+///
+/// Where the part's table can take it, a part goes in grown instead, whatever its size: blocks of
+/// its own, with clusters of its own (`grow`). Else it is fitted in place as before.
 #[derive(Default)]
 pub(super) struct Lazy {
     halves: Vec<Half>,
     corners: Vec<AtomicUsize>,
     armed: Armed,
+    big: Vec<Big>,
+    /// Corner halves gone in grown and not yet followed by their triangle half, per pair.
+    armed_big: Armed,
+    /// Grown corners whose triangle half then couldn't grow: stock faces over them that load.
+    unmatched: AtomicUsize,
     /// Pairs whose faces didn't fit the stock layout: stock from then on.
     failed: Vec<std::sync::atomic::AtomicBool>,
     off: std::sync::atomic::AtomicBool,
@@ -338,6 +358,8 @@ impl Lazy {
         self.corners.push(AtomicUsize::new(0));
         self.failed.push(false.into());
         self.armed.add();
+        self.armed_big.add();
+        self.big.push(Big { plan: grow::plan(p).ok(), ..Big::default() });
         for (key, corners) in [(s.target.vertices, true), (s.target.indices, false)] {
             self.halves.push(Half {
                 key,
@@ -361,15 +383,52 @@ impl Lazy {
             .iter()
             .enumerate()
             .map(|(i, h)| {
+                let grown = self.big[i].triangles.get().and_then(Option::as_ref).map(|t| {
+                    let [k, tr, n] = self.big[i].corners.get().and_then(Option::as_ref).map_or([0; 3], |(_, p)| p.counts());
+                    format!(" grown {n} corners {tr} triangles {k} clusters ({} bytes)", t.len())
+                });
                 format!(
-                    "pair {i} offered points={} triangles={}{}",
+                    "pair {i} offered points={} triangles={}{}{}",
                     h[0].offered.load(Relaxed),
                     h[1].offered.load(Relaxed),
+                    grown.unwrap_or_default(),
                     if self.failed[i].load(Relaxed) { " (faces don't fit the stock part: left stock)" } else { "" }
                 )
             })
+            .chain((self.unmatched.load(Relaxed) > 0).then(|| format!("{} grown corners without their triangles", self.unmatched.load(Relaxed))))
             .collect::<Vec<_>>()
             .join("; ")
+    }
+    /// The corner half grown, if the part's table holds the stock corner count and its planes.
+    fn grown_corners(&self, h: &Half, b: &[u8], at: &dyn Site) -> Option<&Grown> {
+        let big = &self.big[h.pair];
+        let plan = big.plan.as_ref()?;
+        let (n0, _) = layout(b).ok()?;
+        at.corners(n0 as u32)?;
+        big.corners
+            .get_or_init(|| {
+                let padded = plan.padded(n0).ok()?;
+                let block = grow::corners(&padded, &h.part, b, h.stock).ok()?;
+                Some((Grown::new(block, GrownHalf::Corners { stock: n0 as u32 }), padded))
+            })
+            .as_ref()
+            .map(|(g, _)| g)
+    }
+    /// The triangle half grown over grown corners, if the part's table has the stock counts.
+    fn grown_triangles(&self, h: &Half, b: &[u8], at: &dyn Site) -> Option<&Grown> {
+        let big = &self.big[h.pair];
+        let (corners, plan) = big.corners.get()?.as_ref()?;
+        let stock = [word(b, 0).ok()? ^ 0x8000_0000, word(b, 4).ok()?, word(b, 8).ok()?];
+        let now = at.triangles()?;
+        if now != Table::of(stock) && now != Table::of(plan.counts()) {
+            return None;
+        }
+        big.triangles
+            .get_or_init(|| {
+                let block = grow::triangles(plan, b).ok()?;
+                Some(Grown::new(block, GrownHalf::Triangles { stock, new: plan.counts(), corners: corners.id(), corner_len: corners.len() }))
+            })
+            .as_ref()
     }
     fn fit(&self, h: &Half, b: &[u8]) -> Option<Vec<u8>> {
         let mut out = b.to_vec();
@@ -398,7 +457,7 @@ impl Find for Lazy {
     fn wants(&self, len: usize) -> bool {
         self.halves.iter().any(|h| h.key.len as usize == len)
     }
-    fn find(&self, b: &[u8], writable: bool) -> Found<'_> {
+    fn find(&self, b: &[u8], writable: bool, at: &dyn Site) -> Found<'_> {
         if self.off.load(std::sync::atomic::Ordering::Acquire) {
             return Found::No;
         }
@@ -406,6 +465,27 @@ impl Find for Lazy {
         let Some(h) = self.halves.iter().find(|h| h.key.len as usize == b.len() && h.key.sha256 == sha) else {
             return Found::No;
         };
+        // Grown: nothing is written over the stock block, the title copies ours.
+        if h.corners {
+            if let Some(g) = self.grown_corners(h, b, at) {
+                self.armed_big.corners_written(h.pair);
+                h.offered.fetch_add(1, Relaxed);
+                return Found::Grow(g);
+            }
+        } else if self.armed_big.take(h.pair) {
+            // Over grown corners only grown triangles; else the stock ones, which the table's
+            // stock counts keep inside the (padded) grown corners.
+            return match self.grown_triangles(h, b, at) {
+                Some(g) => {
+                    h.offered.fetch_add(1, Relaxed);
+                    Found::Grow(g)
+                }
+                None => {
+                    self.unmatched.fetch_add(1, Relaxed);
+                    Found::No
+                }
+            };
+        }
         if self.failed[h.pair].load(Relaxed) {
             return Found::No;
         }
@@ -436,6 +516,7 @@ impl Find for Lazy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::hook::Nowhere;
     /// What the hook would write, the block being writable.
     fn w<'a>(f: Found<'a>) -> Option<&'a [u8]> {
         match f {
@@ -477,9 +558,9 @@ mod tests {
             false.into(),
             Armed(vec![AtomicUsize::new(0)]),
         );
-        assert!(w(s.find(&[2], true)).is_none());
+        assert!(w(s.find(&[2], true, &Nowhere)).is_none());
         for _ in 0..2 {
-            assert_eq!(w(s.find(&[1], true)), Some(&[3u8][..]))
+            assert_eq!(w(s.find(&[1], true, &Nowhere)), Some(&[3u8][..]))
         }
     }
 
@@ -548,15 +629,15 @@ mod tests {
         assert!(s.add(&p, stock, v.clone(), t[..38].to_vec()).is_err());
         assert!(!s.wants(v.len()));
         s.add(&p, stock, v.clone(), t.clone()).unwrap();
-        assert!(w(s.find(&t, true)).is_none(), "triangles before their corners stay stock");
-        assert_eq!(&w(s.find(&v, true)).unwrap()[192..], &v[192..]);
-        let b = w(s.find(&t, true)).unwrap();
+        assert!(w(s.find(&t, true, &Nowhere)).is_none(), "triangles before their corners stay stock");
+        assert_eq!(&w(s.find(&v, true, &Nowhere)).unwrap()[192..], &v[192..]);
+        let b = w(s.find(&t, true, &Nowhere)).unwrap();
         assert_eq!(word(b, 28), Ok(128 | 2 << 14));
         assert_eq!(word(b, 32), Ok(0));
-        assert_eq!(word(w(s.find(&v, true)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
-        assert!(w(s.find(&t, true)).is_some());
+        assert_eq!(word(w(s.find(&v, true, &Nowhere)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        assert!(w(s.find(&t, true, &Nowhere)).is_some());
         s.disable();
-        assert!(w(s.find(&t, true)).is_none());
+        assert!(w(s.find(&t, true, &Nowhere)).is_none());
     }
 
     #[test]
@@ -570,16 +651,16 @@ mod tests {
         let mut s = Lazy::default();
         s.add(&p, stock).unwrap();
         assert!(s.wants(v.len()) && s.wants(t.len()) && !s.wants(7));
-        assert!(w(s.find(&t, true)).is_none(), "triangles before their corners stay stock");
-        assert_eq!(word(w(s.find(&v, true)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
-        let b = w(s.find(&t, true)).unwrap();
+        assert!(w(s.find(&t, true, &Nowhere)).is_none(), "triangles before their corners stay stock");
+        assert_eq!(word(w(s.find(&v, true, &Nowhere)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        let b = w(s.find(&t, true, &Nowhere)).unwrap();
         assert_eq!(word(b, 28), Ok(128 | 2 << 14));
         let mut other = v.clone();
         other[200] ^= 1;
-        assert!(w(s.find(&other, true)).is_none(), "same length, other bytes");
+        assert!(w(s.find(&other, true, &Nowhere)).is_none(), "same length, other bytes");
         assert!(s.status().contains("points=1 triangles=1"));
         s.disable();
-        assert!(w(s.find(&v, true)).is_none());
+        assert!(w(s.find(&v, true, &Nowhere)).is_none());
     }
 
     #[test]
@@ -595,10 +676,10 @@ mod tests {
         p.triangles = vec![[0, 1, 5]]; // corner 5 is outside the stock cluster
         let mut s = Lazy::default();
         s.add(&p, stock).unwrap();
-        assert!(w(s.find(&v, true)).is_some(), "corners fit");
-        let b = w(s.find(&t, true)).expect("faces collapsed, not stock over moved corners");
+        assert!(w(s.find(&v, true, &Nowhere)).is_some(), "corners fit");
+        let b = w(s.find(&t, true, &Nowhere)).expect("faces collapsed, not stock over moved corners");
         assert_eq!((word(b, 28), word(b, 32)), (Ok(0), Ok(0)));
-        assert!(w(s.find(&v, true)).is_none() && w(s.find(&t, true)).is_none(), "stock from then on");
+        assert!(w(s.find(&v, true, &Nowhere)).is_none() && w(s.find(&t, true, &Nowhere)).is_none(), "stock from then on");
         assert!(s.status().contains("left stock"));
     }
 
@@ -613,15 +694,15 @@ mod tests {
         let mut s = Lazy::default();
         s.add(&p, stock).unwrap();
         // Corners can't be written this load: refused, and its triangles stay stock.
-        assert!(matches!(s.find(&v, false), Found::Refused));
-        assert!(w(s.find(&t, true)).is_none());
+        assert!(matches!(s.find(&v, false, &Nowhere), Found::Refused));
+        assert!(w(s.find(&t, true, &Nowhere)).is_none());
         // Next load both go; one triangle half per corner half written.
-        assert!(w(s.find(&v, true)).is_some());
-        assert!(w(s.find(&t, true)).is_some());
-        assert!(w(s.find(&t, true)).is_none(), "no corners of ours under these");
+        assert!(w(s.find(&v, true, &Nowhere)).is_some());
+        assert!(w(s.find(&t, true, &Nowhere)).is_some());
+        assert!(w(s.find(&t, true, &Nowhere)).is_none(), "no corners of ours under these");
         // Two loads at once on two threads: both pairs complete.
-        assert!(w(s.find(&v, true)).is_some() && w(s.find(&v, true)).is_some());
-        assert!(w(s.find(&t, true)).is_some() && w(s.find(&t, true)).is_some());
+        assert!(w(s.find(&v, true, &Nowhere)).is_some() && w(s.find(&v, true, &Nowhere)).is_some());
+        assert!(w(s.find(&t, true, &Nowhere)).is_some() && w(s.find(&t, true, &Nowhere)).is_some());
         assert!(s.status().contains("points=3 triangles=3"), "{}", s.status());
     }
 }

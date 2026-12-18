@@ -266,7 +266,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.6: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.7: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
@@ -546,6 +546,46 @@ fn voice_join_takes_a_word_for_how_they_are_on_the_channel() {
         !said.is_empty()
     });
     assert_eq!(said, [false]);
+
+    // The second Radio key: "radio2" is a word too, and its channel hears only that key's frames.
+    // What the server tells is the first key's boolean and then the second's.
+    let told_both = |c: &Client| {
+        c.events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Script { name, args } if name == "sixm:voice:radio" => {
+                    Some((args[0].as_bool()?, args[1].as_bool()?))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    far.command("tune 3 radio2");
+    talker.command("tune 3 radio2");
+    let mut said = Vec::new();
+    until("far is told of its second key", || {
+        said.extend(told_both(&far));
+        !said.is_empty()
+    });
+    assert_eq!(said, [(false, true)], "not a radio channel, a radio2 one");
+    until("talker is told of its second key", || {
+        !told_both(&talker).is_empty()
+    });
+    far.take_voice();
+    talker.send_voice(8, vec![0x61, 128]);
+    // A frame with the first key has no radio channel to go by: dropped, even to those near.
+    talker.send_voice_radio(9, vec![0x61, 128]);
+    talker.send_voice(10, vec![0x61, 128]);
+    near_hears(10);
+    assert!(
+        far.take_voice().is_empty(),
+        "a plain frame stays near, and the first key opens no radio2 channel"
+    );
+    until("far hears the second key's frame", || {
+        talker.send_voice_radio2(11, vec![0x61, 128]);
+        std::thread::sleep(Duration::from_millis(20));
+        !far.view().voice.is_empty()
+    });
     drop((talker, far, near, beside));
     let _ = std::fs::remove_dir_all(root);
 }
@@ -3535,4 +3575,3 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
-

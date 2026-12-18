@@ -60,6 +60,7 @@ const MOST_WORDS: usize = 120;
 #[derive(Default)]
 struct State {
     open: bool,
+    generation: u64,
     /// Labels lent now.
     lent: Vec<u32>,
     /// The game's own words of every label ever lent.
@@ -193,6 +194,7 @@ pub(crate) fn open(m: &Mod, rows: &[String], highlight: usize, at: Option<Vector
         give_back(state);
         return Err("the menu did not open".into());
     }
+    state.generation = state.generation.wrapping_add(1);
     state.open = true;
     Ok(())
 }
@@ -200,7 +202,7 @@ pub(crate) fn open(m: &Mod, rows: &[String], highlight: usize, at: Option<Vector
 const MENU_UP: u32 = 0x911C_B09E;
 const MENU_DOWN: u32 = 0x4403_F97F;
 const MENU_ACCEPT: u32 = 0x43DB_F61F;
-const MENU_CANCEL: u32 = 0x3085_88E6;
+pub(crate) const MENU_CANCEL: u32 = 0x3085_88E6;
 
 /// The game's menu button pressed this frame while the menu is open: "up",
 /// "down", "accept" or "back".
@@ -220,6 +222,11 @@ pub(crate) fn highlight(m: &Mod, row: usize) {
     if is_open() {
         m.call(SET_HIGHLIGHT, &Args::new().int(row as i32));
     }
+}
+
+/// A replacement list belongs to its opener, even if ours was open last tick.
+pub(crate) fn generation() -> Option<u64> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.open).map(|s| s.generation)
 }
 
 pub(crate) fn is_open() -> bool {

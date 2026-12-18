@@ -39,6 +39,10 @@ function fromPage(f, port, m) {
   if (frames.get(f.name) !== f || !m || typeof m !== 'object') return;
   if (m.t === 'loaded') {
     if (!f.ready) { f.ready = true; host({op: 'ready', name: f.name, gen: f.gen}); }
+    // Given the keys while it still loaded (a page loads on first use): the
+    // document that came in place of the one focused then has not got them,
+    // and the keys went nowhere until it was closed and opened again.
+    if (f.name === focusName && focusedKey) { focusedKey = ''; layout(); }
   } else if (m.t === 'call') {
     if (Number.isSafeInteger(m.id) && m.id > 0 && typeof m.route === 'string' && ROUTE.test(m.route)
       && m.route !== '.' && m.route !== '..') {
@@ -76,10 +80,10 @@ function layout() {
   if (key && key !== focusedKey) {
     // A frame that has the focus already (the view gave it back) is left as
     // it is: focusing it again sends the page's focus to its body.
-    if (document.activeElement !== f.el) {
-      f.el.focus({preventScroll: true});
-      try { f.el.contentWindow.focus(); } catch { /* cross-origin focus is best effort */ }
-    }
+    if (document.activeElement !== f.el) f.el.focus({preventScroll: true});
+    // The frame's window too, even with the frame focused already: a page
+    // that loaded since is a new window, without the keys.
+    try { f.el.contentWindow.focus(); } catch { /* cross-origin focus is best effort */ }
     // The page may have focused its input while it was inert (the bridge
     // focuses it again now); older bridges ignore this.
     toPage(f, {t: 'focus'});

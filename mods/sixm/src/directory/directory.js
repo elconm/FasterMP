@@ -4,7 +4,7 @@ const shell=SixMMenu.createShell($('app'));
 const TABS=['servers','favourites','history','direct'];
 // Every tab along the header, in order, for LB and RB.
 const HEADER=[...TABS,'settings','guide'];
-const ui = { building: null, model: null, selected: null, filter: 'all', tab: 'servers', after: null, topic: 'start', picture: '', header: null, pending: false, visible: [], setupKey: null, nameError: '' };
+const ui = { building: null, model: null, selected: null, filter: 'all', tab: 'servers', after: null, topic: 'start', picture: '', header: null, pending: false, visible: [], setupKey: null, nameError: '', filesCode: null };
 const modeName = mode => mode === 'story' ? 'Story Mode' : mode === 'free' ? 'Online' : 'Multiplayer';
 const txt = (id,v) => { $(id).textContent = v || ''; };
 const hide = (id,v) => { $(id).hidden = v; };
@@ -112,6 +112,7 @@ async function community(){
 }
 function back() {
   if(shell.current()==='guide'){guide(false);return;}
+  if(ui.model?.files){void action('close');return;}
   void action(ui.model?.setup?'back':'close');
 }
 // Servers and the history in one shape: `key` is a listed server's id, or `h<n>` for a visit
@@ -140,6 +141,7 @@ function buttons() {
   $('refresh').disabled = ui.pending || !m || m.reading;
   $('directJoin').disabled = ui.pending || !!m?.joining;
   $('saveName').disabled = ui.pending || !!m?.joining;
+  for(const id of ['filesDownload','filesWithout','filesLeave'])$(id).disabled=ui.pending;
   if(m?.setup)welcomeFluxer(m.fluxer||{});
   $('character').readOnly = !!m?.joining;
 }
@@ -328,15 +330,16 @@ function render() {
   document.querySelectorAll('[data-talk-key]').forEach(el=>{el.textContent=m.talkKey||'Unbound';});
   // The address the Fluxer buttons open, as they open it.
   if(typeof m.community==='string')document.querySelectorAll('[data-community]').forEach(el=>{el.textContent=m.community.replace(/^https:\/\//,'');});
-  txt('status',m.note || (m.error?'Couldn’t refresh the server list. Showing the last one.':m.reading?'Refreshing the server list…':footerCount(m)));
-  const welcome=!!m.setup;
-  shell.setBase(welcome?'welcome':'directory');
+  txt('status',m.progress || m.note || (m.error?'Couldn’t refresh the server list. Showing the last one.':m.reading?'Refreshing the server list…':footerCount(m)));
+  const welcome=!!m.setup, files=m.files;
+  shell.setBase(files?'files':welcome?'welcome':'directory');
   const readingGuide=shell.current()==='guide';
   $('guideOpen').setAttribute('aria-expanded',String(readingGuide));
   // Welcome, with or without its Guide open: only the name and Fluxer, no
   // tabs, Settings or account (Settings can't open before there is a name).
-  $('app').classList.toggle('is-welcome',welcome);
-  $('settingsOpen').disabled=welcome;$('account').disabled=welcome;
+  $('app').classList.toggle('is-welcome',welcome||!!files);
+  $('settingsOpen').disabled=welcome||!!files;$('account').disabled=welcome||!!files;
+  if(files)renderFiles(files);
   if (welcome) {
     const setup=m.setup,target=setup.target || '',key=target || 'startup';
     txt('welcomeTitle',target?'Choose a character name':'Welcome to FasterMP');
@@ -355,6 +358,21 @@ function render() {
   } else {ui.setupKey=null;ui.nameError='';}
   buttons();
 }
+// A server's files waiting for the player's yes: what comes, and what each answer means.
+function renderFiles(f){
+  const count=f.files===1?'1 file':f.files+' files';
+  txt('filesTitle',f.required?'Files needed to join':'Download files?');
+  txt('filesCopy','This server sends '+count+' ('+f.size+') for its resources. Your game checks each one before it uses it.');
+  txt('filesThen',f.required?'You need them to join. Leave if you’d rather not download them.':
+    'You can play without them, but parts of the server may look different.');
+  hide('filesWithout',!!f.required);
+  if(ui.filesCode!==f.code){ui.filesCode=f.code;$('filesDownload').focus({preventScroll:true});}
+}
+const answerFiles=choice=>{const f=ui.model?.files;if(f&&!ui.pending)void action('files',{choice,code:f.code});};
+$('filesDownload').onclick=()=>answerFiles('download');
+$('filesWithout').onclick=()=>answerFiles('without');
+$('filesLeave').onclick=()=>answerFiles('leave');
+$('filesLater').onclick=()=>void action('close');
 // The welcome's Fluxer choice: sign in, and the game takes the Fluxer name as the character
 // name and carries on (to the server picked, if one was).
 function welcomeFluxer(f){
@@ -520,7 +538,7 @@ window.addEventListener('keydown',e=>{
   if(!ui.model||e.repeat||shell.current()==='rebinds')return;
   if(e.key==='Escape'){e.preventDefault();back();return;}
   if(e.key.toUpperCase()===(ui.model.closeKey || 'F7').toUpperCase()){e.preventDefault();void action('close-key');return;}
-  if(shell.current()==='guide'||ui.model.setup||SixMMenu.editable(e.target))return;
+  if(shell.current()==='guide'||ui.model.setup||ui.model.files||SixMMenu.editable(e.target))return;
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault();step(e.key==='ArrowDown');
   } else if(e.key==='Enter' && e.target.tagName!=='BUTTON' && !$('join').disabled && !$('join').hidden) {
@@ -530,11 +548,20 @@ window.addEventListener('keydown',e=>{
 
 
 window.SixMPad?.bind($('app'),{
-  preferred:()=>ui.model?.setup?(!$('welcomeFluxer').disabled?$('welcomeFluxer'):$('character')):ui.tab==='direct'?$('address'):$('list').querySelector('.selected'),
+  preferred:()=>ui.model?.files?$('filesDownload'):ui.model?.setup?(!$('welcomeFluxer').disabled?$('welcomeFluxer'):$('character')):ui.tab==='direct'?$('address'):$('list').querySelector('.selected'),
   keyboard:el=>({nameOnly:el===$('character')}),
   back,
   handle(control,active){
     if(!ui.model||shell.current()==='rebinds')return true;if(control==='back')return false;
+    // The files question: left and right go between its buttons, Accept presses one.
+    if(ui.model.files){
+      const row=['filesDownload','filesWithout','filesLeave','filesLater'].map($).filter(b=>!b.hidden&&!b.disabled);
+      const i=row.indexOf(active);
+      if(control==='left'||control==='right'||control==='up'||control==='down')
+        row[Math.max(0,Math.min(row.length-1,(i<0?0:i)+(control==='right'||control==='down'?1:-1)))]?.focus();
+      else if(control==='accept')(i<0?row[0]:active)?.click();
+      return true;
+    }
     if(control==='tertiary'){guide(shell.current()!=='guide');return true;}
     if((control==='page_up'||control==='page_down')&&!ui.model.setup){headerStep(control==='page_down'?1:-1);return true;}
     if(shell.current()==='guide'){

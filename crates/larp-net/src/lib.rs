@@ -15,6 +15,7 @@
 #[allow(dead_code)]
 mod ambient_registry;
 pub mod client;
+pub mod sharded;
 mod compact_pose;
 mod compact_state;
 mod feed;
@@ -212,6 +213,20 @@ mod tests {
         for build in [Some(BUILD + 1), Some(BUILD), Some(BUILD - 1), None] {
             let any = join(&open, build);
             assert_eq!(wait_for(&any, |v| v.id.is_some()).same_build, None);
+        }
+    }
+
+    /// A server with its own Discord application names it in the welcome;
+    /// one without says nothing of it.
+    #[test]
+    fn a_servers_discord_app_is_in_the_welcome() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for discord in [Some(1374503052933075015), None] {
+            let bind = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+            let opts = server::ServerOptions { bind, discord, ..Default::default() };
+            let s = rt.block_on(server::start(opts, |_| {})).unwrap();
+            let c = Client::connect(&s.addr.to_string(), "test", Identity::generate().unwrap()).unwrap();
+            assert_eq!(wait_for(&c, |v| v.id.is_some()).discord, discord);
         }
     }
 
@@ -983,6 +998,191 @@ mod tests {
         assert_eq!(heard_seqs(&talk, 1), [9]);
     }
 
+    /// Two Radio keys, a net each: a frame sent with the second key reaches the `radio2`
+    /// channels and the talk ones and never a `radio` channel, and the first key's frame the
+    /// other way round. A plain frame from the same player reaches neither, only those near.
+    #[test]
+    fn each_radio_key_reaches_only_its_own_channels() {
+        use server::VoiceHow::{Listen, Radio, Radio2, Talk};
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        // Far apart (range 30 m): only the channels bring them together.
+        let ((driver, d), (crew, c), (site, s), (both, b), (quiet, q), (alone, _)) = (
+            place(&addr, &handle, "driver", 0.0),
+            place(&addr, &handle, "crew", 100.0),
+            place(&addr, &handle, "site", 200.0),
+            place(&addr, &handle, "both", 300.0),
+            place(&addr, &handle, "quiet", 400.0),
+            place(&addr, &handle, "alone", 500.0),
+        );
+        for (who, channel, how) in [
+            (d, 1, Radio),
+            (d, 2, Radio2),
+            (d, 3, Listen),
+            (c, 1, Talk),
+            (s, 2, Talk),
+            (b, 1, Listen),
+            (b, 2, Listen),
+            (q, 3, Talk),
+        ] {
+            assert!(handle.join_voice_channel_as(who, channel, how));
+        }
+        driver.send_voice_radio(1, vec![1]);
+        driver.send_voice_radio2(2, vec![2]);
+        driver.send_voice(3, vec![3]);
+        assert_eq!(
+            heard_seqs(&crew, 1),
+            [1],
+            "the crew net hears the first key only"
+        );
+        assert_eq!(
+            heard_seqs(&site, 1),
+            [2],
+            "the site net hears the second key only"
+        );
+        assert_eq!(
+            heard_seqs(&both, 2),
+            [1, 2],
+            "a member of both hears each key's frame"
+        );
+        // Everyone on a channel hears whatever their word; the listen-only channel no key opens.
+        assert!(quiet.take_voice().is_empty() && alone.take_voice().is_empty());
+        // The plain frame reached only those near, and nobody was near.
+        for c in [&crew, &site, &both, &quiet, &alone] {
+            assert!(c.take_voice().is_empty(), "no plain frame goes far");
+        }
+        // A talk member's frames reach their net with either key or none, and a key they have no
+        // channel for is dropped: it never opens the microphone to those near.
+        crew.send_voice_radio2(4, vec![4]);
+        crew.send_voice_radio(6, vec![6]);
+        crew.send_voice(5, vec![5]);
+        assert_eq!(
+            heard_seqs(&driver, 1),
+            [5],
+            "a frame with a key the player has no channel for is dropped"
+        );
+        assert_eq!(heard_seqs(&both, 1), [5]);
+        assert!(
+            site.take_voice().is_empty()
+                && driver.take_voice().is_empty()
+                && both.take_voice().is_empty()
+        );
+    }
+
+    /// A game from before the second key never takes its bit, so it is not told of a `radio2`
+    /// channel, cannot send the new tag, and still has the first key as it was.
+    #[test]
+    fn a_game_from_before_the_second_key_works_as_it_did() {
+        use server::VoiceHow::{Radio, Radio2, Talk};
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        let old =
+            Client::connect_without_radio2(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let o = id_of(&old);
+        old.send_state(PlayerState {
+            seq: 1,
+            pos: [0.0, 0.0, 0.0],
+            ..PlayerState::default()
+        });
+        until(|| handle.player(o).is_some_and(|p| p.1.is_some()));
+        assert!(
+            old.radio_voice() && !old.radio2_voice(),
+            "it has the first key and not the second"
+        );
+        let (far, f) = place(&addr, &handle, "far", 100.0);
+        assert!(
+            handle.join_voice_channel_as(f, 1, Talk) && handle.join_voice_channel_as(f, 2, Talk)
+        );
+        // A radio2 channel is no radio to it: nothing is told, and its frames with the second key never leave.
+        assert!(handle.join_voice_channel_as(o, 2, Radio2));
+        old.send_voice_radio2(1, vec![1]);
+        assert!(handle.join_voice_channel_as(o, 1, Radio));
+        old.send_voice_radio(2, vec![2]);
+        assert_eq!(
+            heard_seqs(&far, 1),
+            [2],
+            "the first key works, the second sent nothing"
+        );
+        let mut told = Vec::new();
+        until(|| {
+            for e in old.events() {
+                if let Event::Script { name, args } = e
+                    && name == server::VOICE_RADIO_EVENT
+                {
+                    told.push(
+                        args.iter()
+                            .map(|a| a.as_bool().unwrap())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            told.last().is_some_and(|t| t[0])
+        });
+        assert!(
+            told.iter().all(|t| t.get(1) == Some(&false)),
+            "never told it has a radio2 channel: {told:?}"
+        );
+        assert!(far.take_voice().is_empty());
+    }
+
+    /// A player is told, in the one event, whether each key is live: the first argument is the
+    /// first key and is what a game from before the second key reads; the second is the second key.
+    #[test]
+    fn the_server_tells_a_player_when_each_radio_key_is_live() {
+        use server::VoiceHow::{Listen, Radio, Radio2, Talk};
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        let (client, a) = place(&addr, &handle, "a", 0.0);
+        let settle = |last: [bool; 2]| {
+            let mut told = Vec::new();
+            until(|| {
+                for e in client.events() {
+                    if let Event::Script { name, args } = e
+                        && name == server::VOICE_RADIO_EVENT
+                    {
+                        assert_eq!(args.len(), 2, "both keys, always");
+                        told.push([args[0].as_bool().unwrap(), args[1].as_bool().unwrap()]);
+                    }
+                }
+                told.last() == Some(&last)
+            });
+            told
+        };
+        // A talk or listen entry is neither radio.
+        assert!(
+            handle.join_voice_channel_as(a, 1, Talk) && handle.join_voice_channel_as(a, 2, Listen)
+        );
+        assert!(handle.join_voice_channel_as(a, 3, Radio2));
+        assert_eq!(
+            settle([false, true]),
+            [[false, true]],
+            "only the second key, told at once"
+        );
+        assert!(handle.join_voice_channel_as(a, 4, Radio));
+        assert_eq!(settle([true, true]).last(), Some(&[true, true]));
+        assert!(handle.leave_voice_channel(a, 3));
+        assert_eq!(
+            settle([true, false]).last(),
+            Some(&[true, false]),
+            "the second ends, the first stays"
+        );
+        assert!(handle.join_voice_channel_as(a, 4, Radio2));
+        assert_eq!(
+            settle([false, true]).last(),
+            Some(&[false, true]),
+            "one channel changing word moves a key to the other"
+        );
+        assert!(handle.leave_voice_channel(a, 4));
+        assert_eq!(
+            settle([false, false]).last(),
+            Some(&[false, false]),
+            "leaving"
+        );
+    }
+
     /// The server tells a player when they have a radio channel and when
     /// they have none, which is when their Radio key starts and stops doing
     /// anything: not for a talk or listen entry, and on every way a radio
@@ -1400,13 +1600,29 @@ mod tests {
     }
 
     #[test]
+    fn grapple_playback_requires_more_than_a_build_or_file_downloads() {
+        let (_rt, _server, addr) = serve();
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let cache = std::env::temp_dir().join("sixm-grapple-streams");
+        let files = Client::connect_streaming(&addr, "files", Identity::generate().unwrap(), None, Some(BUILD), false, cache).unwrap();
+        for c in [&bot, &files] {
+            let v = wait_for(c, |v| v.id.is_some());
+            assert!(v.id.is_some());
+            assert_ne!(v.mod_bits & world::SHOVE, 0);
+            assert_eq!(v.mod_bits & (world::GRAPPLE | world::GRAPPLE_RENEW), 0);
+        }
+    }
+
+    #[test]
     fn grapple_reaches_only_the_held_player_and_ends_on_release() {
         let (_rt, _server, addr) = serve();
-        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let join = |name| Client::connect_game(&addr, name, Identity::generate().unwrap(), None, Some(BUILD), false, std::env::temp_dir().join("sixm-grapple")).unwrap();
         let (a,b) = (join("actor"),join("held"));
-        let old = Client::connect_without_grapple(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let old = Client::connect_build(&addr, "old", Identity::generate().unwrap(), None, Some(BUILD)).unwrap();
         let (actor,target,legacy) = (id_of(&a), id_of(&b), id_of(&old));
-        assert_eq!(old.view().mod_bits & world::GRAPPLE, 0);
+        let both = world::GRAPPLE | world::GRAPPLE_RENEW;
+        assert_eq!(a.view().mod_bits & b.view().mod_bits & both, both);
+        assert_eq!(old.view().mod_bits & both, 0);
         for c in [&a,&b,&old] {
             c.send_state(PlayerState { seq:1, health:100, ..Default::default() });
         }
@@ -1417,15 +1633,53 @@ mod tests {
         a.send_grapple(frame.clone());
         let got = wait_for(&b,|v| v.held.active(Instant::now()).is_some());
         assert_eq!(got.held.active(Instant::now()).map(|p|p.0),Some(&frame));
-        a.send_grapple(grapple::Frame {seq:2, pose:Arc::from([]), ..frame.clone()});
-        until(|| b.view().held.active(Instant::now()).is_none());
+        // A later swing can briefly lack a target while the grip is still live.
+        a.melee(None);
+        until(|| b.events().iter().any(|e| matches!(e, Event::Melee { from, target: None } if *from == actor)));
+        let held = grapple::Frame {seq:2, pose:b"SXR2grip"[..].into(), ..frame.clone()};
+        a.renew_grapple(held.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &held));
+        a.send_grapple(grapple::Frame {seq:3, pose:Arc::from([]), ..frame.clone()});
+        until(|| b.view().held.released(actor, 3));
         a.melee(Some(legacy));
-        a.send_grapple(grapple::Frame {target:legacy,seq:3,..frame.clone()});
+        a.send_grapple(grapple::Frame {target:legacy,seq:4,..frame.clone()});
         old.melee(Some(actor));
         old.send_grapple(grapple::Frame {actor:legacy,target:actor,seq:4,..frame});
         until(|| a.events().iter().any(|e| matches!(e, Event::Melee { from,.. } if *from == legacy)));
         assert!(old.view().held.active(Instant::now()).is_none());
         assert!(a.view().held.active(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_grab_before_the_first_states_recovers_without_a_second_swing() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect_game(&addr, name, Identity::generate().unwrap(), None, Some(BUILD), false, std::env::temp_dir().join("sixm-grapple")).unwrap();
+        let (a, b) = (join("actor"), join("held"));
+        let (actor, target) = (id_of(&a), id_of(&b));
+        // The reliable cue arrives before either player's first on-foot datagram.
+        a.melee(Some(target));
+        until(|| b.events().iter().any(|e| matches!(e, Event::Melee { from, target: Some(to) } if *from == actor && *to == target)));
+        for c in [&a, &b] {
+            c.send_state(PlayerState { seq: 1, health: 100, ..Default::default() });
+        }
+        until(|| a.view().states.contains_key(&target) && b.view().states.contains_key(&actor));
+        let grip = grapple::Frame { actor, target, seq: 2, offset: [0., 0.6], turn: 0., pose: b"SXR2grip"[..].into() };
+        a.renew_grapple(grip.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &grip));
+        let exit = grapple::Frame { seq: 3, pose: b"OUT1\0\0SXR2push"[..].into(), ..grip.clone() };
+        a.send_grapple(exit.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &exit));
+        assert!(!b.events().iter().any(|e| matches!(e, Event::Melee { .. })));
+        // A swing with no target can arrive during the push, when there
+        // are no more grip renewals. The push and the release must finish.
+        a.melee(None);
+        until(|| b.events().iter().any(|e| matches!(e, Event::Melee { from, target: None } if *from == actor)));
+        std::thread::sleep(Duration::from_millis(45)); // one frame of the relay allowance
+        let push = grapple::Frame { seq: 4, pose: b"OUT1\x2d\0SXR2push"[..].into(), ..exit };
+        a.send_grapple(push.clone());
+        until(|| b.view().held.active(Instant::now()).is_some_and(|(f, _)| f == &push));
+        a.send_grapple(grapple::Frame { seq: 5, pose: Arc::from([]), ..grip });
+        until(|| b.view().held.released(actor, 5));
     }
 
     /// A still player's states reach another 4-5 times a second, or with
@@ -2410,7 +2664,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GESTURES | world::GESTURE_READY, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
@@ -2449,7 +2703,7 @@ mod tests {
         let downloads = new.downloads.clone().unwrap();
         until(|| downloads.status(false).is_some_and(|s| s.contains("CODE")));
         let asked = downloads.status(false).unwrap();
-        assert!(asked.contains("game files, not scripts"), "{asked}");
+        assert!(asked.contains("files for its resources, not scripts"), "{asked}");
         let code = asked.rsplit("CODE ").next().unwrap().to_owned();
         assert!(downloads.answer("download", "not the code").is_err());
         downloads.answer("download", &code).unwrap();
@@ -2463,6 +2717,47 @@ mod tests {
         assert!(staged[0].file.starts_with(&cache));
         assert!(downloads.take_staged().is_empty(), "handed over once");
         drop((old, new));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sounds_go_only_to_a_game_that_takes_them() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-safe-{}", std::process::id()));
+        let res = dir.join("res");
+        std::fs::create_dir_all(res.join("stream").join("music")).unwrap();
+        let sound = streams::sound::tests::tone(2, 0.4);
+        std::fs::write(res.join("stream").join("blips.ztd"), little_ztd()).unwrap();
+        // A model file left in `stream/` (models go in the manifest's list): it stays on the
+        // server, and the rest is offered as before.
+        std::fs::write(res.join("stream").join("kiosk.s6mo"), b"S6MO\x01\x00\x01\x00").unwrap();
+        std::fs::write(res.join("stream").join("music").join("intro.opus"), &sound).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let files = store.scan("shop", &res, true, false).unwrap();
+        store.publish(store.preflight("shop", files).unwrap()).unwrap();
+        let take = |c: &Client| {
+            let downloads = c.downloads.clone().unwrap();
+            until(|| downloads.status(false).is_some_and(|s| s.contains("CODE")));
+            let code = downloads.status(false).unwrap().rsplit("CODE ").next().unwrap().to_owned();
+            downloads.answer("download", &code).unwrap();
+            until(|| downloads.status(false).is_some_and(|s| s.contains("verified")));
+            let mut got: Vec<_> = downloads.take_staged().into_iter().map(|s| (s.path, std::fs::read(s.file).unwrap())).collect();
+            got.sort();
+            got
+        };
+        // A game from before: the texture alone, and in.
+        let older = Client::connect_streaming_textures(&addr, "older", Identity::generate().unwrap(), dir.join("older")).unwrap();
+        assert!(wait_for(&older, |v| v.id.is_some()).id.is_some());
+        assert_eq!(wait_for(&older, |v| v.id.is_some()).mod_bits & world::STREAM_SOUNDS, 0);
+        assert_eq!(take(&older), vec![("blips.ztd".to_owned(), little_ztd())]);
+        // A game that takes sounds: the texture and the sound, whole.
+        let newer = Client::connect_streaming(&addr, "newer", Identity::generate().unwrap(), None, None, false, dir.join("newer")).unwrap();
+        assert_ne!(wait_for(&newer, |v| v.id.is_some()).mod_bits & world::STREAM_SOUNDS, 0);
+        assert_eq!(take(&newer), vec![
+            ("blips.ztd".to_owned(), little_ztd()),
+            ("music/intro.opus".to_owned(), sound.clone()),
+        ]);
+        drop((older, newer));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2491,7 +2786,7 @@ mod tests {
             let result = store.scan("paint", &dir, true, false).and_then(|files| store.preflight("paint", files)).and_then(|p| store.publish(p));
             std::fs::remove_file(dir.join("stream").join(name)).unwrap();
             result.map(|()| {
-                let offer = store.offer(true);
+                let offer = store.offer(true, streams::Takes::ALL);
                 store.remove("paint");
                 offer.map_or(0, |o| serde_json::from_str::<Vec<serde_json::Value>>(&o.json).unwrap().len())
             })
@@ -2504,7 +2799,147 @@ mod tests {
         assert_eq!(offered("a.zdr", &little_ztd()), Ok(0), "a model stays on the server");
         assert_eq!(offered("a.yft", &[0, 255, 254]), Ok(0), "so do the cars of a resource made for another server");
         assert_eq!(offered("a.rpf", &little_ztd()), Ok(0), "an archive is never sent");
+        assert_eq!(offered("a.awc", &[1, 2, 3]), Ok(0), "nor a sound of the game's");
+        // A model file stays on the server, whatever is in it: models go in the manifest's list.
+        assert_eq!(offered("a.s6mo", b"S6MO\x01\x00\x01\x00"), Ok(0), "a model file stays on the server");
+        assert_eq!(offered("a.s6mo", &little_ztd()), Ok(0));
+        // FasterMP's own sounds are offered, whole and good, or the resource does not start.
+        let sound = streams::sound::tests::tone(1, 0.2);
+        assert_eq!(offered("a.opus", &sound), Ok(1));
+        assert!(offered("a.opus", &sound[..sound.len() - 1]).is_err(), "a sound cut short");
+        assert!(offered("a.opus", b"OggS but not really").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gesture_requires_the_invited_peer_and_stays_private() {
+        use proto::{Gesture::Kiss, GestureAction::*, GestureNotice::*};
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let (a, b, spectator) = (join("one"), join("two"), join("three"));
+        let (aid, bid, sid) = (id_of(&a), id_of(&b), id_of(&spectator));
+        for (i,c) in [&a,&b,&spectator].into_iter().enumerate() {
+            c.send_state(PlayerState { seq: 1, health: 100, pos: [i as f32 * 0.4,0.,0.], ..Default::default() });
+        }
+        until(|| a.view().states.contains_key(&bid) && b.view().states.contains_key(&aid)
+            && a.view().states.contains_key(&sid));
+        let wait = |client: &Client, other, expected| until(|| client.events().iter().any(|e|
+            matches!(e, Event::Gesture { from, token: 7, notice, .. } if *from == other && *notice == expected)));
+        a.gesture(bid, 7, Invite(Kiss));
+        wait(&b, aid, Offered(Kiss));
+        spectator.gesture(aid, 7, Accept);
+        a.gesture(bid, 7, Accept);
+        b.gesture(aid, 8, Accept);
+        b.ping(aid);
+        until(|| b.events().iter().any(|e| matches!(e, Event::Pong { .. })));
+        assert!(!a.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
+        b.gesture(aid, 7, Accept);
+        wait(&a, bid, Prepare(Kiss));
+        wait(&b, aid, Prepare(Kiss));
+        // The guest can be in reach before the asker sees the last step.
+        // A duplicate, a bystander or a stale token cannot supply the other half.
+        spectator.gesture(bid, 7, Ready);
+        a.gesture(bid, 8, Ready);
+        b.gesture(aid, 7, Ready);
+        b.gesture(aid, 7, Ready);
+        b.ping(aid);
+        until(|| {
+            let events = b.events();
+            assert!(!events.iter().any(|e| matches!(e, Event::Gesture { notice: Started(_), .. })));
+            events.iter().any(|e| matches!(e, Event::Pong { .. }))
+        });
+        a.gesture(bid, 7, Ready);
+        wait(&a, bid, Started(Kiss));
+        wait(&b, aid, Started(Kiss));
+        b.gesture(aid, 7, Stop);
+        wait(&a, bid, Ended);
+        wait(&b, aid, Ended);
+        b.gesture(aid, 7, Invite(Kiss));
+        wait(&a, bid, Offered(Kiss));
+        a.gesture(bid, 7, Accept);
+        wait(&a, bid, Prepare(Kiss));
+        wait(&b, aid, Prepare(Kiss));
+        b.gesture(aid, 7, Ready);
+        a.died(None, 0);
+        wait(&b, aid, Ended);
+        assert!(!spectator.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
+    }
+
+    #[test]
+    fn gesture_invite_to_a_peer_without_support_ends_only_for_the_sender() {
+        use proto::{Gesture::HoldHands, GestureAction::Invite, GestureNotice::Ended};
+        let (_rt, _server, addr) = serve();
+        let player = Client::connect(&addr, "player", Identity::generate().unwrap()).unwrap();
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let (me, other) = (id_of(&player), id_of(&bot));
+        assert_eq!(bot.view().mod_bits & (world::GESTURES | world::GESTURE_READY), 0);
+        assert_ne!(bot.view().mod_bits & world::EMPTY_WORLD, 0);
+        for c in [&player, &bot] {
+            c.send_state(PlayerState { seq: 1, health: 100, ..Default::default() });
+        }
+        until(|| player.view().states.contains_key(&other) && bot.view().states.contains_key(&me));
+        player.gesture(other, 7, Invite(HoldHands));
+        until(|| player.events().iter().any(|e| matches!(e,
+            Event::Gesture { from, token: 7, notice: Ended, .. } if *from == other
+        )));
+        assert!(!bot.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
+    }
+
+    #[test]
+    fn gesture_acceptance_still_starts_immediately_for_an_older_partner() {
+        use proto::{Gesture::Kiss, GestureAction::*, GestureNotice::*};
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "one", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect_without_gesture_ready(&addr, "two", Identity::generate().unwrap()).unwrap();
+        let (aid, bid) = (id_of(&a), id_of(&b));
+        assert_ne!(a.view().mod_bits & world::GESTURE_READY, 0);
+        assert_eq!(b.view().mod_bits & world::GESTURE_READY, 0);
+        for (c, x) in [(&a, 0.), (&b, 0.5)] {
+            c.send_state(PlayerState { seq: 1, health: 100, pos: [x, 0., 0.], ..Default::default() });
+        }
+        until(|| a.view().states.contains_key(&bid) && b.view().states.contains_key(&aid));
+        let wait = |client: &Client, expected| until(|| client.events().iter().any(|e|
+            matches!(e, Event::Gesture { token: 7, notice, .. } if *notice == expected)));
+        for (sender, guest, id, other) in [(&a, &b, aid, bid), (&b, &a, bid, aid)] {
+            sender.gesture(other, 7, Invite(Kiss));
+            wait(guest, Offered(Kiss));
+            guest.gesture(id, 7, Accept);
+            wait(sender, Started(Kiss));
+            wait(guest, Started(Kiss));
+            guest.gesture(id, 7, Stop);
+            wait(sender, Ended);
+            wait(guest, Ended);
+        }
+    }
+
+    #[test]
+    fn gesture_stops_when_players_separate_and_cannot_restart_at_a_distance() {
+        use proto::{Gesture::HoldHands, GestureAction::*, GestureNotice::*};
+        let (_rt, _server, addr) = serve();
+        let a = Client::connect(&addr, "one", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "two", Identity::generate().unwrap()).unwrap();
+        let (aid, bid) = (id_of(&a), id_of(&b));
+        let at = |seq, x| PlayerState { seq, health: 100, pos: [x, 0., 0.], ..Default::default() };
+        a.send_state(at(1, 0.));
+        b.send_state(at(1, 0.7));
+        until(|| a.view().states.contains_key(&bid) && b.view().states.contains_key(&aid));
+        let wait = |client: &Client, token, expected| until(|| client.events().iter().any(|e|
+            matches!(e, Event::Gesture { token: t, notice, .. } if *t == token && *notice == expected)));
+        a.gesture(bid, 1, Invite(HoldHands));
+        wait(&b, 1, Offered(HoldHands));
+        b.gesture(aid, 1, Accept);
+        wait(&a, 1, Prepare(HoldHands));
+        wait(&b, 1, Prepare(HoldHands));
+        a.gesture(bid, 1, Ready);
+        b.gesture(aid, 1, Ready);
+        wait(&a, 1, Started(HoldHands));
+        wait(&b, 1, Started(HoldHands));
+        b.send_state(at(2, 4.));
+        wait(&a, 1, Ended);
+        wait(&b, 1, Ended);
+        b.gesture(aid, 2, Invite(HoldHands));
+        wait(&b, 2, Ended);
+        assert!(!a.events().iter().any(|e| matches!(e, Event::Gesture { .. })));
     }
 
     #[test]

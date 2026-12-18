@@ -3,7 +3,7 @@
 //!
 //! A server sends a [`heartbeat`] every [`HEARTBEAT_EVERY`]: its
 //! [`Listing`] with its key and the time, as a JSON string, signed with the
-//! server's key. The list keeps a server for two minutes past its last
+//! server's key. The list keeps a server for five minutes past its last
 //! heartbeat, and only a heartbeat signed by the same key updates it, so no
 //! one else can change or take over a listing. [`fetch`] reads the list.
 //!
@@ -22,12 +22,32 @@ use crate::{Error, Identity};
 
 pub mod icon;
 
-/// How often a server tells the list it is still up.
-pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+/// How often a server tells the list it is still up. Every heartbeat is a
+/// paid function call on the list's host, so not more often than needed:
+/// player counts on the list lag by up to this much.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(90);
 /// The least time between two heartbeats of one server: the list refuses
 /// one sooner than 10 s after the last (429), and this leaves room for the
 /// time a request takes.
 pub const HEARTBEAT_GAP: Duration = Duration::from_secs(12);
+/// The heartbeat for a list that doesn't say how long it keeps a server
+/// (the old rate, safe for any list).
+pub const HEARTBEAT_OLD: Duration = Duration::from_secs(30);
+/// Time kept back from a list's `keep_for` for a late or slow heartbeat.
+pub const BEAT_SLACK: Duration = Duration::from_secs(30);
+
+/// How often to beat for the list that answered `body`: a third of the
+/// `keep_for` it reports less [`BEAT_SLACK`], so two lost heartbeats in a row
+/// still leave the third time to arrive, and never more often than
+/// [`HEARTBEAT_GAP`] or less often than [`HEARTBEAT_EVERY`]. A list that
+/// doesn't report it gets [`HEARTBEAT_OLD`].
+pub fn beat_every(body: &str) -> Duration {
+    let keep = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v["keep_for"].as_u64());
+    match keep {
+        Some(secs) => Duration::from_secs(secs.saturating_sub(BEAT_SLACK.as_secs()) / 3).clamp(HEARTBEAT_GAP, HEARTBEAT_EVERY),
+        None => HEARTBEAT_OLD,
+    }
+}
 /// The list's address unless one is given (the deployed site's API).
 pub const DEFAULT_LIST: &str = "https://sixm-servers.vercel.app";
 
@@ -174,7 +194,7 @@ pub fn heartbeat(list: &str, identity: &Identity, listing: &Listing) -> Result<S
     Ok(text)
 }
 
-/// Tells the list this server is going (it would drop off in two minutes
+/// Tells the list this server is going (it would drop off in five minutes
 /// anyway).
 pub fn goodbye(list: &str, identity: &Identity) -> Result<(), Error> {
     let payload = serde_json::to_string(&serde_json::json!({ "key": identity.public_hex(), "time": now(), "gone": true }))?;
@@ -238,6 +258,21 @@ fn parse_news(text: &str) -> Result<Vec<News>, serde_json::Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_heartbeat_follows_what_the_list_keeps() {
+        use super::*;
+        assert_eq!(beat_every(r#"{"ok":true,"keep_for":300}"#), HEARTBEAT_EVERY);
+        assert_eq!(beat_every(r#"{"ok":true,"keep_for":180}"#), Duration::from_secs(50));
+        // Two lost beats still leave the third time before the list lets go.
+        for keep in [60u64, 120, 180, 300, 600] {
+            let every = beat_every(&format!(r#"{{"keep_for":{keep}}}"#));
+            assert!(every * 3 + Duration::from_secs(10) <= Duration::from_secs(keep).max(HEARTBEAT_GAP * 3 + Duration::from_secs(10)), "keep_for {keep}: {every:?}");
+        }
+        assert_eq!(beat_every(r#"{"ok":true,"keep_for":20}"#), HEARTBEAT_GAP);
+        assert_eq!(beat_every(r#"{"ok":true}"#), HEARTBEAT_OLD);
+        assert_eq!(beat_every("not json"), HEARTBEAT_OLD);
+    }
+
     use super::*;
 
     #[test]

@@ -44,6 +44,37 @@ const SPRITE_RACE: u32 = 0x7FEC_961B;
 /// `blip_style_store`: the style the game gives its own shops, and the one a
 /// script's icon is put on. Seen in the game with five icons, 2026-12-16.
 const STYLE_STORE: u32 = 0xFF09_764C;
+/// The game's own styles that, put on a script's mark as a modifier after its
+/// sprite, change only its colour: the icon stays. For an icon on a pin, these
+/// colour the pin (the icon black; white on the black one). White is what
+/// [`STYLE_STORE`] gives already, so it needs none. Seen on the map in build
+/// 1.0.2.1, 2026-12-17, as are [`ICON_COLOURS`].
+const PIN_COLOURS: [(&str, Option<u32>); 9] = [
+    ("white", None),
+    ("black", Some(0xBB36_0971)),
+    ("blue", Some(0xC277_C3A0)),
+    ("green", Some(0x7CB7_69AB)),
+    ("pink", Some(0x589C_BAB2)),
+    ("purple", Some(0x1EB0_123A)),
+    ("red", Some(0x93EF_B87C)),
+    ("teal", Some(0xC0C5_1D12)),
+    ("yellow", Some(0x2302_EB23)),
+];
+/// The same for an icon without a pin. The game multiplies the picture by the
+/// style's colour: black on [`STYLE_STORE`], its own colours in white. On a
+/// pin these colour the icon like the pin, so it can't be seen: two lists, two
+/// names for scripts.
+const ICON_COLOURS: [(&str, Option<u32>); 9] = [
+    ("white", Some(0x2F8D_C236)),
+    ("blue", Some(0x7674_3D16)),
+    ("green", Some(0x8ED5_9B22)),
+    ("grey", Some(0x07D2_56F7)),
+    ("pink", Some(0x20D2_D6CA)),
+    ("purple", Some(0x55AC_73F2)),
+    ("red", Some(0x50F4_99FF)),
+    ("teal", Some(0x8884_F563)),
+    ("yellow", Some(0x4CCD_B7E8)),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -263,6 +294,9 @@ pub(crate) struct Mark {
     pub(crate) label: String,
     /// The sprite the script asked for, in place of the kind's own.
     pub(crate) icon: Option<u32>,
+    /// The style that gives the icon its colour ([`PIN_COLOURS`],
+    /// [`ICON_COLOURS`]).
+    tint: Option<u32>,
 }
 
 impl Mark {
@@ -271,6 +305,31 @@ impl Mark {
     }
     fn style(&self) -> u32 {
         if self.icon.is_some() { STYLE_STORE } else { self.kind.style() }
+    }
+
+    /// The mark in the colour a script asked for: `colour` its pin's,
+    /// `icon_colour` the drawing's, for an icon without a pin.
+    fn coloured(mut self, colour: Option<&str>, icon_colour: Option<&str>) -> Result<Mark, String> {
+        let (field, name, colours) = match (colour, icon_colour) {
+            (None, None) => return Ok(self),
+            (Some(_), Some(_)) => {
+                return Err("a mark takes colour (an icon on a pin) or icon_colour (an icon without one), not both".to_owned());
+            }
+            (Some(c), None) => ("colour", c, &PIN_COLOURS),
+            (None, Some(c)) => ("icon_colour", c, &ICON_COLOURS),
+        };
+        if self.kind.beam() {
+            return Err(format!("a next or finish mark is the game's own checkpoint: it takes no {field}"));
+        }
+        if self.icon.is_none() {
+            return Err(format!("a mark's {field} needs an icon"));
+        }
+        let Some((_, tint)) = colours.iter().find(|(n, _)| *n == name) else {
+            let names: Vec<&str> = colours.iter().map(|(n, _)| *n).collect();
+            return Err(format!("unknown {field} {name:?}: use {}", names.join(", ")));
+        };
+        self.tint = *tint;
+        Ok(self)
     }
 }
 
@@ -323,10 +382,11 @@ pub(crate) fn mark(
         Kind::Organizer => "Race organizer",
         Kind::Place => "Place",
     }));
-    Ok(Mark { pos, kind, label, icon })
+    Ok(Mark { pos, kind, label, icon, tint: None })
 }
 
-/// `race.marks(list)`: a list of `{x, y, z, kind, label?, icon?}` tables.
+/// `race.marks(list)`: a list of `{x, y, z, kind, label?, icon?,
+/// colour?, icon_colour?}` tables.
 pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Mark>> {
     let mut out = Vec::new();
     for entry in list.sequence_values::<Table>() {
@@ -339,6 +399,8 @@ pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Mark>> {
         let label: Option<String> = entry.get("label")?;
         let kind: String = entry.get("kind")?;
         let icon: Option<String> = entry.get("icon")?;
+        let colour: Option<String> = entry.get("colour")?;
+        let icon_colour: Option<String> = entry.get("icon_colour")?;
         out.push(
             mark(
                 entry.get("x")?,
@@ -348,6 +410,7 @@ pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Mark>> {
                 label.as_deref(),
                 icon.as_deref(),
             )
+            .and_then(|m| m.coloured(colour.as_deref(), icon_colour.as_deref()))
             .map_err(mlua::Error::runtime)?,
         );
     }
@@ -446,6 +509,8 @@ pub(crate) fn locked(mut w: larp_net::World) -> larp_net::World {
 trait Backend {
     fn add(&mut self, mark: &Mark) -> Option<i32>;
     fn exists(&self, handle: i32, kind: Kind) -> bool;
+    /// Puts a colour's style on a blip just made, over its sprite.
+    fn tint(&mut self, handle: i32, style: u32);
     fn label(&mut self, handle: i32, kind: Kind, text: &str) -> bool;
     /// False when it could not be moved in place (it is then remade).
     fn move_to(&mut self, handle: i32, kind: Kind, pos: Pos) -> bool;
@@ -498,6 +563,9 @@ impl Backend for Native<'_> {
                 .m
                 .call(n::DOES_BLIP_EXIST, &Args::new().int(handle))
                 .is_some_and(|r| r.bool())
+    }
+    fn tint(&mut self, handle: i32, style: u32) {
+        let _ = self.m.call(n::BLIP_ADD_MODIFIER, &Args::new().int(handle).int(style as i32));
     }
     fn label(&mut self, handle: i32, kind: Kind, text: &str) -> bool {
         // A checkpoint's blip carries the game's own name.
@@ -630,7 +698,9 @@ impl RaceMarks {
             // The same look still in the game: move and relabel in place.
             if let (Some(live), Some(w)) = (slot.as_mut(), target) {
                 let kind = w.kind;
-                if live.mark.kind == kind && live.mark.icon == w.icon && engine.exists(live.handle, kind) {
+                // Another colour is another blip: its style would go on top of the last one.
+                let same = live.mark.kind == kind && live.mark.icon == w.icon && live.mark.tint == w.tint;
+                if same && engine.exists(live.handle, kind) {
                     let stays = d2(live.mark.pos, w.pos) < 0.1225;
                     if stays || engine.move_to(live.handle, kind, w.pos) {
                         live.mark.pos = w.pos;
@@ -647,6 +717,9 @@ impl RaceMarks {
             if let Some(w) = target {
                 match engine.add(w) {
                     Some(handle) => {
+                        if let Some(style) = w.tint {
+                            engine.tint(handle, style);
+                        }
                         let mut mark = w.clone();
                         if !engine.label(handle, w.kind, &w.label) {
                             mark.label.clear();
@@ -1296,6 +1369,7 @@ mod tests {
         next: i32,
         handles: BTreeMap<i32, (Pos, Kind)>,
         labels: BTreeMap<i32, String>,
+        tints: Vec<(i32, u32)>,
         moved: usize,
         removed: usize,
         /// Like the game's race checkpoints: they can't be moved.
@@ -1310,6 +1384,9 @@ mod tests {
         }
         fn exists(&self, h: i32, _: Kind) -> bool {
             self.handles.contains_key(&h)
+        }
+        fn tint(&mut self, h: i32, style: u32) {
+            self.tints.push((h, style));
         }
         fn label(&mut self, h: i32, _: Kind, text: &str) -> bool {
             self.labels.insert(h, text.to_owned());
@@ -1411,6 +1488,66 @@ mod tests {
         assert_eq!((e.next, e.moved, e.removed), (1, 1, 0), "moved in place");
         t.reconcile(&[at(20.0, "0x2")], &mut e);
         assert_eq!((e.next, e.removed), (2, 1), "another icon, another blip");
+    }
+
+    /// A bank with an icon, in these colours.
+    fn bank(x: f32, colour: Option<&str>, icon_colour: Option<&str>) -> Result<Mark, String> {
+        mark(x, 0.0, 0.0, "place", Some("Bank"), Some("0x1"))?.coloured(colour, icon_colour)
+    }
+
+    #[test]
+    fn a_colour_is_the_pins_or_the_icons() {
+        assert_eq!(bank(0.0, None, None).unwrap().tint, None);
+        assert_eq!(bank(0.0, Some("white"), None).unwrap().tint, None, "a pin is white already");
+        // The same name is another style on a pin and on an icon without one.
+        assert_eq!(bank(0.0, Some("red"), None).unwrap().tint, Some(0x93EF_B87C));
+        assert_eq!(bank(0.0, None, Some("red")).unwrap().tint, Some(0x50F4_99FF));
+        assert_eq!(bank(0.0, None, Some("white")).unwrap().tint, Some(0x2F8D_C236));
+        assert!(bank(0.0, Some("red"), Some("red")).is_err());
+        // An unknown one names those there are.
+        let e = bank(0.0, Some("grey"), None).unwrap_err();
+        assert_eq!(e, "unknown colour \"grey\": use white, black, blue, green, pink, purple, red, teal, yellow");
+        let e = bank(0.0, None, Some("black")).unwrap_err();
+        assert_eq!(e, "unknown icon_colour \"black\": use white, blue, green, grey, pink, purple, red, teal, yellow");
+        // Only an icon has one, and a checkpoint has none.
+        for (c, i) in [(Some("red"), None), (None, Some("red"))] {
+            assert!(m(0.0, "place", "Bank").coloured(c, i).unwrap_err().ends_with("needs an icon"));
+            for kind in ["next", "finish"] {
+                assert!(m(0.0, kind, "Go").coloured(c, i).unwrap_err().contains("checkpoint"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_gives_a_mark_its_colour() {
+        let lua = mlua::Lua::new();
+        let marks = |src: &str| parse(&lua.load(src).eval::<Table>().unwrap());
+        let got = marks(
+            r#"{{x=1,y=2,z=3,kind="place",icon="0x1",colour="teal"},
+                {x=1,y=2,z=3,kind="place",icon="0x1",icon_colour="teal"},
+                {x=1,y=2,z=3,kind="place",icon="0x1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(got.iter().map(|w| w.tint).collect::<Vec<_>>(), [Some(0xC0C5_1D12), Some(0x8884_F563), None]);
+        assert!(marks(r#"{{x=1,y=2,z=3,kind="place",icon="0x1",colour="mauve"}}"#).is_err());
+        assert!(marks(r#"{{x=1,y=2,z=3,kind="place",colour="teal"}}"#).is_err());
+    }
+
+    #[test]
+    fn a_mark_is_coloured_once_and_remade_for_another_colour() {
+        let (mut e, mut t) = (Mock::default(), RaceMarks::default());
+        let red = |x| bank(x, Some("red"), None).unwrap();
+        t.reconcile(&[red(10.0)], &mut e);
+        t.reconcile(&[red(10.0)], &mut e);
+        t.reconcile(&[red(20.0)], &mut e);
+        assert_eq!((e.next, e.moved, e.removed), (1, 1, 0), "kept, then moved in place");
+        assert_eq!(e.tints, [(1, 0x93EF_B87C)]);
+        t.reconcile(&[bank(20.0, None, Some("red")).unwrap()], &mut e);
+        assert_eq!((e.next, e.removed), (2, 1), "another colour, another blip");
+        assert_eq!(e.tints, [(1, 0x93EF_B87C), (2, 0x50F4_99FF)]);
+        // Back to none: a new blip the game is asked nothing more about.
+        t.reconcile(&[bank(20.0, None, None).unwrap()], &mut e);
+        assert_eq!((e.next, e.removed, e.tints.len()), (3, 2, 2));
     }
 
     #[test]

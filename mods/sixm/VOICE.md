@@ -56,7 +56,8 @@ mic -> WASAPI capture (48 kHz mono, 20 ms frames)
     their zone at any distance; the nearest-8 limit still applies), as `"talk"`,
     `"radio"` (the channel hears the member only while the Radio key is held:
     its frames go under their own datagram tag, switched on by a capability bit
-    both sides offer) or `"listen"`;
+    both sides offer), `"radio2"` (the same for the second Radio key, under a
+    second tag and bit of its own) or `"listen"`;
   - a resource can override it, like FiveM's voice resources:
     - `voice.set_range(id, metres)` (whisper, normal, shout);
     - `voice.set_targets(id, {ids...} | nil)` for radios and calls: those
@@ -86,8 +87,10 @@ mic -> WASAPI capture (48 kHz mono, 20 ms frames)
 - Client scripts get `voice.talking(id)` and `voice_start` / `voice_stop`, so a
   resource can draw its own.
 - Built: every client script gets `voice.radio_held()`: true while this player's
-  frames go out as radio (the Radio key held, armed by the server, voice on, no
-  menu over it). A read only; it cannot open the microphone.
+  frames go out as radio (either Radio key held, armed by the server, voice on, no
+  menu over it), and then a second value, `"radio"` or `"radio2"`, for which key.
+  A read only; it cannot open the microphone. With both keys held the first one
+  talks: a frame goes out with one key.
 
 ## Privacy
 - Off until the player turns it on; the mic opens only then.

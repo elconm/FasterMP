@@ -31,6 +31,10 @@ access, allow only the network profiles you intend to host on.
 Only have `sixm-server.exe`? Put it in a folder of its own and double-click
 it: it asks the same and writes the rest.
 
+**On Linux:** download `sixm-server-linux-x64.tar.gz` from the same release,
+then `tar -xzf sixm-server-linux-x64.tar.gz && cd sixm-server && ./sixm-server`.
+It asks the same questions. To run it in Docker instead, see section 9.
+
 The window is the server's **console**: type `help` there. Close the window
 or press Ctrl+C to stop it.
 
@@ -176,7 +180,8 @@ or advertise a friends invite.
   public IPv4 address.
 - **If neither helps,** a tunnel that supports UDP, such as playit.gg's, can forward to
   `localhost:30120`. Put the endpoint it supplies under `[list]` in
-  `server.toml`, for example `public = "example.com:12345"`.
+  `server.toml`, for example `public = "example.com:12345"`. An IPv6 address
+  goes in brackets: `public = "[2001:db8::1]:12345"`.
 - **Still no connection:** check the firewall for the profile and UDP port
   you intend to serve.
 - **Only some friends can't:** check their exact refusal against the

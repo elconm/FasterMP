@@ -31,18 +31,19 @@ Needs a jailbroken PS5 with an ELF loader on port 9021, and the game at PPSA3850
 4. Send `sixm-bridge-ps5.elf` (check it against `sixm-bridge-ps5.elf.sha256`) to port 9021. A few seconds later it joins.
 
 - **Chat:** L1 + Right opens the chat box and the PS5 keyboard. Circle closes a box. L1 + Left opens the ped menu.
+- **Voice:** with Leonida Duo M15b5 or newer, through the DualSense's mic and the TV. **Off unless `--ps5-voice` is in `args.txt`**, until the game side stops its mic by itself when the bridge goes quiet. Hold the touchpad to talk, or press R1 + Left for an open mic, which ends when you leave or change servers or the link drops. The server decides who hears you, as on PC.
 - **Logs:** `/data/sixm-bridge/bridge.log`, over FTP.
 - **Companion page:** `http://<PS5-IP>:30182/?t=<token>` from a phone on the same network, for the server browser and the scripts' log. The token is in `bridge.log`, and every request needs it. `--no-companion` turns it off.
 - **Stopping:** nothing can stop a payload from outside. The bridge leaves cleanly at `--exit-after`, or when its main loop hangs for 60 s.
 - **Don't run two bridges with one key:** they kick each other off the server.
 
-Not yet: hits from the PS5 on PC players (off in Leonida Duo for now), voice, crouch, and the server browser on the TV.
+Not yet: hits from the PS5 on PC players (off in Leonida Duo for now), crouch, and the server browser on the TV.
 Test on your own server first.
 
 ## Building
 
-- **Linux (for tests):** `cargo build --release -p sixm-ps5-bridge`. Add `--features voice` for a laptop's microphone and speakers (needs ALSA's headers).
-- **The PS5 payload:** [`ps5/build-bridge-ps5.sh`](ps5/build-bridge-ps5.sh), with Rust nightly and `rust-src`, [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) v0.50 and LLVM 18. [`ps5/ci-build.sh`](ps5/ci-build.sh) is what CI runs on Ubuntu.
+- **Linux (for tests):** `cargo build --release -p sixm-ps5-bridge`. Add `--features voice` for a laptop's microphone and speakers (needs ALSA's headers), or `--features voice-link` for the PS5's mic and speakers over the game link (tests with a fake console).
+- **The PS5 payload:** [`ps5/build-bridge-ps5.sh`](ps5/build-bridge-ps5.sh), with Rust nightly and `rust-src`, [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) v0.50 and LLVM 18. `PS5_FEATURES=ps5-voice` builds it with voice, as releases do. [`ps5/ci-build.sh`](ps5/ci-build.sh) is what CI runs on Ubuntu.
 - **The test with no PS5:** [`tests/no_ps5.sh`](tests/no_ps5.sh) runs a private server, a bot as the PC player and a fake PS5 ([`tests/fake_ps5.py`](tests/fake_ps5.py)) on one Linux machine. Nothing leaves it.
 
 ## Credits and licences
@@ -52,7 +53,7 @@ Test on your own server first.
 - **Leonida Duo:** built by the port's author on the OpenLeonidaLoader reconstruction of AlexZero's LeonidaLoader, with patches from VI-Patch. It is not part of this repository and isn't shipped with our releases.
 - **Changes here from the port's M15b bridge:**
   - builds from the workspace's crates;
-  - voice off by default;
+  - voice off by default, except in the PS5 payload (`ps5-voice`);
   - the companion page's token is 16 random bytes, compared whole and in constant time, and the page doesn't start without randomness;
   - request size limits;
   - names cut on a character boundary.

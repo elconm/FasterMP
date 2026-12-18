@@ -39,6 +39,9 @@ fn fingerprint((len, sha): &(u32, String)) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// How far from the part's own origin a corner may be, in metres (the player's game's rule too).
+const MOST_REACH: f32 = 1000.;
+
 fn check(p: &Part) -> Result<(), &'static str> {
     if p.lod > 3 {
         return Err("lod must be 0..3");
@@ -52,8 +55,10 @@ fn check(p: &Part) -> Result<(), &'static str> {
         return Err("expected 3..65535 corners and 1..131072 faces");
     }
     for c in &p.corners {
-        if c.iter().any(|v| !v.is_finite()) || (0..3).any(|a| c[a] < p.low[a] || c[a] > p.high[a]) {
-            return Err("every corner must be inside low/high");
+        // Outside the stock part's box a part goes in grown, with a box of its own (the player's
+        // game fits it in place only when it is inside).
+        if c.iter().any(|v| !v.is_finite()) || (0..3).any(|a| c[a].abs() > MOST_REACH) {
+            return Err("every corner must be within 1000 m of the part's origin");
         }
         let n = c[3] * c[3] + c[4] * c[4] + c[5] * c[5];
         if !(0.98..=1.02).contains(&n) {
@@ -139,7 +144,7 @@ mod tests {
             ("\"lod\":0", "\"lod\":4"),
             ("[2400,", "[0,"),
             (SHA, "abc"),
-            ("[0,1,2,0,0,1]", "[0,1,3,0,0,1]"),
+            ("[0,1,2,0,0,1]", "[0,1,3000,0,0,1]"),
             ("[0,1,2,0,0,1]", "[0,1,2,0,0,2]"),
             ("[[0,1,2]]", "[[0,1,3]]"),
             ("\"high\":[1,1,2]", "\"high\":[1,1,-1]"),

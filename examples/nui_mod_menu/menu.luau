@@ -125,7 +125,15 @@ end
 
 RegisterNUICallback("mod-menu-action", function(data, reply)
     local function reject(message) reply({ ok = false, error = message }) end
-    if not active or type(data) ~= "table" or data.revision ~= revision then
+    if not active or type(data) ~= "table" then
+        return reject("This menu changed. Try again.")
+    end
+    -- Closing never waits for the page to catch up: a menu redrawn just
+    -- before its close key was pressed stayed open.
+    if data.action == "close" then
+        reply({ok = true}); close(); return
+    end
+    if data.revision ~= revision then
         return reject("This menu changed. Try again.")
     end
     if data.action == "back" and #active.path == 1 and type(active.spec.onBack) == "function" then

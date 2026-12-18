@@ -1,7 +1,7 @@
 //! Nearby push-to-talk voice on Windows. Device I/O stays off the game thread.
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use larp_mod_api::Mod;
-use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, compact_voice, voice_extension}};
+use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, VoiceKey, compact_voice, voice_extension}};
 use opus_pure::{Application, OpusEncoder, OpusDecoder};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -225,8 +225,10 @@ const AUTO: u32 = 1;
 const PUSH: u32 = 2;
 /// The Radio key is held: frames go to the radio channels as well.
 const RADIO: u32 = 4;
+/// The second Radio key is held: frames go to the `"radio2"` channels as well.
+const RADIO2: u32 = 8;
 /// The bits of a capture stamp that say how the microphone is open; the epoch is above them.
-const MODE_BITS: u32 = 3;
+const MODE_BITS: u32 = 4;
 const EPOCH_MASK: u32 = u32::MAX >> MODE_BITS;
 
 fn want(key: bool, hot: bool, ui: bool, front: bool, enabled: bool) -> u32 {
@@ -248,12 +250,24 @@ fn radio_mode(key: bool, ui: bool, armed: bool, front: bool, enabled: bool) -> u
     }
 }
 
+/// What the second Radio key adds to [`want`]: nothing, or [`PUSH`] and [`RADIO2`]. The
+/// same rule as [`radio_mode`] for its own key and its own word from the server
+/// (`armed`). `radio` is what [`radio_mode`] gave: with both keys held the first
+/// one talks and the second adds nothing, so a frame goes out with one key.
+fn radio2_mode(key: bool, ui: bool, armed: bool, front: bool, enabled: bool, radio: u32) -> u32 {
+    if radio == 0 && key && !ui && armed && front && enabled {
+        PUSH | RADIO2
+    } else {
+        0
+    }
+}
+
 /// Whether the microphone starts a new epoch, so that frames taken under the
-/// old one are thrown away: when it closes, when hot mic or the Radio key
-/// changes (a frame is sent marked as radio only if it was taken with the key
+/// old one are thrown away: when it closes, when hot mic or either Radio key
+/// changes (a frame is sent marked as radio only if it was taken with that key
 /// held), or when its lease ran out.
 fn new_epoch(mode: u32, was: u32, expired: bool) -> bool {
-    mode == 0 || (mode ^ was) & (AUTO | RADIO) != 0 || expired
+    mode == 0 || (mode ^ was) & (AUTO | RADIO | RADIO2) != 0 || expired
 }
 
 fn capture_stamp(epoch: u32, mode: u32) -> u32 {
@@ -271,20 +285,59 @@ pub fn set_radio_armed(on: bool) {
     RADIO_ARMED.store(on, Ordering::Release);
 }
 
+/// Set by the server's `sixm:voice:radio` (its second argument): the player is on a
+/// `"radio2"` channel, so the second Radio key does something.
+static RADIO2_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_radio2_armed(on: bool) {
+    RADIO2_ARMED.store(on, Ordering::Release);
+}
+
+/// What `sixm:voice:radio` says: whether each Radio key has a channel. A server from before
+/// the second key sends one boolean, and the second key is then never armed.
+pub fn armed_by(args: &[serde_json::Value]) -> (bool, bool) {
+    let on = |i: usize| args.get(i).and_then(|v| v.as_bool()).unwrap_or(false);
+    (on(0), on(1))
+}
+
 /// Whether the frames being taken now go out as radio, as `voice_tick` last
 /// left it. It only reports the mode the key and the other inputs already
 /// gave: nothing reads it back into [`radio_mode`], and there is no setter
 /// outside this file.
 static RADIO_OPEN: AtomicBool = AtomicBool::new(false);
+/// Whether those frames go out with the second Radio key, as `voice_tick` last left it.
+/// Only meaningful while [`RADIO_OPEN`] is set, which it is also for the second key.
+static RADIO2_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// Whether a capture taken in `mode` is sent as radio (the bit the send tests).
+/// Whether a capture taken in `mode` is sent as radio, with either key (the bits the send tests).
 fn sends_as_radio(mode: u32) -> bool {
-    mode & RADIO != 0
+    mode & (RADIO | RADIO2) != 0
 }
 
-/// True while this player talks on the radio. Read-only for scripts.
+/// The Radio key a capture taken in `mode` is sent with: the first key's tag, the second's, or none (a plain frame).
+fn sent_with(mode: u32) -> Option<VoiceKey> {
+    if mode & RADIO != 0 {
+        Some(VoiceKey::Radio)
+    } else if mode & RADIO2 != 0 {
+        Some(VoiceKey::Radio2)
+    } else {
+        None
+    }
+}
+
+/// True while this player talks on the radio, with either key. Read-only for scripts.
 pub fn radio_open() -> bool {
     RADIO_OPEN.load(Ordering::Acquire)
+}
+
+/// Which Radio key the player talks with now: `"radio"` or `"radio2"`, none when
+/// they are not talking on the radio. Read-only for scripts.
+pub fn radio_key() -> Option<&'static str> {
+    match (radio_open(), RADIO2_OPEN.load(Ordering::Acquire)) {
+        (false, _) => None,
+        (true, false) => Some("radio"),
+        (true, true) => Some("radio2"),
+    }
 }
 
 #[derive(Default)]
@@ -381,7 +434,6 @@ pub(crate) fn new_session() {
     // The next game's decoder and wideband negotiation also start clean.
     stop();
 }
-
 
 // An explicitly requested, bounded test. Only counts and device states
 // leave the client; no samples, level values, names, or device identifiers.
@@ -917,6 +969,7 @@ pub fn stop() {
     clear_badge();
     SENDING.store(false, Ordering::Release);
     RADIO_OPEN.store(false, Ordering::Release);
+    RADIO2_OPEN.store(false, Ordering::Release);
     let old = AUDIO.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(a) = old {
         a.capture.store(0, Ordering::Release);
@@ -996,14 +1049,29 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
     static RADIO_WITH_UI: AtomicBool = AtomicBool::new(false);
     let radio_with_ui = still_the_uis(radio_key, ui, RADIO_WITH_UI.load(Ordering::Relaxed));
     RADIO_WITH_UI.store(radio_with_ui, Ordering::Relaxed);
+    static RADIO2_KEY: AtomicBool = AtomicBool::new(false);
+    let radio2_key = crate::keys::radio2_held(m, RADIO2_KEY.load(Ordering::Relaxed));
+    RADIO2_KEY.store(radio2_key, Ordering::Relaxed);
+    static RADIO2_WITH_UI: AtomicBool = AtomicBool::new(false);
+    let radio2_with_ui = still_the_uis(radio2_key, ui, RADIO2_WITH_UI.load(Ordering::Relaxed));
+    RADIO2_WITH_UI.store(radio2_with_ui, Ordering::Relaxed);
     let enabled = ENABLED.load(Ordering::Acquire);
+    let radio = radio_mode(
+        radio_key,
+        radio_with_ui,
+        RADIO_ARMED.load(Ordering::Acquire) && c.radio_voice(),
+        front,
+        enabled,
+    );
     let mode = want(key, visible, with_ui, front, enabled)
-        | radio_mode(
-            radio_key,
-            radio_with_ui,
-            RADIO_ARMED.load(Ordering::Acquire) && c.radio_voice(),
+        | radio
+        | radio2_mode(
+            radio2_key,
+            radio2_with_ui,
+            RADIO2_ARMED.load(Ordering::Acquire) && c.radio2_voice(),
             front,
             enabled,
+            radio,
         );
     let want = mode != 0;
     if let Some(d) = counts.as_deref_mut() {
@@ -1019,6 +1087,7 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
             Err(_) => {
                 ENABLED.store(false, Ordering::Release);
                 RADIO_OPEN.store(false, Ordering::Release);
+                RADIO2_OPEN.store(false, Ordering::Release);
                 m.log("FasterMP voice: no audio worker available");
                 return 2;
             }
@@ -1051,9 +1120,11 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
             Ordering::Release,
         );
         RADIO_OPEN.store(want && sends_as_radio(mode), Ordering::Release);
+        RADIO2_OPEN.store(want && mode & RADIO2 != 0, Ordering::Release);
     } else {
         a.capture.store(0, Ordering::Release);
         RADIO_OPEN.store(false, Ordering::Release);
+        RADIO2_OPEN.store(false, Ordering::Release);
         return 0;
     }
     for (epoch, at, frame) in a.heard.try_iter().take(8) {
@@ -1065,9 +1136,16 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
                 d.tx += 1;
                 d.signal += u32::from(frame[1..WIRE].iter().any(|x| x.abs_diff(128) > 10));
             }
-            // The epoch changes with the Radio key, so every frame of this one was taken as `a.mode` says.
-            if a.mode & RADIO != 0 {
-                c.send_voice_radio(SEQ.fetch_add(1, Ordering::Relaxed), frame);
+            // The epoch changes with either Radio key, so every frame of this one was taken as `a.mode` says.
+            if let Some(key) = sent_with(a.mode) {
+                match key {
+                    VoiceKey::Radio => {
+                        c.send_voice_radio(SEQ.fetch_add(1, Ordering::Relaxed), frame)
+                    }
+                    VoiceKey::Radio2 => {
+                        c.send_voice_radio2(SEQ.fetch_add(1, Ordering::Relaxed), frame)
+                    }
+                }
             } else {
                 c.send_voice(SEQ.fetch_add(1, Ordering::Relaxed), frame);
             }
@@ -1207,9 +1285,170 @@ mod tests {
     fn the_radio_read_clears_when_voice_stops() {
         RADIO_OPEN.store(true, Ordering::Release);
         assert!(radio_open());
+        assert_eq!(radio_key(), Some("radio"));
+        // The second key reads as itself, and as radio too: `radio_open` is true for either key.
+        RADIO2_OPEN.store(true, Ordering::Release);
+        assert!(radio_open());
+        assert_eq!(radio_key(), Some("radio2"));
         // `voice_tick` calls `stop` when voice is off, not joined or `voice` is not running.
         stop();
         assert!(!radio_open());
+        assert_eq!(radio_key(), None);
+        // A stale second-key flag says nothing while the radio is not open.
+        RADIO2_OPEN.store(true, Ordering::Release);
+        assert_eq!(radio_key(), None);
+        RADIO2_OPEN.store(false, Ordering::Release);
+    }
+
+    /// The hard rule, for two keys: the microphone opens only while a key the player bound is held,
+    /// and each radio bit comes only from its own key and its own word from the server. With both
+    /// keys held the first one talks, and the second adds nothing: one key per frame, never both.
+    #[test]
+    fn the_second_radio_bit_comes_only_from_its_key_and_the_first_key_wins() {
+        for bits in 0..128 {
+            let b = |n: i32| bits & (1 << n) != 0;
+            let (key, key2, ui, armed, armed2, front, enabled) =
+                (b(0), b(1), b(2), b(3), b(4), b(5), b(6));
+            let radio = radio_mode(key, ui, armed, front, enabled);
+            let mode = radio | radio2_mode(key2, ui, armed2, front, enabled, radio);
+            let ok = !ui && front && enabled;
+            let first = key && armed && ok;
+            let second = key2 && armed2 && ok && !first;
+            let expect = match (first, second) {
+                (true, _) => PUSH | RADIO,
+                (false, true) => PUSH | RADIO2,
+                _ => 0,
+            };
+            assert_eq!(mode, expect, "{bits:07b}");
+            assert!(
+                mode & (RADIO | RADIO2) != (RADIO | RADIO2),
+                "never both keys on one frame: {bits:07b}"
+            );
+            if !key && !key2 {
+                assert_eq!(mode, 0, "no key held, no microphone: {bits:07b}");
+            }
+            if !key2 {
+                assert_eq!(
+                    mode & RADIO2,
+                    0,
+                    "the second bit needs the second key: {bits:07b}"
+                );
+            }
+            if !armed2 {
+                assert_eq!(
+                    mode & RADIO2,
+                    0,
+                    "a server that never said so (an old one): the key does nothing: {bits:07b}"
+                );
+            }
+            // Hot mic, the talk key and everything else `want` weighs cannot set it.
+            assert_eq!(want(b(0), b(1), b(2), b(5), b(6)) & !(AUTO | PUSH), 0);
+            // What a frame is sent with follows the bits and nothing else.
+            assert_eq!(
+                sent_with(mode),
+                match expect {
+                    e if e & RADIO != 0 => Some(VoiceKey::Radio),
+                    e if e & RADIO2 != 0 => Some(VoiceKey::Radio2),
+                    _ => None,
+                },
+                "{bits:07b}"
+            );
+            assert_eq!(
+                sends_as_radio(mode),
+                expect & (RADIO | RADIO2) != 0,
+                "{bits:07b}"
+            );
+        }
+        // Held together: the first one talks, and letting it go hands the frame to the second.
+        let both = radio_mode(true, false, true, true, true);
+        assert_eq!(
+            both | radio2_mode(true, false, true, true, true, both),
+            PUSH | RADIO
+        );
+        assert_eq!(radio2_mode(true, false, true, true, true, 0), PUSH | RADIO2);
+        // The first key held with no radio channel does nothing, so the second still talks.
+        let none = radio_mode(true, false, false, true, true);
+        assert_eq!(
+            radio2_mode(true, false, true, true, true, none),
+            PUSH | RADIO2
+        );
+    }
+
+    /// New client with an old server, and old client with a new server (which sends both booleans).
+    #[test]
+    fn the_second_key_is_armed_only_by_the_servers_second_boolean() {
+        use serde_json::json;
+        assert_eq!(
+            armed_by(&[json!(true)]),
+            (true, false),
+            "an older server: one boolean, the second key never armed"
+        );
+        assert_eq!(armed_by(&[json!(false)]), (false, false));
+        assert_eq!(armed_by(&[json!(true), json!(true)]), (true, true));
+        assert_eq!(
+            armed_by(&[json!(false), json!(true)]),
+            (false, true),
+            "only the second key"
+        );
+        assert_eq!(armed_by(&[json!(true), json!(false)]), (true, false));
+        assert_eq!(armed_by(&[]), (false, false));
+        assert_eq!(
+            armed_by(&[json!(1), json!("yes")]),
+            (false, false),
+            "not a boolean is not a yes"
+        );
+    }
+
+    #[test]
+    fn a_frame_is_never_marked_with_the_other_radio_key() {
+        let (hot, radio, radio2) = (AUTO, PUSH | RADIO, PUSH | RADIO2);
+        // A new epoch, so frames taken before are thrown away, when either key goes down or up,
+        // and when one is let go for the other.
+        for (was, mode) in [
+            (0, radio2),
+            (PUSH, radio2),
+            (hot, hot | radio2),
+            (radio2, PUSH),
+            (radio2, 0),
+            (radio, radio2),
+            (radio2, radio),
+            (hot | radio, hot | radio2),
+        ] {
+            assert!(new_epoch(mode, was, false), "{was:04b} -> {mode:04b}");
+        }
+        for (was, mode) in [
+            (radio2, radio2),
+            (hot | radio2, hot | radio2),
+            (hot, hot | PUSH),
+        ] {
+            assert!(!new_epoch(mode, was, false), "{was:04b} -> {mode:04b}");
+        }
+        // The stamp keeps the second bit apart from the epoch, in the four bits below it.
+        for mode in [
+            RADIO2,
+            PUSH | RADIO2,
+            AUTO | PUSH | RADIO2,
+            AUTO | PUSH | RADIO | RADIO2,
+        ] {
+            assert!(mode < 1 << MODE_BITS);
+            for epoch in [0, 1, 12345, EPOCH_MASK] {
+                let stamp = capture_stamp(epoch, mode);
+                assert_eq!(
+                    (epoch_of(stamp), stamp & (AUTO | PUSH | RADIO | RADIO2)),
+                    (epoch, mode)
+                );
+            }
+        }
+        assert_eq!(
+            capture_stamp(EPOCH_MASK, AUTO | PUSH | RADIO | RADIO2),
+            u32::MAX
+        );
+        assert_eq!(EPOCH_MASK, u32::MAX >> 4, "the epoch gave a bit up");
+        // A frame stamped under one key is not one of the epoch after the other.
+        assert_ne!(
+            epoch_of(capture_stamp(7, radio)),
+            epoch_of(capture_stamp(8, radio2))
+        );
     }
 
     #[test]
@@ -1271,7 +1510,7 @@ mod tests {
             epoch_of(capture_stamp(8, hot | radio))
         );
         assert_eq!(
-            capture_stamp(EPOCH_MASK, AUTO | PUSH | RADIO),
+            capture_stamp(EPOCH_MASK, AUTO | PUSH | RADIO | RADIO2),
             u32::MAX,
             "the epoch fills the stamp above the mode"
         );

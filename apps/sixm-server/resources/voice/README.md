@@ -61,12 +61,15 @@ A third word says how the player is on the channel:
 
 - `"talk"` (the default): whatever they say reaches the channel. A phone call.
 - `"radio"`: the channel hears them only while they hold their Radio key.
+- `"radio2"`: the channel hears them only while they hold their second Radio key
+  (Radio 2). For a player who talks on two nets with a key each.
 - `"listen"`: the channel never hears them. A scanner.
 
 Every word hears the whole channel. Joining a channel again with another word
 changes it, and a word that is not one of these joins no one. A player binds
-the Radio key in Settings, under Controls; it has no key until they do, and
-takes the same hold keys and mouse buttons as the talk key.
+the Radio and Radio 2 keys in Settings, under Controls; they have no key until
+they do, and take the same hold keys and mouse buttons as the talk key. Neither
+shares a key with the talk key or with each other.
 
 - Everyone on the channel hears everyone else on it in the same zone, at any
   distance, whatever range mode the talker is in. The client does not lower
@@ -85,15 +88,24 @@ takes the same hold keys and mouse buttons as the talk key.
 - The Radio key opens the microphone only while it is held, and only for a
   player on a `"radio"` channel; no script, event or setting can open it. While it
   is held the frame also reaches the player's `"talk"` and `"radio"` channels. The
-  talk key alone reaches `"talk"` channels only. People near you hear you
-  either way, as in a room: use a short range if you do not want that.
-- A player on a `"radio"` channel is told so with the client event
-  `sixm:voice:radio`, and only then does the key do anything. Calling
-  `voice.join` often is safe: a repeat changes nothing, and the player is told
-  at most twice a second.
-- Radio needs a client and a server that both offer it (`world.rs`, `RADIO_VOICE`). An
-  older client on a `"radio"` channel hears it but cannot talk to it: its talk key
-  reaches only the people near it. On an older server the Radio key does nothing.
+  Radio 2 key is the same for `"radio2"` channels: only while it is held, only for
+  a player on a `"radio2"` channel, reaching their `"talk"` and `"radio2"` channels
+  and never a `"radio"` one. The talk key alone reaches `"talk"` channels only.
+  People near you hear you either way, as in a room: use a short range if you do
+  not want that.
+- If both radio keys are held at once, the first Radio key is the one that
+  talks (while it has a `"radio"` channel to talk on): a frame goes with one key,
+  never both.
+- A player on a `"radio"` or `"radio2"` channel is told so with the client event
+  `sixm:voice:radio`, with a boolean for each key, and only then does that key do
+  anything. Calling `voice.join` often is safe: a repeat changes nothing, and the
+  player is told at most twice a second.
+- Radio needs a client and a server that both offer it (`world.rs`, `RADIO_VOICE`),
+  and Radio 2 the same with `RADIO2_VOICE`. An older client on a `"radio"` channel
+  hears it but cannot talk to it: its talk key reaches only the people near it. A
+  client from before the second key reads only the first boolean, and on a
+  `"radio2"` channel hears it but cannot talk to it in the same way. On an older
+  server the Radio keys do nothing.
 - Your resource decides who may join.
 - Channels end when the voice resource stops or restarts, and when the player leaves.
   A resource that stops does not take its players off their channels.
@@ -120,5 +132,21 @@ hears them. Every channel they are on by `"talk"` hears them whether or not the 
 is held, so use `"talk"` only for a channel that should always hear them (a phone
 call). Which channel is chosen, and who may change it, is the resource's rule: FasterMP
 keeps no "current radio".
+
+### Two Radio keys, two radios at once
+
+A player who should answer two nets without a step in between puts one on
+`"radio"` and the other on `"radio2"`. The Radio key then talks on the first and
+the Radio 2 key on the second, and they hear both.
+
+```lua
+-- a crew net (channel 1) on the first key, a site-wide net (channel 2) on the second
+emit("voice:join", id, 1, "radio")
+emit("voice:join", id, 2, "radio2")
+```
+
+There are two keys, not more: a third net is one of the two keys plus switching,
+as above. A script can read which key is talking with `voice.radio_held()`, see
+`docs/modding/reference.md`.
 
 Reference: https://github.com/AvarianKnight/pma-voice

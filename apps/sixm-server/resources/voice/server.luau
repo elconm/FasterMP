@@ -2,7 +2,7 @@
 -- Other resources put a player on a channel with emit("voice:join", id, channel)
 -- and take them off with emit("voice:leave", id, channel). `on` hears only the
 -- server's own scripts, never a player's client. A third word says how they
--- are on it: "talk" (the default), "radio" or "listen".
+-- are on it: "talk" (the default), "radio", "radio2" or "listen".
 on("voice:join", function(id, channel, how) voice.join(id, channel, how) end)
 on("voice:leave", function(id, channel) voice.leave(id, channel) end)
 local modes = {whisper = 0, normal = 1, shout = 2}

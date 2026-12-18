@@ -43,6 +43,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 pub mod game;
@@ -401,6 +402,74 @@ impl Result4 {
     }
 }
 
+/// Key and pad presses of ticks a mod let pass, kept for its next tick
+/// ([`Mod::carry_presses`]); one set per mod, as each has its own copy of
+/// this crate.
+struct Carried {
+    keys: [AtomicU64; 4],
+    pad: AtomicU32,
+}
+
+static CARRIED: Carried = Carried::new();
+
+impl Carried {
+    const fn new() -> Self {
+        Self {
+            keys: [const { AtomicU64::new(0) }; 4],
+            pad: AtomicU32::new(0),
+        }
+    }
+    fn add_key(&self, vk: u32) {
+        if vk < 256 {
+            self.keys[vk as usize / 64].fetch_or(1 << (vk % 64), Ordering::Relaxed);
+        }
+    }
+    fn key(&self, vk: u32) -> bool {
+        vk < 256 && self.keys[vk as usize / 64].load(Ordering::Relaxed) & (1 << (vk % 64)) != 0
+    }
+    fn add_pad(&self, buttons: u32) {
+        self.pad.fetch_or(buttons, Ordering::Relaxed);
+    }
+    fn pad(&self, buttons: u32) -> bool {
+        self.pad.load(Ordering::Relaxed) & buttons != 0
+    }
+    fn clear(&self) {
+        for k in &self.keys {
+            k.store(0, Ordering::Relaxed);
+        }
+        self.pad.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::Carried;
+
+    #[test]
+    fn a_press_is_kept_until_cleared() {
+        let c = Carried::new();
+        assert!(!c.key(0x77) && !c.pad(1));
+        c.add_key(0x77);
+        c.add_key(0xC0);
+        c.add_pad(0x40);
+        assert!(
+            c.key(0x77) && c.key(0xC0) && !c.key(0x72),
+            "only the keys pressed"
+        );
+        assert!(c.pad(0x40 | 1) && !c.pad(1), "any of the buttons asked for");
+        c.clear();
+        assert!(!c.key(0x77) && !c.key(0xC0) && !c.pad(0x40));
+    }
+
+    #[test]
+    fn keys_out_of_range_are_never_pressed() {
+        let c = Carried::new();
+        c.add_key(256);
+        c.add_key(u32::MAX);
+        assert!(!c.key(256) && !c.key(0) && !c.key(u32::MAX));
+    }
+}
+
 /// A mod's handle on the table, with its name for the log.
 #[derive(Clone)]
 pub struct Mod {
@@ -493,8 +562,10 @@ impl Mod {
         (self.api.invoke)(hash, slots.as_ptr(), slots.len() as u32, out.as_mut_ptr()).then_some(Result4(out))
     }
 
+    /// Whether the key went down since the last tick, or on a tick the mod
+    /// let pass ([`carry_presses`](Self::carry_presses)).
     pub fn key_pressed(&self, virtual_key: u32) -> bool {
-        (self.api.key_pressed)(virtual_key)
+        (self.api.key_pressed)(virtual_key) || CARRIED.key(virtual_key)
     }
     pub fn key_down(&self, virtual_key: u32) -> bool {
         (self.api.key_down)(virtual_key)
@@ -516,7 +587,31 @@ impl Mod {
     }
     /// Whether any of `buttons` ([`pad`]) went down since the last tick.
     pub fn pad_pressed(&self, buttons: u32) -> bool {
-        (self.api.pad_pressed)(buttons)
+        (self.api.pad_pressed)(buttons) || CARRIED.pad(buttons)
+    }
+
+    /// For a tick the mod lets pass (one that does nothing, as when it runs
+    /// once a frame and the host ticks more often): keeps that tick's key
+    /// and pad presses, so [`key_pressed`](Self::key_pressed) and
+    /// [`pad_pressed`](Self::pad_pressed) still say so on the next tick that
+    /// runs. The host forgets presses every tick, so without this a press
+    /// that came on a tick let pass is lost.
+    pub fn carry_presses(&self) {
+        for vk in 1..=254 {
+            if (self.api.key_pressed)(vk) {
+                CARRIED.add_key(vk);
+            }
+        }
+        let pad = (0..32)
+            .map(|bit| 1u32 << bit)
+            .filter(|&b| (self.api.pad_pressed)(b))
+            .fold(0, |all, b| all | b);
+        CARRIED.add_pad(pad);
+    }
+    /// Forgets the carried presses ([`carry_presses`](Self::carry_presses)):
+    /// call at the end of a tick that ran, which has read them.
+    pub fn drop_carried(&self) {
+        CARRIED.clear();
     }
     /// Whether all of `buttons` are held now.
     pub fn pad_down(&self, buttons: u32) -> bool {

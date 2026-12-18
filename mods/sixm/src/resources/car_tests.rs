@@ -305,10 +305,10 @@ impl Drop for Roam {
 }
 
 fn connected(shared: &Rc<RefCell<Shared>>) {
-    shared.borrow_mut().view = Some(View {
+    shared.borrow_mut().view = Some(std::sync::Arc::new(View {
         id: Some(1),
         ..View::default()
-    });
+    }));
 }
 
 /// What a call answers: `true`, or `false` and the reason.
@@ -377,7 +377,7 @@ fn a_car_is_not_turned_with_another_player_beside_it() {
     GAME.with_borrow_mut(|g| (g.in_car, g.body, g.roll) = (true, 0.5, 180.0));
     let beside = |metres: f32| {
         let mut s = shared.borrow_mut();
-        let view = s.view.as_mut().unwrap();
+        let view = std::sync::Arc::make_mut(s.view.as_mut().unwrap());
         let state = PlayerState {
             pos: [100.0 + metres, 200.0, 30.0],
             ..PlayerState::default()
@@ -494,7 +494,7 @@ fn a_shared_car_is_the_drivers_only_while_it_is_theirs() {
     };
     let own = |owner: u32| {
         let mut s = shared.borrow_mut();
-        let view = s.view.get_or_insert_with(View::default);
+        let view = std::sync::Arc::make_mut(s.view.get_or_insert_with(Default::default));
         view.id = Some(1);
         view.objects.insert(9020, object(owner));
         crate::objects::bind_for_test(

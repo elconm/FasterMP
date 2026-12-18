@@ -38,6 +38,9 @@ export async function POST(request) {
   } catch {
     return json(400, { error: "the payload is not JSON" });
   }
+  if (p === null || typeof p !== "object" || Array.isArray(p)) {
+    return json(400, { error: "the payload is not an object" });
+  }
   if (!signedBy(p.key, beat.payload, beat.sig)) return json(401, { error: "not signed by its key" });
   const now = Math.floor(store.now() / 1000);
   if (!Number.isInteger(p.time) || Math.abs(now - p.time) > CLOCK_SLACK) return json(400, { error: "the time is off (check the server's clock)" });

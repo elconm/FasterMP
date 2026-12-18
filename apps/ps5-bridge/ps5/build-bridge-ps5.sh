@@ -16,7 +16,7 @@ export CXXFLAGS_x86_64_sie_ps5_std="-fPIC -idirafter $S/target/include -ffile-pr
 export RUSTFLAGS="-Zunstable-options --cfg mio_unsupported_force_waker_pipe --remap-path-prefix=$HOME=~ -Clink-arg=-lc++abi -Clink-arg=-lunwind"
 BRIDGE_ARGS="--listen"$'\x1f'"auto"; for x in "$@"; do BRIDGE_ARGS+=$'\x1f'"$x"; done; export BRIDGE_ARGS
 cd "$D"
-cargo +"${PS5_NIGHTLY:-nightly}" build --release --no-default-features --features ps5 -Z build-std=std,panic_abort -Z json-target-spec --target ps5/x86_64-sie-ps5-std.json
+cargo +"${PS5_NIGHTLY:-nightly}" build --release --no-default-features --features "${PS5_FEATURES:-ps5}" -Z build-std=std,panic_abort -Z json-target-spec --target ps5/x86_64-sie-ps5-std.json
 E=${CARGO_TARGET_DIR:-$D/../../target}/x86_64-sie-ps5-std/release/sixm-ps5-bridge
 [ -f "$E" ] && [ "$(strings "$E" | grep -c "$HOME")" = 0 ] || { echo "home paths in the payload" >&2; exit 1; }
 echo "built: $E"

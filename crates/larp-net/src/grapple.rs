@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const TAG: u8 = 0x84;
+/// An actor can ask the server to recheck a live grip on this sample.
+/// The held player always receives an ordinary TAG.
+pub(crate) const RENEW_TAG: u8 = 0x85;
 pub const FRESH: Duration = Duration::from_millis(250);
 const HEADER: usize = 1 + 3 * 4 + 3 * 4;
 
@@ -47,6 +50,28 @@ impl Frame {
         Some(b)
     }
 
+    /// Strip the actor-only request before forwarding. A hit, push or release
+    /// can finish an interaction but cannot start or prolong a hold.
+    pub(crate) fn from_actor(
+        mut bytes: bytes::Bytes,
+        bits: u32,
+    ) -> Option<(Self, bytes::Bytes, bool)> {
+        let renew = bytes.first() == Some(&RENEW_TAG);
+        if renew {
+            let both = crate::world::GRAPPLE | crate::world::GRAPPLE_RENEW;
+            if bits & both != both
+                || bytes.len() > HEADER + crate::MAX_POSE
+                || !bytes.get(HEADER..)?.starts_with(b"SXR2")
+            {
+                return None;
+            }
+            let mut plain = bytes::BytesMut::from(bytes);
+            plain[0] = TAG;
+            bytes = plain.freeze();
+        }
+        Some((Self::decode(&bytes)?, bytes, renew))
+    }
+
     pub(crate) fn decode(b: &[u8]) -> Option<Self> {
         if b.first() != Some(&TAG) || !(HEADER..=HEADER + crate::MAX_POSE).contains(&b.len()) {
             return None;
@@ -69,6 +94,14 @@ impl Frame {
 pub struct Held(Arc<std::collections::VecDeque<(Frame, Instant)>>);
 
 impl Held {
+    // An expired sample also makes active() return None. Check the wire release itself.
+    #[cfg(test)]
+    pub(crate) fn released(&self, actor: u32, seq: u32) -> bool {
+        self.0
+            .back()
+            .is_some_and(|(f, _)| f.actor == actor && f.seq == seq && f.pose.is_empty())
+    }
+
     pub fn active(&self, now: Instant) -> Option<(&Frame, Instant)> {
         let (f, at) = self.0.back()?;
         (!f.pose.is_empty() && now.saturating_duration_since(*at) < FRESH).then_some((f, *at))
@@ -157,6 +190,27 @@ mod tests {
         assert!(rx.at_pose(t, 5).is_none());
         rx.receive(frame(8), t);
         assert!(rx.at_pose(t, 6).is_none());
+    }
+
+    #[test]
+    fn only_a_negotiated_live_grip_can_request_renewal() {
+        let bits = crate::world::GRAPPLE | crate::world::GRAPPLE_RENEW;
+        let marked = |body: &[u8]| {
+            let mut f = frame(3);
+            f.pose = body.into();
+            let mut bytes = f.encode().unwrap();
+            bytes[0] = RENEW_TAG;
+            bytes::Bytes::from(bytes)
+        };
+        let bytes = marked(b"SXR2grip");
+        assert!(Frame::decode(&bytes).is_none());
+        assert!(Frame::from_actor(bytes.clone(), crate::world::GRAPPLE).is_none());
+        let (grip, normal, renew) = Frame::from_actor(bytes, bits).unwrap();
+        assert!(renew);
+        assert_eq!(Frame::decode(&normal), Some(grip));
+        for body in [&b""[..], b"HIT1SXR2", b"OUT1\0\0SXR2"] {
+            assert!(Frame::from_actor(marked(body), bits).is_none());
+        }
     }
 
     #[test]

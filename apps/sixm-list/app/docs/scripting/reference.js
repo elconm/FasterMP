@@ -914,7 +914,7 @@ export const client = [
         a: "on",
         r: "void",
         only: "god",
-        d: "True makes your character invincible until false, the resource stops or you leave the server. Other players' hits aren't applied. The bundled god resource only lets admins ask. Missing in older games.",
+        d: "True makes your character invincible until false, the resource stops or you leave the server. Other players' hits aren't applied. Switching it on heals you to full health once. The bundled god resource only lets admins ask. Missing in older games.",
         e: `if god then god(true) end`,
       },
       {

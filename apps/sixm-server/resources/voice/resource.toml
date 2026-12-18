@@ -1,5 +1,5 @@
 description = "Optional proximity voice: whisper, normal, and shout, with a range map"
-version = "1.6"
+version = "1.7"
 autostart = true
 server_scripts = ["server.luau"]
 client_scripts = ["client.luau"]

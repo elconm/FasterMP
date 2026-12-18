@@ -17,8 +17,8 @@
 //! the same connection: fights and the world ([`crate::combat`]) and shared
 //! objects ([`crate::objects`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use std::io::Write;
@@ -435,7 +435,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         let n = net();
         (n.pin.clone(), n.share_fluxer)
     };
-    let client = Client::connect_streaming(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache")).map_err(|e| format!("Check the address and port with the host. {e}"))?;
+    let client = Client::connect_game(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache")).map_err(|e| format!("Check the address and port with the host. {e}"))?;
     DELIVERY.lock().unwrap_or_else(|e| e.into_inner()).start(None);
     crate::things::stop();
     // Mutes use this server's session numbers, not global player identities.
@@ -763,6 +763,16 @@ pub fn leave_for_good(m: &Mod) {
     disconnect_and_clear(m);
 }
 
+/// The server's files the player is asked about now, if any (see [`streams`] to answer).
+pub fn download_prompt() -> Option<larp_net::streams::Prompt> {
+    with_client(|c| c.downloads.as_ref().and_then(|d| d.pending())).flatten()
+}
+
+/// How far the server's files the player agreed to have come, while they download.
+pub fn download_progress() -> Option<String> {
+    with_client(|c| c.downloads.as_ref().and_then(|d| d.progress())).flatten()
+}
+
 pub fn streams(choice:Option<&str>,token:Option<&str>)->Result<String,String> {
     let files=with_client(|c|c.downloads.clone()).flatten().ok_or("no download session")?;
     match choice {
@@ -792,6 +802,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 fn clear_replicas(m: &Mod) {
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
+    crate::gestures::clear(m);
     crate::tp::disconnected(m);
     puppets::forget_connection();
     puppets::purge_streamed(m);
@@ -806,6 +817,10 @@ fn clear_replicas(m: &Mod) {
     crate::ipl_probe::clear_scan();
     crate::ride::reset(m);
     crate::radio::reset();
+    // Neither Radio key stays armed past the connection that armed it: the
+    // next server has to say so again before the mic is taken for radio.
+    crate::voice::set_radio_armed(false);
+    crate::voice::set_radio2_armed(false);
 }
 
 /// `f` with the client, if there is one.
@@ -1050,9 +1065,11 @@ fn vehicle_sample(m: &Mod, v: larp_mod_api::Guid, time: u32) -> Option<PlayerSta
     Some(s)
 }
 
-fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
+fn loopback(m: &Mod, view: Arc<larp_net::View>) -> Arc<larp_net::View> {
     let mut guard = LOOP.lock().unwrap();
     let Some(l) = guard.as_mut().filter(|l| l.on) else { return view };
+    // The test player is added to this tick's own copy, not the frame's.
+    let mut view = Arc::unwrap_or_clone(view);
     let now = Instant::now();
     let due = l.last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50));
     let bypass = !due && !l.auto && crate::takeoff::probe_local_takeoff_bypass(m, l.last_sent.as_ref(), combat::dead());
@@ -1127,7 +1144,7 @@ fn loopback(m: &Mod, mut view: larp_net::View) -> larp_net::View {
             }
         }
     }
-    view
+    Arc::new(view)
 }
 
 /// How often the shared objects that came and went are said in the log.
@@ -1239,7 +1256,7 @@ pub fn tick(m: &Mod) {
             crate::stream_mount::tick(m,d,n.server.as_deref().unwrap_or("this server"));
         }
         let events = client.events();
-        let view_now = client.view();
+        let view_now = frame_view(client);
         let empty_world = empty_world(&view_now);
         if empty_world && crate::story::must_switch(m, false)
         {
@@ -1252,6 +1269,7 @@ pub fn tick(m: &Mod) {
             return;
         }
         crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
+        crate::gestures::tick(m, client, &view_now, &events);
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);
@@ -1302,6 +1320,7 @@ pub fn tick(m: &Mod) {
                 crate::radio::reset();
                 crate::server_radio::reset();
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
                 let story = crate::story::active(m);
@@ -1354,16 +1373,18 @@ pub fn tick(m: &Mod) {
                 let gone = crate::npcs::clear_stuck(m, client, &ids);
                 m.log(&format!("npcs: traffic cleanup asked for {} stuck, {gone} taken away", ids.len()));
             }
-            // The server says whether the player is on a radio channel: only then does the Radio key do anything.
+            // The server says whether the player is on a radio channel, for each Radio key: only then
+            // does that key do anything. A server from before the second key sends one boolean.
             if let Event::Script { name, args } = &e
                 && name == "sixm:voice:radio"
             {
-                crate::voice::set_radio_armed(
-                    args.first().and_then(|v| v.as_bool()).unwrap_or(false),
-                );
+                let (first, second) = crate::voice::armed_by(args);
+                crate::voice::set_radio_armed(first);
+                crate::voice::set_radio2_armed(second);
             }
             if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::server_radio::reset();
             }
             // The server's own radio station: its name, or null when it went off the air.
@@ -1406,7 +1427,7 @@ pub fn tick(m: &Mod) {
             // counted, said every [`OBJECTS_EVERY`].
             if !matches!(
                 e,
-                Event::PingedBy(_) | Event::Pong { .. } | Event::Script { .. }
+                Event::PingedBy(_) | Event::Pong { .. } | Event::Script { .. } | Event::Gesture { .. }
             ) && !objects_seen.count(&e, view_now.id, now)
             {
                 m.log(&format!("net: {e}"));
@@ -1655,7 +1676,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/tp", || crate::tp::underway(m, client));
         return;
     }
-    let view = loopback(m, client.view());
+    let view = loopback(m, frame_view(client));
     // Before any puppet is taken away for being far off: our driver's is not.
     crate::tp::watch(m, &view);
     if crate::tp::busy() {
@@ -1688,6 +1709,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/server_radio", || crate::server_radio::tick(m, client, &view));
+        crate::timed(m, "net/sounds", || crate::stream_sounds::tick(m));
         n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
@@ -1794,11 +1816,66 @@ pub(crate) fn tick_resources(m: &Mod) {
         .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
         .is_some_and(|address| address.ip().is_loopback());
     let client = network.client.as_ref();
-    resources::tick(m, client, client.map(Client::view), loopback);
+    resources::tick(m, client, client.map(frame_view), loopback);
 }
 
-pub fn view() -> Option<larp_net::View> {
-    net().client.as_ref().map(Client::view)
+/// The server's own Discord application, if it has one.
+pub fn discord() -> Option<u64> {
+    net()
+        .client
+        .as_ref()
+        .and_then(|c| c.with_view(|v| v.discord))
+}
+
+/// The shared world as this frame read it (see [`frame_view`]).
+pub fn view() -> Option<Arc<larp_net::View>> {
+    net().client.as_ref().map(frame_view)
+}
+
+/// SixM's frames, counted at the top of each tick ([`begin_frame`]).
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// The one copy of the shared world this frame reads.
+static FRAME_VIEW: Mutex<Once<larp_net::View>> = Mutex::new(Once {
+    at: (0, 0),
+    value: None,
+});
+/// How long a copy serves when no frame comes (a loading screen, a console
+/// command between frames).
+const FRAME_VIEW_KEPT: Duration = Duration::from_millis(100);
+
+/// A new frame: the next reader of the shared world takes a new copy.
+pub fn begin_frame() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The shared world, copied once a frame for every reader. A copy is the
+/// whole world (players, cars, objects and their recent states): at 1.3 to
+/// 1.5 ms each, four a frame were about 40% of SixM's tick online. Only the
+/// network thread changes the view (the game side only drains voice, which
+/// is never read from a copy), so readers later in the frame lose nothing.
+/// A new connection takes a new copy too.
+fn frame_view(client: &Client) -> Arc<larp_net::View> {
+    let at = (FRAMES.load(Ordering::Relaxed), CONNECTION.load(Ordering::Relaxed));
+    FRAME_VIEW.lock().unwrap_or_else(|e| e.into_inner()).get(at, Instant::now(), FRAME_VIEW_KEPT, || client.view())
+}
+
+/// A value made once for each key (here a frame and a connection), shared
+/// after, for at most `kept`.
+struct Once<T> {
+    at: (u64, u32),
+    value: Option<(Arc<T>, Instant)>,
+}
+impl<T> Once<T> {
+    fn get(&mut self, at: (u64, u32), now: Instant, kept: Duration, make: impl FnOnce() -> T) -> Arc<T> {
+        match &self.value {
+            Some((value, made)) if self.at == at && now.saturating_duration_since(*made) < kept => Arc::clone(value),
+            _ => {
+                let value = Arc::new(make());
+                (self.at, self.value) = (at, Some((Arc::clone(&value), now)));
+                value
+            }
+        }
+    }
 }
 
 pub fn players() -> String {
@@ -2037,6 +2114,33 @@ pub fn report_now(m: &Mod) -> Result<String, String> {
 #[test]
 fn server_and_mod_ship_the_same_build() {
     assert_eq!(larp_net::BUILD, crate::update::BUILD);
+}
+
+#[cfg(test)]
+mod frame_view_tests {
+    use super::Once;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_world_is_copied_once_a_frame() {
+        let mut once = Once { at: (0, 0), value: None };
+        let (t, kept) = (Instant::now(), Duration::from_millis(100));
+        let mut copies = 0;
+        let mut copy = || {
+            copies += 1;
+            copies
+        };
+        // Four readers in one frame share the first copy.
+        for _ in 0..4 {
+            assert_eq!(*once.get((1, 1), t, kept, &mut copy), 1);
+        }
+        // The next frame, or a new connection, copies again.
+        assert_eq!(*once.get((2, 1), t, kept, &mut copy), 2);
+        assert_eq!(*once.get((2, 2), t, kept, &mut copy), 3);
+        // With no new frame, a copy grows no older than `kept`.
+        assert_eq!(*once.get((2, 2), t + Duration::from_millis(99), kept, &mut copy), 3);
+        assert_eq!(*once.get((2, 2), t + kept, kept, &mut copy), 4);
+    }
 }
 
 #[cfg(test)]

@@ -10,8 +10,8 @@ const vm = require('node:vm');
 
 function stage() {
   const listeners = [], sent = [], ports = [];
-  const frameWindow = {postMessage: (_m, _o, [port]) => ports.push(port)};
-  const focused = [];
+  const focused = [], windowFocused = [];
+  const frameWindow = {postMessage: (_m, _o, [port]) => ports.push(port), focus() { windowFocused.push(1); }};
   const el = () => ({style: {}, setAttribute() {}, remove() {}, focus() { focused.push(this); document.activeElement = this; },
     blur() { document.activeElement = document.body; }, contentWindow: frameWindow});
   const window = {
@@ -30,7 +30,7 @@ function stage() {
     port.onmessage = ({data}) => got.push(data);
     return {port, got, call: (id, route) => port.postMessage({t: 'call', id, route, data: null})};
   };
-  return {s, sent, hello, ports, focused, document};
+  return {s, sent, hello, ports, focused, windowFocused, document};
 }
 const tick = () => new Promise((r) => setTimeout(r, 20));
 const calls = (sent) => sent.filter((m) => m.op === 'call');
@@ -106,4 +106,24 @@ test('a frame that has the focus already is not focused again', async (t) => {
   document.activeElement = frame; // the view gave the focus back to the frame
   s.focus('alpha', true, true);
   assert.strictEqual(focused.length, 1, 'refocusing it would send the page to its body');
+});
+
+test('a page given the keys while it loaded gets them again once loaded', async (t) => {
+  const {s, hello, ports, focused, windowFocused, document} = stage();
+  t.after(() => { for (const p of ports) p.close(); });
+  // First use: the page loads as it is opened, and gets the keys before its document is in.
+  s.focus('alpha', true, true);
+  assert.strictEqual(windowFocused.length, 1);
+  const page = hello();
+  page.port.postMessage({t: 'loaded'});
+  await tick();
+  assert.strictEqual(windowFocused.length, 2, 'the loaded page\'s window is focused');
+  assert.strictEqual(focused.length, 1, 'the frame itself, focused already, is left as it is');
+  assert.strictEqual(page.got.filter((m) => m.t === 'focus').length, 2, 'and the page refocuses what it asked for');
+  // A page loaded while another has the keys is not given them.
+  s.focus('', false, false);
+  document.activeElement = document.body;
+  page.port.postMessage({t: 'loaded'});
+  await tick();
+  assert.strictEqual(windowFocused.length, 2);
 });

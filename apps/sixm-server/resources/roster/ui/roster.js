@@ -113,7 +113,10 @@ async function close(){
 window.addEventListener('message',({data})=>accept(data));
 window.addEventListener('keydown',e=>{
   if(root.hidden||e.isComposing||e.repeat)return;
-  if((model?.closeKey==null?e.code==='Backquote':e.key.toUpperCase()===model.closeKey)||e.key==='Escape'){e.preventDefault();close();}
+  // Backtick is the key under Esc on every layout, as the game binds it: known
+  // by its place, as its character can be another or come too late to name it.
+  const key=model?.closeKey;
+  if((key==null||key==='`'?e.code==='Backquote':e.key.toUpperCase()===key)||e.key==='Escape'){e.preventDefault();close();}
 });
 search.addEventListener('input',()=>{list.scrollTop=0;draw();});
 // A controller goes from one microphone to the next; without voice there are

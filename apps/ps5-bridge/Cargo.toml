@@ -27,3 +27,8 @@ voice = ["dep:cpal", "dep:opus-pure", "dep:nnnoiseless"]
 # Runs on the PS5 itself as a payload: settings from /data/sixm-bridge/args.txt,
 # log to a file, game link over the console's own address.
 ps5 = ["dep:ps5-std-rt"]
+# The PS5 payload with voice: Leonida Duo opens the mic and speakers inside the game and moves 16 kHz audio over
+# SXB1 (MIC / SPEAK); this side is the laptop bridge's voice pipeline (Opus, noise suppression, mixing) unchanged.
+ps5-voice = ["ps5", "voice-link"]
+# That voice over SXB1 without the PS5 runtime: for testing it on a computer with a fake console.
+voice-link = ["dep:opus-pure", "dep:nnnoiseless"]

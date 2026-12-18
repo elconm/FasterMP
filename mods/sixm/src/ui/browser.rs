@@ -44,6 +44,18 @@ pub struct Naming<'a> {
     pub valid: fn(&str) -> bool,
 }
 
+/// A server's files waiting for the player's yes.
+#[derive(Clone, Copy)]
+pub struct Files<'a> {
+    /// What the answer names.
+    pub code: &'a str,
+    /// Needed to join: no joining without them.
+    pub required: bool,
+    pub files: usize,
+    /// Their size, in words.
+    pub size: &'a str,
+}
+
 /// What `menu` knows this frame.
 pub struct View<'a> {
     pub servers: &'a [Listed],
@@ -58,6 +70,8 @@ pub struct View<'a> {
     /// The server the game is in, or is joining: its button disconnects.
     pub connected: Option<list::Connected<'a>>,
     pub naming: Option<Naming<'a>>,
+    /// A server's files to agree to: asked before anything else.
+    pub files: Option<Files<'a>>,
     pub name: &'a str,
     /// The protocol this game speaks.
     pub version: u32,
@@ -132,6 +146,8 @@ pub enum Action {
     FluxerCommunity,
     /// Go back to the F8 page from this, the classic browser.
     NewBrowser,
+    /// The answer to a server's files: `download`, `without` or `leave`, for the offer `code`.
+    Files { choice: &'static str, code: String },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -514,9 +530,10 @@ impl State {
 
     pub fn show(&mut self, ui: &mut egui::Ui, view: &View, dir: &Path, actions: &mut Vec<Action>) {
         let panel = panel(ui);
-        region(ui, panel.shrink(20.0), |ui| match &view.naming {
-            Some(naming) => self.name_prompt(ui, naming, actions),
-            None => {
+        region(ui, panel.shrink(20.0), |ui| match (&view.files, &view.naming) {
+            (Some(files), _) => files_prompt(ui, files, view.pad, actions),
+            (None, Some(naming)) => self.name_prompt(ui, naming, actions),
+            (None, None) => {
                 self.naming = false;
                 self.browser(ui, view, dir, actions);
             }
@@ -1190,6 +1207,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_files_question_says_what_comes_and_whether_it_is_needed() {
+        let files = Files { code: "abc", required: false, files: 1, size: "4.2 MB" };
+        let (what, then) = files_words(&files);
+        assert!(what.contains("1 file (4.2 MB)"), "{what}");
+        assert!(then.contains("without"), "{then}");
+        let (what, then) = files_words(&Files { required: true, files: 3, ..files });
+        assert!(what.contains("3 files"), "{what}");
+        assert!(then.contains("need them to join"), "{then}");
+    }
+
+    #[test]
     fn reset_waits_for_release_and_drain() {
         let mut state = State::default();
         state.reset_filters();
@@ -1284,6 +1312,7 @@ mod tests {
             joining: None,
             connected: None,
             naming: None,
+            files: None,
             name: "Ann",
             version: larp_net::proto::VERSION,
             now: 0,
@@ -1367,6 +1396,7 @@ mod tests {
                 pin: Some(&print),
             }),
             naming: None,
+            files: None,
             name: "Ann",
             version: larp_net::proto::VERSION,
             now: 0,
@@ -1503,6 +1533,63 @@ impl Notice {
 
 /// Whether joining shares the player's Fluxer account: said beside every
 /// button that does.
+/// The words of the question about a server's files: what comes, and what an answer means.
+pub fn files_words(files: &Files) -> (String, &'static str) {
+    let count = match files.files {
+        1 => "1 file".to_owned(),
+        n => format!("{n} files"),
+    };
+    (
+        format!(
+            "This server sends {count} ({}) for its resources. Your game checks each one before it uses it.",
+            files.size
+        ),
+        if files.required {
+            "You need them to join. Leave if you'd rather not download them."
+        } else {
+            "You can play without them, but parts of the server may look different."
+        },
+    )
+}
+
+/// Asks the player whether to download a server's files.
+fn files_prompt(ui: &mut egui::Ui, files: &Files, pad: Pad, actions: &mut Vec<Action>) {
+    let answer = |choice: &'static str| Action::Files { choice, code: files.code.to_owned() };
+    let (what, then) = files_words(files);
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) || pad.back;
+    ui.vertical_centered(|ui| {
+        ui.add_space(40.0);
+        ui.label(RichText::new("Server files").heading().color(LIME));
+        ui.add_space(6.0);
+        ui.label(what);
+        ui.label(RichText::new(then).color(DIM));
+        ui.add_space(18.0);
+        if ui.button("Download").clicked() || pad.accept {
+            actions.push(answer("download"));
+        }
+        if !files.required {
+            ui.add_space(4.0);
+            if ui.button("Join without them").clicked() {
+                actions.push(answer("without"));
+            }
+        }
+        ui.add_space(4.0);
+        if ui.button("Leave this server").clicked() {
+            actions.push(answer("leave"));
+        }
+        ui.add_space(4.0);
+        if ui.button("Not now").clicked() || escape {
+            actions.push(Action::Close);
+        }
+        ui.add_space(22.0);
+        ui.label(
+            RichText::new("Not now leaves the question open: F8 asks again, or answer with streams in the console.")
+                .small()
+                .color(DIM),
+        );
+    });
+}
+
 fn needs_fluxer(l: &larp_net::list::Listing) -> bool {
     l.tags.iter().any(|t| t == "fluxer-required")
 }

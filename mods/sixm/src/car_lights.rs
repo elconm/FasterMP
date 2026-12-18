@@ -140,6 +140,8 @@ trait Car {
     fn release_indicators(&self, veh: Guid);
     fn siren(&self, veh: Guid, level: u8);
     fn engine(&self, veh: Guid, on: bool);
+    /// Whether it runs, as the game says now.
+    fn engine_runs(&self, veh: Guid) -> bool;
     fn allow_engine_start(&self, veh: Guid);
     /// What the lights read now: low beam, then the indicators. None where
     /// the game cannot say yet.
@@ -176,6 +178,9 @@ impl Car for Live<'_> {
     }
     fn engine(&self, veh: Guid, on: bool) {
         crate::world::set_engine(self.0, veh, on);
+    }
+    fn engine_runs(&self, veh: Guid) -> bool {
+        crate::world::engine_running(self.0, veh)
     }
     fn allow_engine_start(&self, veh: Guid) {
         crate::world::allow_engine_start(self.0, veh);
@@ -226,6 +231,8 @@ struct Drive {
     siren_held: Option<u8>,
     engine: Option<bool>,
     engine_off: bool,
+    /// When an engine held off was last written or looked at.
+    engine_seen_ms: f64,
 }
 
 impl Drive {
@@ -256,7 +263,7 @@ impl Drive {
         self.high_beams(car, veh, want.lights.high_beams, now_ms);
         self.indicators(car, veh, want.lights.indicators, now_ms);
         self.siren(car, veh, want.lights.siren, now_ms);
-        self.engine(car, veh, want.engine);
+        self.engine(car, veh, want.engine, now_ms);
         if want.none() && !self.holding() {
             *self = Self::default();
             return Step::Idle;
@@ -373,12 +380,21 @@ impl Drive {
         self.siren = SirenApply::default();
     }
 
-    fn engine(&mut self, car: &impl Car, veh: Guid, want: Option<bool>) {
+    fn engine(&mut self, car: &impl Car, veh: Guid, want: Option<bool>, now_ms: f64) {
         match want {
             Some(on) if self.engine != Some(on) => {
                 car.engine(veh, on);
                 self.engine = Some(on);
                 self.engine_off = !on;
+                self.engine_seen_ms = now_ms;
+            }
+            // The game starts it all the same for a driver who had only just sat down
+            // when it was switched off: they drove on with it held off.
+            Some(false) if now_ms - self.engine_seen_ms >= STATUS_HOLD_CHECK_MS => {
+                self.engine_seen_ms = now_ms;
+                if car.engine_runs(veh) {
+                    car.engine(veh, false);
+                }
             }
             Some(_) => {}
             None => {
@@ -668,6 +684,7 @@ mod tests {
         high: RefCell<Option<bool>>,
         indicators: RefCell<Option<IndicatorMode>>,
         level: RefCell<u8>,
+        runs: RefCell<bool>,
         /// The game ignores the siren (the lightbar has not loaded).
         deaf: RefCell<bool>,
     }
@@ -729,7 +746,9 @@ mod tests {
             self.log
                 .borrow_mut()
                 .push(format!("engine {} {on}", veh.low));
+            *self.runs.borrow_mut() = on;
         }
+        fn engine_runs(&self, _: Guid) -> bool { *self.runs.borrow() }
         fn allow_engine_start(&self, veh: Guid) {
             self.log
                 .borrow_mut()
@@ -903,6 +922,30 @@ mod tests {
         *car.deaf.borrow_mut() = false;
         d.step(&car, Some(seat(A)), siren(1), 4100.0);
         assert_eq!(*car.level.borrow(), 1);
+    }
+
+    #[test]
+    fn an_engine_held_off_goes_off_again_when_the_game_started_it() {
+        let car = Fake::default();
+        let mut d = Drive::default();
+        let want = Wanted { engine: Some(false), ..Wanted::default() };
+        d.step(&car, Some(seat(A)), want, 0.0);
+        car.clear();
+        // Getting in ends after that, with the engine started.
+        *car.runs.borrow_mut() = true;
+        d.step(&car, Some(seat(A)), want, 100.0);
+        assert!(car.said().is_empty(), "looked at four times a second, not each frame");
+        for t in [250.0, 300.0, 500.0, 750.0] {
+            d.step(&car, Some(seat(A)), want, t);
+        }
+        assert_eq!(car.said(), ["engine 1 false"]);
+        // One held on is the driver's to stall or wreck.
+        let on = Wanted { engine: Some(true), ..Wanted::default() };
+        d.step(&car, Some(seat(A)), on, 1000.0);
+        car.clear();
+        *car.runs.borrow_mut() = false;
+        d.step(&car, Some(seat(A)), on, 2000.0);
+        assert!(car.said().is_empty());
     }
 
     #[test]

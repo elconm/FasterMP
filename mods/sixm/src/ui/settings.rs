@@ -54,6 +54,8 @@ pub struct General<'a> {
     /// The last server is joined when the game starts.
     pub autojoin: bool,
     pub discord: Option<bool>,
+    /// A server with its own Discord application may show it (off by default).
+    pub discord_servers: Option<bool>,
     /// FasterMP updates itself; the build running, and what the updater said.
     pub updates: bool,
     pub build: u32,
@@ -173,6 +175,7 @@ pub enum Action {
     /// The last server joined at start, or not.
     Autojoin(bool),
     Discord(bool),
+    DiscordServers(bool),
     /// FasterMP updates itself, or not.
     Updates(bool),
     /// Look for an update now.
@@ -422,6 +425,14 @@ impl State {
         group(ui, "Online", false);
         if let Some(mut on) = g.discord && ui.checkbox(&mut on, "Show FasterMP on Discord").changed() {
             actions.push(Action::Discord(on));
+        }
+        if let Some(mut on) = g.discord_servers
+            && ui.checkbox(&mut on, "Let servers show their own status on Discord").changed()
+        {
+            actions.push(Action::DiscordServers(on));
+        }
+        if g.discord_servers.is_some() {
+            hint(ui, "A server with its own Discord application then shows its name and whatever its scripts choose.");
         }
         let mut join = g.autojoin;
         if ui
@@ -1103,7 +1114,7 @@ mod tests {
             let pads = crate::keys::pad_choices();
             let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
-            let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
+            let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
             let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids };
             let mut actions = Vec::new();
             let raw = egui::RawInput {

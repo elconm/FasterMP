@@ -119,7 +119,7 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `lib.rs`: Lifecycle, tick dispatch and commands.
 - `anim.rs`: Animation clip synchronisation.
 - `carinput.rs`: Vehicle control input.
-- `car_tune.rs`: `car.tune`: the power and top speed of the car you drive (road cars and motorbikes only), put on while you drive and taken off when you leave it.
+- `car_tune.rs`: `car.tune`: the power, top speed and grip of the car you drive. Power and top speed (road cars and motorbikes only) are put on while you drive and taken off when you leave it; grip (road cars only) is not tyre grip but a per-frame correction of the car's path (the slide trim), with one pure function per rule.
 - `combat.rs`: Combat and shared world events.
 - `console.rs`: In-game console logic.
 - `console_ui/`: HTML console assets.

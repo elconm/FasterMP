@@ -20,7 +20,7 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 
 ## How it works
 
-- A server started with `sixm-server --list <site> --name "..."` sends a heartbeat every 30 s:
+- A server started with `sixm-server --list <site> --name "..."` sends a heartbeat every 90 s:
   its name, description, tags, players, max players, port, protocol and certificate fingerprint,
   signed (Ed25519) with the server's own key (`sixm-server.key`). Only that key can change its
   listing. While Redis sync is paused, copies can display rows for 6 minutes from the original
@@ -198,7 +198,7 @@ MAX_SERVERS records, including goodbyes; at capacity, new keys wait for expiry.
 
 This is best effort while the database refuses requests: each instance uses its own memory and
 waits 15 minutes before trying again. Different instances may show different lists. An instance
-stopping before a copy can lose a heartbeat; the next normally comes in 30 seconds.
+stopping before a copy can lose a heartbeat; the next normally comes in 90 seconds.
 
 ## Deploy to Vercel
 
