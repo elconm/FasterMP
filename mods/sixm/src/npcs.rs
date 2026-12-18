@@ -457,7 +457,10 @@ fn plan(gone: usize, room: usize, d: f32) -> Plan {
 }
 
 /// Calms `g` (with `POSTS` not held) and notes him for taking later.
-fn calm_guard(m: &Mod, g: Guid) {
+/// `stop` also ends what he is doing: police calmed past the minute's limit
+/// may be fighting already, and blocking only stops new reactions (one with
+/// a rifle kept shooting, 2026-12-18). Guards at posts keep their post.
+fn calm_guard(m: &Mod, g: Guid, stop: bool) {
     if is_calmed(g) { return; }
     if posts().calmed.len() >= CALM_MOST {
         let mut said = CALM_FULL_SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,6 +473,7 @@ fn calm_guard(m: &Mod, g: Guid) {
     let Some(model) = world::model_of(m, g) else { return };
     if !world::set_group(m, g, REL_GROUP_STREET) { return; }
     world::block_events(m, g, true);
+    if stop { world::end_tasks(m, g); }
     let mut p = posts();
     if !p.calmed.iter().any(|c| c.who == g) { p.calmed.push(Calmed { who: g, model, going: false }); }
 }
@@ -745,13 +749,13 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 let refill = refilled(&near_takes, at, now, first_seen, |t| taken_gone(m, t));
                 match at_post_decision(known_post, refill) {
                     AtPost::Calm => {
-                        calm_guard(m, g);
+                        calm_guard(m, g, false);
                         continue;
                     }
                     AtPost::NewPost => {
                         posts().posts.push(at);
                         m.log(&format!("cops: the game keeps putting a guard back {:.0} m away: a post, its guard calmed", far(g)));
-                        calm_guard(m, g);
+                        calm_guard(m, g, false);
                         continue;
                     }
                     AtPost::Take => {}
@@ -759,7 +763,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             }
             match plan(gone, room, far(g)) {
                 Plan::Take => {}
-                Plan::Calm => { calm_guard(m, g); continue; }
+                Plan::Calm => { calm_guard(m, g, true); continue; }
                 Plan::Leave => continue,
             }
             posts().taken.push(Take { at, when: now, sweep, who: g });
@@ -785,7 +789,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             if gone + cost > room {
                 // A later sweep takes it; meanwhile one near enough is calmed.
                 if cost <= COP_SWEEP_MOST {
-                    if plan(gone, room, far(g)) == Plan::Calm { calm_guard(m, g); }
+                    if plan(gone, room, far(g)) == Plan::Calm { calm_guard(m, g, true); }
                     continue;
                 }
             } else {
@@ -801,7 +805,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
         }
         match plan(gone, room, far(g)) {
             Plan::Take => {}
-            Plan::Calm => { calm_guard(m, g); continue; }
+            Plan::Calm => { calm_guard(m, g, true); continue; }
             Plan::Leave => continue,
         }
         m.log(&format!("cops: took an officer out of a car {:.0} m away (the car stays)", far(g)));
