@@ -399,6 +399,18 @@ fn at_post(posts: &[Vector3], at: Vector3) -> bool {
     posts.iter().any(|p| p.distance(at) <= POST_NEAR)
 }
 
+/// The `most` nearest, nearest first; unread distances (negative) go last.
+/// Picks them without sorting the rest.
+fn nearest(mut all: Vec<(f32, Guid)>, most: usize) -> Vec<Guid> {
+    let key = |d: f32| if d < 0.0 { f32::MAX } else { d };
+    if all.len() > most {
+        all.select_nth_unstable_by(most, |a, b| key(a.0).total_cmp(&key(b.0)));
+        all.truncate(most);
+    }
+    all.sort_by(|a, b| key(a.0).total_cmp(&key(b.0)));
+    all.into_iter().map(|(_, g)| g).collect()
+}
+
 /// Keeps when each officer still there was first seen, notes new ones in
 /// this sweep, and forgets those gone.
 fn note_seen(seen: &mut Vec<(Guid, u64)>, there: &[Guid], sweep: u64) {
@@ -519,8 +531,8 @@ fn plan(gone: usize, sweep: usize, minute: usize, calmed: usize, d: f32) -> Plan
 /// a rifle kept shooting, 2026-12-18). A guard at a post keeps his post
 /// unless he is fighting: one put back at a post during a fight came out
 /// shooting (2026-12-18).
-fn calm_guard(m: &Mod, g: Guid, stop: bool) -> bool {
-    if is_calmed(g) { return false; }
+fn calm_guard(m: &Mod, g: Guid, player: Guid, stop: bool) -> bool {
+    if is_calmed(g) || !unclaimed(g, player) { return false; }
     if posts().calmed.len() >= CALM_MOST {
         let mut said = CALM_FULL_SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
@@ -534,12 +546,23 @@ fn calm_guard(m: &Mod, g: Guid, stop: bool) -> bool {
     if !world::set_group(m, g, REL_GROUP_STREET) { return false; }
     world::block_events(m, g, true);
     // Read again just before: the game may have removed him meanwhile.
-    if (stop || world::in_combat(m, g)) && same_guard(world::existence(m, g), world::model_of(m, g), model) {
+    if (stop || world::in_combat(m, g))
+        && unclaimed(g, player)
+        && same_guard(world::existence(m, g), world::model_of(m, g), model)
+    {
         world::end_tasks(m, g);
     }
     let mut p = posts();
     if !p.calmed.iter().any(|c| c.who == g) { p.calmed.push(Calmed { who: g, model, going: false }); }
     true
+}
+
+/// Whether nothing else has a claim on `g`, read from sixm's own lists just
+/// before any change to him: not a player or one another player's game runs
+/// (puppets), not going already, not a shared object, not something sixm or
+/// a resource made (`is_ours`), not one of the shared crowd.
+fn unclaimed(g: Guid, player: Guid) -> bool {
+    cop_kept_because(g, player).is_none() && !crate::objects::is_object(g) && !crate::is_ours(g) && !is_shared(g)
 }
 
 /// Whether an id still holds the guard noted: there, and the same model.
@@ -692,6 +715,14 @@ fn past_the_limit_the_nearest_within_100_m_are_calmed() {
 }
 
 #[test]
+fn only_the_nearest_are_picked() {
+    let g = |i| Guid { low: i, high: 0 };
+    let all = vec![(50.0, g(1)), (-1.0, g(2)), (5.0, g(3)), (20.0, g(4)), (90.0, g(5))];
+    assert_eq!(nearest(all.clone(), 3), [g(3), g(4), g(1)]);
+    assert_eq!(nearest(all, 10), [g(3), g(4), g(1), g(5), g(2)], "unread distance last");
+}
+
+#[test]
 fn first_seen_is_kept_while_an_officer_is_there() {
     let (a, b) = (Guid { low: 1, high: 0 }, Guid { low: 2, high: 0 });
     let mut seen = Vec::new();
@@ -753,6 +784,12 @@ fn car_goes(car_free: bool, seats: Option<&[Option<bool>]>) -> bool {
     car_free && seats.is_some_and(|s| s.iter().any(|o| o.is_some()) && s.iter().all(|o| o.is_none_or(|cop| cop)))
 }
 
+/// What a car's removal charged the budget: the people in it whose removal
+/// was queued, and the car if it was.
+fn car_queued(people: usize, car: bool) -> usize {
+    people + usize::from(car)
+}
+
 /// What a car's police cost the sweep's budget: each of them, and the car.
 fn car_cost(seats: &[Option<bool>]) -> usize {
     seats.iter().flatten().count() + 1
@@ -770,6 +807,9 @@ fn only_the_police_and_cars_holding_only_police_go() {
     assert!(!car_goes(true, None), "a seat, or the number of seats, could not be read");
     assert!(!car_goes(true, Some(&[None, None])), "nobody read in it at all");
     assert_eq!(car_cost(&[Some(true), None, Some(true)]), 3);
+    assert_eq!(car_queued(2, true), 3, "all queued: the full cost");
+    assert_eq!(car_queued(1, true), 2, "one refused: charged only what was queued");
+    assert_eq!(car_queued(0, false), 0);
 }
 
 /// Who sits in each seat of `car`, the driver's first, or `None` when the
@@ -809,13 +849,15 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     // the first sweep they are seen in, for telling a refill. Any of them can
     // be at a post: a state prison's are partly made by its script
     // (population type 8), not only its scenario spots (2026-12-18).
-    let every: Vec<Guid> = all.into_iter().filter(|&g| world::exists(m, g) && sweepable_cop(m, g, player)).collect();
-    // Nearest first: when the minute's limit is reached, those close by have gone.
-    let mut by_distance: Vec<(f32, Guid)> = every.iter().map(|&g| (far(g), g)).collect();
-    by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let every: Vec<(f32, Guid)> = all
+        .into_iter()
+        .filter(|&g| world::exists(m, g) && sweepable_cop(m, g, player))
+        .map(|g| (far(g), g))
+        .collect();
     // Bookkeeping (first seen) covers the nearest `SEEN_MOST`, the decisions
-    // the nearest `SWEEP_LOOKS` of those.
-    let known: Vec<Guid> = by_distance.into_iter().map(|(_, g)| g).take(SEEN_MOST).collect();
+    // the nearest `SWEEP_LOOKS` of those; only those are sorted (nearest first:
+    // when the minute's limit is reached, those close by have gone).
+    let known: Vec<Guid> = nearest(every, SEEN_MOST);
     let cops: Vec<Guid> = known.iter().copied().take(SWEEP_LOOKS).collect();
     // The two budgets, read once and kept apart.
     let minute = minute_room_now(now);
@@ -832,6 +874,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
         let g = c.who;
         if (0.0..=CALM_WITHIN).contains(&far(g))
             && world::in_combat(m, g)
+            && unclaimed(g, player)
             && same_guard(world::existence(m, g), world::model_of(m, g), c.model)
         {
             world::block_events(m, g, true);
@@ -871,13 +914,13 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 let refill = refilled(&near_takes, at, now, first_seen, |t| taken_gone(m, t));
                 match at_post_decision(known_post, refill) {
                     AtPost::Calm => {
-                        if calmed_now < CALM_PER_SWEEP && calm_guard(m, g, false) { calmed_now += 1; }
+                        if calmed_now < CALM_PER_SWEEP && calm_guard(m, g, player, false) { calmed_now += 1; }
                         continue;
                     }
                     AtPost::NewPost => {
                         if !note_post(&mut posts().posts, at) { continue; }
                         m.log(&format!("cops: the game keeps putting a guard back {:.0} m away: a post, its guard calmed", far(g)));
-                        if calmed_now < CALM_PER_SWEEP && calm_guard(m, g, false) { calmed_now += 1; }
+                        if calmed_now < CALM_PER_SWEEP && calm_guard(m, g, player, false) { calmed_now += 1; }
                         continue;
                     }
                     AtPost::Take => {}
@@ -886,7 +929,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             match plan(gone, room, minute, calmed_now, far(g)) {
                 Plan::Take => {}
                 Plan::Calm => {
-                if calm_guard(m, g, true) { calmed_now += 1; }
+                if calm_guard(m, g, player, true) { calmed_now += 1; }
                 continue;
             }
                 Plan::Leave => continue,
@@ -916,24 +959,28 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             if gone + cost > room {
                 // A later sweep takes it; meanwhile one near enough is calmed.
                 if cost <= COP_SWEEP_MOST {
-                    if plan(gone, room, minute, calmed_now, far(g)) == Plan::Calm && calm_guard(m, g, true) { calmed_now += 1; }
+                    if plan(gone, room, minute, calmed_now, far(g)) == Plan::Calm && calm_guard(m, g, player, true) { calmed_now += 1; }
                     continue;
                 }
             } else {
-                m.log(&format!("cops: took a police car and {} in it {:.0} m away", cost - 1, far(car)));
-                // Exactly those read above: nobody is looked for again.
-                for p in seated.into_iter().flatten() {
-                    delete_ambient(m, p);
-                }
+                // Exactly those read above: nobody is looked for again. Each
+                // counts, and is said, only once its removal is queued.
+                let people = seated.into_iter().flatten().filter(|&p| delete_ambient(m, p)).count();
                 delete_car(m, car);
-                gone += cost;
+                let queued = car_queued(people, puppets::retired(car));
+                gone += queued;
+                if people == cost - 1 && puppets::retired(car) {
+                    m.log(&format!("cops: took a police car and {people} in it {:.0} m away", far(car)));
+                } else {
+                    m.log(&format!("cops: a police car {:.0} m away only partly taken: {people} of {} in it, car {}", far(car), cost - 1, if puppets::retired(car) { "queued" } else { "refused" }));
+                }
                 continue;
             }
         }
         match plan(gone, room, minute, calmed_now, far(g)) {
             Plan::Take => {}
             Plan::Calm => {
-                if calm_guard(m, g, true) { calmed_now += 1; }
+                if calm_guard(m, g, player, true) { calmed_now += 1; }
                 continue;
             }
             Plan::Leave => continue,
