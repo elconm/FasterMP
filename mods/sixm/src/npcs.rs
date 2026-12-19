@@ -507,6 +507,12 @@ enum Plan {
     Leave,
 }
 
+/// Whether an officer is calmed at once, outside both budgets: fighting, and
+/// within `CALM_WITHIN` of the player (negative: distance unread).
+fn calm_at_once(d: f32, fighting: bool) -> bool {
+    fighting && (0.0..=CALM_WITHIN).contains(&d)
+}
+
 /// `gone` taken so far this sweep; `sweep` this sweep's budget and `minute`
 /// what the minute had left when the sweep began, kept apart: only once the
 /// minute is spent is anyone calmed. A sweep that has used its own budget
@@ -732,6 +738,15 @@ fn a_calmed_guard_is_forgotten_only_once_gone() {
 }
 
 #[test]
+fn one_fighting_near_the_player_is_calmed_at_once() {
+    assert!(calm_at_once(10.0, true));
+    assert!(calm_at_once(CALM_WITHIN, true));
+    assert!(!calm_at_once(CALM_WITHIN + 1.0, true), "too far: as before");
+    assert!(!calm_at_once(-1.0, true), "distance unread: as before");
+    assert!(!calm_at_once(10.0, false), "not fighting: removed within the budget as before");
+}
+
+#[test]
 fn past_the_limit_the_nearest_within_100_m_are_calmed() {
     // Officers nearest first; the minute's limit lets two go.
     let distances = [5.0, 20.0, 60.0, 99.0, 140.0, -1.0];
@@ -940,6 +955,13 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     let mut calmed_now = 0;
     for g in cops {
         if !world::exists(m, g) { continue; }
+        // One already fighting near the player is calmed now, whatever the
+        // removal budget: a removal only queues, and he fires meanwhile (a
+        // state prison, 2026-12-19). Calming takes effect this frame.
+        if calm_at_once(far(g), world::in_combat(m, g)) {
+            calm_guard(m, g, player, true);
+            continue;
+        }
         let Some(car) = world::vehicle_of(m, g) else {
             let Some(at) = game::coords(m, g) else { continue };
             // Copied out of POSTS, then the game asked with it let go of.
