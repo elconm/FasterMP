@@ -265,7 +265,7 @@ fn apart(open: bool, closer: Option<(f32, f32)>) -> f32 {
 
 /// `0` to `9` and `-`, 40 x 56 each, white on black. Barlow Condensed Bold
 /// (The Barlow Project Authors, SIL Open Font License 1.1).
-static DIGITS: &[u8] = include_bytes!("../assets/map-digits.png");
+static DIGITS: &[u8] = &crate::map_digits::PNG;
 const CELL: (usize, usize) = (40, 56);
 const ADVANCE: [usize; 11] = [36, 23, 35, 35, 39, 35, 35, 33, 35, 35, 26];
 const PAPER: [u8; 3] = [0xA9, 0xC3, 0xFF];
