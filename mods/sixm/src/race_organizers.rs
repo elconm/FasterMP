@@ -769,6 +769,25 @@ enum Step {
     Stop,
 }
 
+/// Whether a walk has set off and not yet stopped: the game is walking them.
+fn under_way(w: &Walk) -> bool {
+    w.started.is_some() && !w.done
+}
+
+/// The people whose walk is under way but who are no longer here: theirs is
+/// ended before the walk is forgotten.
+fn forgotten(walking: &HashMap<Guid, Walk>, here: &HashSet<Guid>) -> Vec<Guid> {
+    walking.iter().filter(|(ped, w)| !here.contains(*ped) && under_way(w)).map(|(ped, _)| *ped).collect()
+}
+
+/// Ends the walk the game is doing for `ped`, if it is still there: freezing
+/// alone would leave the task running.
+fn end_walk(m: &Mod, ped: Guid) {
+    if world::existence(m, ped) == Some(true) {
+        world::end_tasks(m, ped);
+    }
+}
+
 /// The step for a walk, given whether the person is in sight and how far it
 /// is from where it walks to.
 fn step(w: &Walk, now: Instant, shown: bool, gap: Option<f32>) -> Step {
@@ -799,6 +818,18 @@ fn a_walk_sets_off_once_settled_and_stops_there_or_after_a_while() {
     assert_eq!(step(&going, later, true, Some(0.8)), Step::Stop);
     assert_eq!(step(&going, later + WALK_FOR, true, Some(30.0)), Step::Stop, "given up on");
     assert_eq!(step(&Walk { done: true, ..going }, later, true, Some(30.0)), Step::Wait);
+}
+
+#[test]
+fn walks_under_way_are_ended_before_they_are_forgotten() {
+    let t = Instant::now();
+    let g = |i| Guid { low: i, high: 0 };
+    let settling = Walk { to: [0.0; 3], seen: t, started: None, done: false };
+    let going = Walk { started: Some(t), ..settling };
+    let there = Walk { done: true, ..going };
+    let walking: HashMap<Guid, Walk> = [(g(1), going), (g(2), going), (g(3), settling), (g(4), there)].into();
+    let here: HashSet<Guid> = [g(2)].into();
+    assert_eq!(forgotten(&walking, &here), [g(1)], "gone and walking: ended; here, not set off, or there: left");
 }
 
 /// How long a placed person's clothes may take to go on before it is made
@@ -1089,7 +1120,8 @@ impl Placed {
                 let Some(ped) = ped else { continue };
                 let heading = want.get(i).map_or(0.0, |w| w.heading);
                 let Some(target) = to.get(i).copied().flatten() else {
-                    if self.walking.remove(&ped).is_some_and(|w| w.started.is_some() && !w.done) {
+                    if self.walking.remove(&ped).is_some_and(|w| under_way(&w)) {
+                        end_walk(m, ped);
                         hold(m, ped, heading);
                     }
                     continue;
@@ -1112,11 +1144,18 @@ impl Placed {
                         w.started = Some(now);
                     }
                     Step::Stop => {
+                        end_walk(m, ped);
                         hold(m, ped, heading);
                         w.done = true;
                     }
                 }
             }
+        }
+        // Those no longer here (their script stopped, or they were made
+        // again or let go): a walk under way is ended before it is forgotten.
+        // They are not held: whoever has them now decides that.
+        for ped in forgotten(&self.walking, &here) {
+            end_walk(m, ped);
         }
         self.walking.retain(|ped, _| here.contains(ped));
     }
@@ -1208,11 +1247,21 @@ impl Placed {
 
     /// Everyone's people given up: a server left.
     pub(crate) fn clear(&mut self, m: &Mod) {
+        self.end_walks(m);
         for set in self.by_owner.values_mut() {
             set.clear(m);
         }
         self.fallen.clear();
         self.undress();
+    }
+
+    /// Every walk under way ended and all walks forgotten: nothing is left
+    /// walking for a turn that may not come.
+    fn end_walks(&mut self, m: &Mod) {
+        for ped in forgotten(&self.walking, &HashSet::new()) {
+            end_walk(m, ped);
+        }
+        self.walking.clear();
     }
 
     /// Nothing more goes on the people that are going.
@@ -1225,6 +1274,7 @@ impl Placed {
 
     /// FasterMP unloading: no turn comes after this.
     pub(crate) fn unload(&mut self, m: &Mod) {
+        self.end_walks(m);
         for set in self.by_owner.values_mut() {
             set.unload(m);
         }
