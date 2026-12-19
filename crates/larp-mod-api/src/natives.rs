@@ -1615,6 +1615,17 @@ pub mod map {
     pub const _SET_PAUSEMAP_COORDS_WITH_RADIUS: u64 = 0xb8d738a41f77b3e7;
     /// `void _TRIGGER_SONAR_BLIP_ON_ENTITY(Any p0, Entity p1, Any p2)`
     pub const _TRIGGER_SONAR_BLIP_ON_ENTITY: u64 = 0x5a3b2836f385dd76;
+    /// `void _SET_NEW_WAYPOINT_AT_COORD(float x, float y, float z, int flags)`
+    ///
+    /// Static only, title+0x44C3730 -> 0x44EDDA0. Sets the player's map waypoint as a click on the pause
+    /// map does: its blip, and a GPS route to it (the CGpsManager's slot 0, the player's route). x, y and z
+    /// are three float slots, not a packed Vector3. What flags does is not known; 0 is what others pass.
+    /// SET_WAYPOINT_OFF takes it away. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage); layout and the GPS request from moooohung/pqpnavi (gtaVI/docs/gta6-natives.md), whose
+    /// driving runs set it and follow the route it makes.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_NEW_WAYPOINT_AT_COORD: u64 = 0x43d5f41aed047ff0;
 }
 
 /// The `MISC` namespace.
@@ -6487,6 +6498,7 @@ pub use map::_SET_MINIMAP_FOW_SHOULD_UPDATE;
 pub use map::_SET_MINIMAP_ZONE;
 pub use mobile::_SET_MOBILE_PHONE_STATE_FOR_PED;
 pub use mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED;
+pub use map::_SET_NEW_WAYPOINT_AT_COORD;
 pub use object::_SET_OBJECT_BREAK_SCALE;
 pub use object::_SET_OBJECT_BURN_LEVEL;
 pub use object::_SET_OBJECT_INTERACTION_PRESET;
@@ -7291,6 +7303,7 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("MAP", "_SET_MINIMAP_ZONE", 0x439336ff59a81362),
     ("MAP", "_SET_PAUSEMAP_COORDS_WITH_RADIUS", 0xb8d738a41f77b3e7),
     ("MAP", "_TRIGGER_SONAR_BLIP_ON_ENTITY", 0x5a3b2836f385dd76),
+    ("MAP", "_SET_NEW_WAYPOINT_AT_COORD", 0x43d5f41aed047ff0),
     ("MISC", "CLEAR_AREA", 0x15882a4ec477d569),
     ("MISC", "CLEAR_OVERRIDE_WEATHER", 0x9001c33c7f5c670e),
     ("MISC", "CLEAR_WEATHER_TYPE_PERSIST", 0xece1b51627a201a3),

@@ -27,7 +27,7 @@ before it is used:
 
 Models are not sent through `stream/`. A server's models already have one route,
 the resource's `models` list ([own models](../modding/own-models.md#from-a-server)),
-with its own checks and caps (8 files and 2 MiB per resource, 64 parts per
+with its own checks and caps (16 files and 16 MiB per resource, 64 parts per
 file). One route and one format keep a model file meaning one thing. A `.s6mo`
 left in `stream/` stays on the server, like any other file that isn't sent.
 

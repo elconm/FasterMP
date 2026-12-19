@@ -2779,6 +2779,12 @@ pub mod map {
     pub fn trigger_sonar_blip_on_entity(m: &Mod, p0: u64, p1: Guid, p2: u64) -> Option<()> {
         m.call(crate::natives::map::_TRIGGER_SONAR_BLIP_ON_ENTITY, &Args::new().u64(p0).guid(p1).u64(p2)).map(|_| ())
     }
+    /// `void _SET_NEW_WAYPOINT_AT_COORD(float x, float y, float z, int flags)`
+    ///
+    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
+    pub fn set_new_waypoint_at_coord(m: &Mod, x: f32, y: f32, z: f32, flags: i32) -> Option<()> {
+        m.call(crate::natives::map::_SET_NEW_WAYPOINT_AT_COORD, &Args::new().float(x).float(y).float(z).int(flags)).map(|_| ())
+    }
 }
 
 /// The `MISC` namespace.

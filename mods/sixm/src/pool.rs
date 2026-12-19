@@ -521,6 +521,14 @@ pub(crate) fn people_waiting() -> Option<u32> {
         && checked(0x1dfae37, &[0xff,0x41,4])).then(|| word(&q,76)).unwrap_or(0);
     Some(word(&q,4).saturating_add(promised))
 }
+/// The same, only when both counts can be read: what `tailor` takes as the
+/// requests the game still has to answer. That none is left to come when it
+/// reads 0 is checked in the game by E107, not before.
+pub(crate) fn people_line() -> Option<u32> {
+    let q = requests()?;
+    (checked(0x115b980, &[0x48,0x83,0xc1,0x60,0xe8,0x17,0xf4,0xc9,0])
+        && checked(0x1dfae37, &[0xff,0x41,4])).then(|| word(&q,4).saturating_add(word(&q,76)))
+}
 pub(crate) fn request_room() -> Option<u32> {
     let q = requests()?;
     let (used, cap) = records()?;

@@ -138,10 +138,11 @@ impl Grown {
 }
 
 /// In the title's part, from its corner buffer: where the plane offsets are (before it) and the
-/// table with its counts (after it). They differ between models; these four were measured on stock
-/// parts (the kiosk's first). The one whose five numbers are the stock part's own is used, and
-/// only if no other is.
-const PLACES: [(usize, usize); 4] = [(0x590, 0x1F0), (0x4B0, 0x1B0), (0x7B0, 0x130), (0x710, 0x180)];
+/// table with its counts (after it). They differ between models; each was measured live on stock
+/// parts (the kiosk's first; the last two on parts with texture planes). The one whose five
+/// numbers are the stock part's own is used, and only if no other is; a part none of them holds
+/// stays stock, and where its table is is only noted ([`note_place`]) so it can be measured.
+const PLACES: [(usize, usize); 6] = [(0x590, 0x1F0), (0x4B0, 0x1B0), (0x7B0, 0x130), (0x710, 0x180), (0x570, 0x1F0), (0x460, 0x1F0)];
 
 /// Reads a table and its planes, if all of it is the title's writable memory.
 fn read_table(table: usize, planes: usize) -> Option<Table> {
@@ -161,12 +162,86 @@ fn read_table(table: usize, planes: usize) -> Option<Table> {
     }
 }
 
-/// The table and planes beside the corner buffer `v` that hold `stock` corners, if exactly one
-/// place does.
+static SEARCHED: AtomicU64 = AtomicU64::new(0);
+static PLACE_FOUND: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Where no known place holds a part's table: the one place in reach, if exactly one, where the
+/// planes say this part's normal and surface starts (0x10 apart from 0x60) before the buffer, and
+/// exactly one where a table of `stock` corners is after it. Only noted (`models` shows the last
+/// one), never written: a part at a place not measured and pinned in [`PLACES`] stays stock.
+fn note_place(v: usize, stock: u32) -> Option<(usize, usize)> {
+    const BEFORE: std::ops::RangeInclusive<usize> = 0x100..=0x1000;
+    const AFTER: std::ops::RangeInclusive<usize> = 0x40..=0x400;
+    let want = Table::of([0, 0, stock]);
+    let r32 = |at: usize| -> Option<u32> {
+        // SAFETY: the title's writable memory, checked first.
+        writable(at, 4).then(|| unsafe { (at as *const u32).read_unaligned() })
+    };
+    let planes: Vec<usize> = BEFORE
+        .step_by(0x10)
+        .filter_map(|b| v.checked_sub(b))
+        .filter(|&p| r32(p + 0x10) == Some(want.normals_at) && r32(p + 0x60) == Some(want.surface_at))
+        .collect();
+    let tables: Vec<usize> = AFTER
+        .step_by(0x10)
+        .filter_map(|a| v.checked_add(a))
+        .filter(|&t| {
+            r32(t + 12).is_some_and(|w| w >> 8 == stock)
+                && r32(t + 8).is_some_and(|w| (1..=2048).contains(&(w & 0xFFFF)))
+        })
+        .collect();
+    let ([p], [t]) = (&planes[..], &tables[..]) else { return None };
+    let found = read_table(*t, *p)?;
+    if found != Table::of([found.clusters, found.triangles, stock]) || found.clusters == 0 {
+        return None;
+    }
+    SEARCHED.fetch_add(1, Ordering::Relaxed);
+    PLACE_FOUND[0].store(v - p, Ordering::Relaxed);
+    PLACE_FOUND[1].store(t - v, Ordering::Relaxed);
+    Some((v - p, t - v))
+}
+
+/// What ties a corner buffer to its own part and table, read live (2026-12-18, four stock
+/// models, all already in place when the hook runs): the part just before the buffer holds the
+/// buffer's address at `buffer - PART_LINK`, and the buffer holds the address `TABLE_LINK.1`
+/// bytes into its own table at `buffer + TABLE_LINK.0`. (The planes are linked only later, after
+/// the hook: no pointer to them, and no distance, is in reach when it runs.)
+const PART_LINK: usize = 0x48;
+const TABLE_LINK: (usize, usize) = (0x28, 0x20);
+/// Where the corner buffer holds its planes' address: written after the corner half's hook, and
+/// there by the triangle half's (read live 2026-12-18, every pair). Nothing is written to a
+/// part's table or planes until it names the planes [`locate`] found.
+const PLANES_LINK: usize = 0x40;
+
+/// The planes the corner buffer `v` names, if it does by now.
+fn linked_planes(v: usize) -> Option<usize> {
+    // SAFETY: the title's writable memory, checked first.
+    writable(v + PLANES_LINK, 8).then(|| unsafe { ((v + PLANES_LINK) as *const usize).read_unaligned() })
+}
+
+/// The table the corner buffer `v` links to, if `v` is a part's buffer (its part links back).
+fn linked_table(v: usize) -> Option<usize> {
+    let q = |at: usize| -> Option<usize> {
+        // SAFETY: the title's writable memory, checked first.
+        writable(at, 8).then(|| unsafe { (at as *const usize).read_unaligned() })
+    };
+    (q(v.checked_sub(PART_LINK)?)? == v).then_some(())?;
+    q(v + TABLE_LINK.0)?.checked_sub(TABLE_LINK.1)
+}
+
+/// The table and planes beside the corner buffer `v` that hold `stock` corners: only at a
+/// measured place whose table is the one this part's buffer links to ([`linked_table`]), so a
+/// write is bound to this part, and only if exactly one such place has planes with this part's
+/// numbers. A table that only looks like this part's, at a place the buffer doesn't link to,
+/// leaves the part stock.
 fn locate(v: usize, stock: u32) -> Option<(usize, usize, Table)> {
+    let linked = linked_table(v);
     let mut found = None;
     for (before, after) in PLACES {
         let (Some(planes), Some(table)) = (v.checked_sub(before), v.checked_add(after)) else { continue };
+        if linked != Some(table) {
+            continue;
+        }
         let Some(t) = read_table(table, planes) else { continue };
         if t == Table::of([t.clusters, t.triangles, stock]) && t.clusters > 0 {
             if found.is_some() {
@@ -175,12 +250,68 @@ fn locate(v: usize, stock: u32) -> Option<(usize, usize, Table)> {
             found = Some((table, planes, t));
         }
     }
+    if found.is_none() {
+        note_place(v, stock);
+    }
     found
 }
 
 std::thread_local! {
     /// The corners this thread grew last: (their [`Grown::id`], buffer, table, planes).
     static LAST: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// For those corners, when they have texture planes: where the planes' starts are kept
+    /// ([`texture_slots`]), both 0 when they have none.
+    static TEXTURE: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// The two texture planes' starts of a part of `n` corners (after its corners, surface and
+/// normals: 4 bytes a corner each).
+fn texture_starts(n: u32) -> [u32; 2] {
+    [0x80 + 16 * n, 0x80 + 20 * n]
+}
+
+/// Where in a planes struct the two texture planes' starts are kept (from its start), as measured
+/// live (0x70/0x74 on the stock textured parts of 12-18). Only these are ever written; a part
+/// whose starts are elsewhere stays stock.
+const TEXTURE_AT: &[[usize; 2]] = &[[0x70, 0x74]];
+static SLOT_FOUND: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static UNPINNED: AtomicU64 = AtomicU64::new(0);
+
+/// Where in `planes` the starts of a part's two texture planes are kept: each the one word in
+/// its first 0x100 bytes that holds it, at a place pinned in [`TEXTURE_AT`]. Found elsewhere, it
+/// is only noted (`models` shows the last); missing or there twice, or not pinned: None, and the
+/// part isn't grown (its stock block goes in).
+fn texture_slots(planes: usize, stock: u32) -> Option<[usize; 2]> {
+    let found = texture_slots_by_value(planes, stock)?;
+    let at = found.map(|a| a - planes);
+    SLOT_FOUND[0].store(at[0], Ordering::Relaxed);
+    SLOT_FOUND[1].store(at[1], Ordering::Relaxed);
+    if pinned(at, TEXTURE_AT) {
+        Some(found)
+    } else {
+        UNPINNED.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+fn pinned(at: [usize; 2], known: &[[usize; 2]]) -> bool {
+    known.contains(&at)
+}
+fn texture_slots_by_value(planes: usize, stock: u32) -> Option<[usize; 2]> {
+    const SPAN: usize = 0x100;
+    if !writable(planes, SPAN) {
+        return None;
+    }
+    let mut slots = [0usize; 2];
+    for (k, want) in texture_starts(stock).into_iter().enumerate() {
+        // SAFETY: the title's writable memory, checked above.
+        let at: Vec<usize> = (0..SPAN / 4)
+            .map(|i| planes + 4 * i)
+            .filter(|&a| unsafe { (a as *const u32).read_unaligned() } == want)
+            .collect();
+        let [one] = at[..] else { return None };
+        slots[k] = one;
+    }
+    Some(slots)
 }
 /// Off: grown parts are never made, every part fits in place or stays stock.
 pub(super) static GROW_ON: AtomicBool = AtomicBool::new(true);
@@ -189,7 +320,18 @@ static GROWS: AtomicBool = AtomicBool::new(false);
 
 /// Is shown every buffer, on the same terms.
 pub(super) trait See: Send + Sync {
-    fn saw(&self, bytes: &[u8]);
+    /// A block as it loads, and its corner buffer.
+    fn saw(&self, bytes: &[u8], buffer: usize);
+}
+
+/// Where a corner block's part keeps its table and planes, read only: (before, after the
+/// buffer, whether it is a measured place [`locate`] takes). For the watch: what a census
+/// records per donor.
+pub(super) fn place_of(buffer: usize, stock: u32) -> Option<(usize, usize, bool)> {
+    match locate(buffer, stock) {
+        Some((table, planes, _)) => Some((buffer - planes, table - buffer, true)),
+        None => note_place(buffer, stock).map(|(b, a)| (b, a, false)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,6 +344,14 @@ pub(super) struct Counts {
     pub absent: u64,
     /// Of the replaced: grown blocks, copied by the title into memory of its own.
     pub grown: u64,
+    /// Parts whose table no known place held, so left stock, noted by a search ([`note_place`]), and the
+    /// last place found (before, after the corner buffer).
+    pub searched: u64,
+    pub place: (usize, usize),
+    /// Textured parts left stock as their texture starts were at an unpinned place, and the last
+    /// place found (from the planes struct's start).
+    pub unpinned: u64,
+    pub slots: (usize, usize),
 }
 
 const SITE_AT: usize = 0x4EC_54F0;
@@ -335,39 +485,41 @@ fn stub_before_grow(page: usize, to: usize) -> Vec<u8> {
     unwind(s)
 }
 
-/// What `VirtualQuery` says of a region.
-#[repr(C)]
-#[derive(Default)]
-struct Region {
-    base: usize,
-    allocation_base: usize,
-    allocation_protect: u32,
-    partition: u16,
-    region_size: usize,
-    state: u32,
-    protect: u32,
-    kind: u32,
+use super::key_budget::{Region, Regions};
+
+static KEY_REGIONS: Mutex<Regions> = Mutex::new(Regions::new());
+
+pub(super) fn forget_key_regions() {
+    KEY_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Registration only: long-lived title tables behind the native lock.
+pub(super) fn writable_key_data(at: usize, len: usize) -> bool {
+    KEY_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).check(at, len, query_region)
+}
+
+fn query_region(at: usize) -> Option<Region> {
+    let mut r = Region::default();
+    // SAFETY: VirtualQuery reads no memory at at; r is a writable out parameter.
+    (unsafe { VirtualQuery(at as *const u8, &mut r, size_of::<Region>()) } == size_of::<Region>()).then_some(r)
 }
 
 /// Whether all `len` bytes at `at` are the title's own heap memory that may be written: committed,
 /// private, writable, no guard page. Never code, an image or a mapping.
 pub(super) fn writable(at: usize, len: usize) -> bool {
-    const COMMIT: u32 = 0x1000;
-    const PRIVATE: u32 = 0x20000;
-    const WRITE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
-    const GUARD_OR_NONE: u32 = 0x100 | 0x01;
+    writable_where(at, len, false)
+}
+
+/// [`writable`], or the title image's own data: read-write, never code.
+pub(super) fn writable_data(at: usize, len: usize) -> bool {
+    writable_where(at, len, true)
+}
+
+fn writable_where(at: usize, len: usize, data: bool) -> bool {
     let Some(end) = at.checked_add(len) else { return false };
     let mut here = at;
     while here < end {
-        let mut r = Region::default();
-        // SAFETY: VirtualQuery reads no memory at `here`.
-        if unsafe { VirtualQuery(here as *const u8, &mut r, size_of::<Region>()) } == 0 {
-            return false;
-        }
-        if r.state != COMMIT || r.kind != PRIVATE || r.protect & WRITE == 0 || r.protect & GUARD_OR_NONE != 0 {
-            return false;
-        }
-        let Some(next) = r.base.checked_add(r.region_size).filter(|&n| n > here) else { return false };
+        let Some(next) = query_region(here).and_then(|r| r.end(here, data)) else { return false };
         here = next;
     }
     true
@@ -524,7 +676,7 @@ pub(super) fn join_search() {
 }
 
 /// Joins the thread if it ends within `limit`; otherwise hands it back, still running.
-fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> Result<(), std::thread::JoinHandle<()>> {
+pub(super) fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> Result<(), std::thread::JoinHandle<()>> {
     let start = std::time::Instant::now();
     while !h.is_finished() {
         if start.elapsed() >= limit {
@@ -538,10 +690,10 @@ fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> Re
 
 /// Keeps this copy of the DLL loaded until the process ends.
 #[cfg(not(windows))]
-fn pin_this_dll() -> bool { false }
+pub(super) fn pin_this_dll() -> bool { false }
 /// Keeps this copy of the DLL loaded until the process ends.
 #[cfg(windows)]
-fn pin_this_dll() -> bool {
+pub(super) fn pin_this_dll() -> bool {
     use windows_sys::Win32::System::LibraryLoader as ll;
     fn here() {}
     let mut module = std::ptr::null_mut();
@@ -633,7 +785,18 @@ pub(super) fn watch(see: Option<Arc<dyn See>>) -> Result<(), String> {
 
 pub(super) fn counts() -> Counts {
     let of = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    Counts { seen: of(&SEEN), matched: of(&MATCHED), replaced: of(&REPLACED), refused: of(&REFUSED), absent: of(&ABSENT), grown: of(&GROWN) }
+    Counts {
+        seen: of(&SEEN),
+        matched: of(&MATCHED),
+        replaced: of(&REPLACED),
+        refused: of(&REFUSED),
+        absent: of(&ABSENT),
+        grown: of(&GROWN),
+        searched: of(&SEARCHED),
+        place: (PLACE_FOUND[0].load(Ordering::Relaxed), PLACE_FOUND[1].load(Ordering::Relaxed)),
+        unpinned: of(&UNPINNED),
+        slots: (SLOT_FOUND[0].load(Ordering::Relaxed), SLOT_FOUND[1].load(Ordering::Relaxed)),
+    }
 }
 
 /// On unload, before the DLL goes: nothing is called any more, and nobody is
@@ -735,7 +898,18 @@ fn grow_inner(buffer: usize, stride: usize, g: &Grown, in_flight: bool) -> usize
     match g.half {
         Half::Corners { stock } => {
             let Some((table, planes, _)) = locate(buffer, stock) else { return 0 };
+            // A block with texture planes (as grow::corners makes them): their starts move too.
+            let textured = super::swaps::layout(&g.block).is_ok_and(|(_, f)| f[3] == 0x28);
+            let texture = if textured {
+                match texture_slots(planes, stock) {
+                    Some(t) => t,
+                    None => return 0,
+                }
+            } else {
+                [0; 2]
+            };
             LAST.with(|c| c.set([g.id(), buffer, table, planes]));
+            TEXTURE.with(|c| c.set(texture));
             // The buffer's own box (+50 min, +60 max), before the title makes it from the buffer.
             if let Some((low, high)) = g.shape
                 && super::bounds::holds_box(buffer + 0x50)
@@ -743,10 +917,30 @@ fn grow_inner(buffer: usize, stride: usize, g: &Grown, in_flight: bool) -> usize
                 super::bounds::grow_box(buffer + 0x50, low, high);
             }
         }
-        Half::Blank { .. } => LAST.with(|c| c.set([0; 4])),
+        Half::Blank { .. } => {
+            LAST.with(|c| c.set([0; 4]));
+            TEXTURE.with(|c| c.set([0; 2]));
+        }
         Half::Triangles { stock, new, corners, corner_len } => {
             let [id, v, table, planes] = LAST.with(std::cell::Cell::get);
-            if id != corners || !crate::pool::readable(v, 16) || read_table(table, planes).is_none_or(|t| t != Table::of(stock) && t != Table::of(new)) {
+            // Both halves this part's, and the planes proven its own (the buffer names them now),
+            // before anything of the part's table or planes changes.
+            if id != corners
+                || !crate::pool::readable(v, 16)
+                || linked_planes(v) != Some(planes)
+                || read_table(table, planes).is_none_or(|t| t != Table::of(stock) && t != Table::of(new))
+            {
+                return 0;
+            }
+            let texture = TEXTURE.with(std::cell::Cell::get);
+            // Still the stock starts (or ours), in writable memory: nothing else moved them.
+            let texture_ok = texture == [0; 2]
+                || (writable(texture[0], 4) && writable(texture[1], 4) && {
+                    // SAFETY: writable, checked just before.
+                    let now = texture.map(|a| unsafe { (a as *const u32).read_unaligned() });
+                    now == texture_starts(stock[2]) || now == texture_starts(new[2])
+                });
+            if !texture_ok {
                 return 0;
             }
             // SAFETY: the title's memory, readable (the corner buffer) and writable (table and
@@ -765,8 +959,14 @@ fn grow_inner(buffer: usize, stride: usize, g: &Grown, in_flight: bool) -> usize
                 ((table + 12) as *mut u32).write_unaligned(t >> 16 | n << 8);
                 ((planes + 0x10) as *mut u32).write_unaligned(w.normals_at);
                 ((planes + 0x60) as *mut u32).write_unaligned(w.surface_at);
+                if texture != [0; 2] {
+                    for (slot, start) in texture.into_iter().zip(texture_starts(n)) {
+                        (slot as *mut u32).write_unaligned(start);
+                    }
+                }
             }
             LAST.with(|c| c.set([0; 4]));
+            TEXTURE.with(|c| c.set([0; 2]));
         }
     }
     // SAFETY: the title's buffer, which the function after this reads the same way.
@@ -814,7 +1014,7 @@ fn one(buffer: usize, init: usize) -> usize {
         // SAFETY: the buffer's memory, all of it there by the look above.
         let stock = unsafe { std::slice::from_raw_parts(memory as *const u8, len) };
         if let Some(see) = &work.see {
-            see.saw(stock);
+            see.saw(stock, buffer);
         }
         find.map_or(Found::No, |f| f.find(stock, can_write, &At(buffer)))
     };
@@ -902,7 +1102,7 @@ mod tests {
     }
     struct Sizes(AtomicUsize);
     impl See for Sizes {
-        fn saw(&self, bytes: &[u8]) {
+        fn saw(&self, bytes: &[u8], _: usize) {
             self.0.fetch_add(bytes.len(), Ordering::SeqCst);
         }
     }
@@ -1040,12 +1240,25 @@ mod tests {
                 ((table + 12) as *mut u32).write_unaligned(4 << 8);
                 ((planes + 0x10) as *mut u32).write_unaligned(0x80 + 32);
                 ((planes + 0x60) as *mut u32).write_unaligned(0x80 + 48);
+                ((v - PART_LINK) as *mut usize).write_unaligned(v);
+                ((v + TABLE_LINK.0) as *mut usize).write_unaligned(table + TABLE_LINK.1);
+                ((v + PLANES_LINK) as *mut usize).write_unaligned(planes);
             }
         };
         stock_table();
         assert_eq!(read(), Some(Table::of([1, 2, 4])));
         assert_eq!(locate(v, 4).map(|x| x.2), Some(Table::of([1, 2, 4])));
         assert!(locate(v, 5).is_none(), "another corner count: not this part's table");
+        // The same numbers, but the buffer links to a table at no measured place: not this part's.
+        // SAFETY: inside `part`.
+        unsafe { ((v + TABLE_LINK.0) as *mut usize).write_unaligned(v + 0x300) };
+        assert!(locate(v, 4).is_none(), "a matching table the buffer doesn't link to stays stock");
+        // Linked, but no part before the buffer holds it: not a part's buffer.
+        stock_table();
+        // SAFETY: inside `part`.
+        unsafe { ((v - PART_LINK) as *mut usize).write_unaligned(v + 8) };
+        assert!(locate(v, 4).is_none(), "a buffer no part links to stays stock");
+        stock_table();
         let corners = Grown::new(vec![9; 128], Half::Corners { stock: 4 });
         let id = corners.id();
         set(Some(Arc::new(Both(
@@ -1073,6 +1286,16 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| assert_eq!(made(triangles, &mut [5; 32]), 3005));
         });
+        // Planes the buffer doesn't name (yet): nothing of the table or planes changes.
+        // SAFETY: inside `part`.
+        unsafe { ((v + PLANES_LINK) as *mut usize).write_unaligned(0) };
+        made(triangles, &mut [5; 32]);
+        assert_eq!(read(), Some(Table::of([1, 2, 4])), "unproven planes: the part's table stays stock");
+        // SAFETY: inside `part`.
+        unsafe { ((v + PLANES_LINK) as *mut usize).write_unaligned(planes) };
+        buffer_at(v, 64);
+        assert_eq!(made(v, &mut [7; 64]), 3009);
+        buffer_at(triangles, 32);
         // Then triangles: ours, and the part's counts go in.
         assert_eq!(made(triangles, &mut [5; 32]), 3008);
         assert_eq!((count(triangles), read()), (12, Some(Table::of([2, 9, 30]))));
@@ -1156,6 +1379,23 @@ pub(super) static SWITCH_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod late_refusal {
     use super::{GROW_ON, Grown, Half, LAST, SWITCH_TEST, grow};
+
+    #[test]
+    fn texture_plane_starts_are_found_once_each_or_not_at_all() {
+        let mut planes = vec![0u32; 64];
+        let [a, b] = super::texture_starts(10);
+        planes[5] = a;
+        planes[9] = b;
+        let at = planes.as_ptr() as usize;
+        assert_eq!(super::texture_slots_by_value(at, 10), Some([at + 20, at + 36]));
+        // Written only where pinned: elsewhere the part stays stock.
+        assert!(super::pinned([20, 36], &[[20, 36]]) && !super::pinned([20, 36], &[[20, 40]]) && !super::pinned([20, 36], &[]));
+        planes[30] = b;
+        assert_eq!(super::texture_slots_by_value(planes.as_ptr() as usize, 10), None, "twice: not grown");
+        planes[30] = 0;
+        planes[5] = 0;
+        assert_eq!(super::texture_slots_by_value(planes.as_ptr() as usize, 10), None, "missing: not grown");
+    }
     use std::sync::atomic::Ordering;
 
     #[test]

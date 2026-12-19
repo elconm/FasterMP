@@ -25,6 +25,7 @@
 use crate::world;
 use larp_mod_api::natives as n;
 use larp_mod_api::{Args, Guid, Mod, Vector3, game};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -36,8 +37,15 @@ const ALL: usize = 131_072;
 const CELL: f32 = 128.0;
 /// The most objects of map files in this game at once: the nearest ones.
 const SHOWN_MAX: usize = 400;
+/// When the shared tracker is unavailable, bound our own outstanding and live objects.
+const FALLBACK_MAX: usize = 128;
+const DELETE_CHECKS_A_LOOK: usize = 32;
+const DELETE_ASKS_A_LOOK: usize = 8;
+/// Longer than the shared DeleteLedger guard.
+const DELETE_RETRY: Duration = Duration::from_secs(11);
 /// The most objects asked for in one look (a frame's worth of work).
 const ASK_A_LOOK: usize = 4;
+const CANDIDATES_A_LOOK: usize = 32;
 /// How often the entries are looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 /// An object goes this much beyond its distance (m).
@@ -124,6 +132,7 @@ enum State {
     Loading(Instant),
     Asked(Instant),
     Shown(Guid),
+    Leaving(Guid),
     /// The game has no such model: never asked for.
     Refused,
 }
@@ -136,6 +145,59 @@ struct Entry {
     state: State,
 }
 
+#[derive(Clone, Copy)]
+struct Deletion {
+    guid: Guid,
+    retry_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteStep { Gone, Ask, Keep }
+
+fn deletion_step(d: Deletion, now: Instant, exists: Option<bool>, can_ask: bool) -> DeleteStep {
+    if d.guid == Guid::NONE || exists == Some(false) {
+        DeleteStep::Gone
+    } else if exists == Some(true) && can_ask && now >= d.retry_at {
+        DeleteStep::Ask
+    } else {
+        DeleteStep::Keep
+    }
+}
+
+/// Round-robin confirmation even without a player ped. The delete return
+/// clears its argument on refusal too; a failed existence probe is not proof.
+fn drain_deletes(
+    queue: &mut VecDeque<Deletion>, now: Instant,
+    mut exists: impl FnMut(Guid) -> Option<bool>, mut ask: impl FnMut(Guid),
+) -> HashSet<Guid> {
+    let mut done = HashSet::new();
+    let mut asks = DELETE_ASKS_A_LOOK;
+    for _ in 0..queue.len().min(DELETE_CHECKS_A_LOOK) {
+        let mut d = queue.pop_front().unwrap();
+        match deletion_step(d, now, exists(d.guid), asks != 0) {
+            DeleteStep::Gone => { done.insert(d.guid); continue; }
+            DeleteStep::Ask => {
+                ask(d.guid);
+                d.retry_at = now + DELETE_RETRY;
+                asks -= 1;
+            }
+            DeleteStep::Keep => {}
+        }
+        queue.push_back(d);
+    }
+    done
+}
+
+fn begin_delete(queue: &mut VecDeque<Deletion>, guid: Guid, now: Instant) {
+    queue.push_back(Deletion { guid, retry_at: now });
+}
+
+fn remove_confirmed(e: &mut Entry, gone: &HashSet<Guid>) {
+    if matches!(e.state, State::Leaving(g) if gone.contains(&g)) {
+        e.state = State::Away;
+    }
+}
+
 #[derive(Default)]
 struct Placer {
     entries: Vec<Entry>,
@@ -145,6 +207,10 @@ struct Placer {
     /// Requests given up on (timed out, or their entry retired): an object that turns up for one
     /// is deleted, until [`LATE_FOR`].
     late: Vec<(Spec, Instant)>,
+    // Outlives disconnect and holds the handles of ordinary, retired and late placements.
+    deletions: VecDeque<Deletion>,
+    shown: usize,
+    waiting_rows: usize,
     generations: u64,
     looked: Option<Instant>,
     /// Where the existence check goes on from.
@@ -329,23 +395,80 @@ pub fn release(owner: &str) {
     with(|p| retire(p, owner));
 }
 
-/// The player leaves the server: every object goes and every hide is taken
-/// back, now. Requests still open are given up: their models released, and an
-/// object that turns up for one later is deleted (the late list outlives this).
-pub fn clear(m: &Mod) {
-    let now = Instant::now();
-    let (shown, hidden, models): (Vec<Guid>, Vec<HideSpec>, Vec<u64>) = with(|p| {
-        let g = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-        let h = p.hides.iter().filter(|h| h.made.is_some()).map(|h| h.spec).collect();
-        let open = p.entries.iter().filter(|e| matches!(e.state, State::Asked(_) | State::Loading(_)));
-        let models = open.clone().map(|e| e.spec.model).collect();
-        let mut late = std::mem::take(&mut p.late);
-        late.extend(open.filter(|e| matches!(e.state, State::Asked(_))).map(|e| (e.spec, now)));
-        *p = Placer { late, ..Placer::default() };
-        (g, h, models)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FinalDeletes {
+    unconfirmed: usize,
+    sent: usize,
+    awaiting_prior: usize,
+    no_reply: usize,
+}
+
+/// Final callback: address every known handle once without querying the
+/// game for existence. The native adapter keeps its recent-delete guard,
+/// so a handle already submitted this window is not sent a second time.
+fn dispatch_final_deletes(
+    entries: &[Entry], pending: VecDeque<Deletion>,
+    mut request: impl FnMut(Guid) -> world::ObjectDeleteRequest,
+) -> FinalDeletes {
+    use world::ObjectDeleteRequest::*;
+    let mut seen = HashSet::new();
+    let mut out = FinalDeletes::default();
+    let live = entries.iter().filter_map(|e| match e.state {
+        State::Shown(g) | State::Leaving(g) => Some(g),
+        _ => None, // An asynchronous create with no handle cannot be deleted here.
     });
-    for g in shown {
-        world::delete_object(m, g);
+    for g in live.chain(pending.into_iter().map(|d| d.guid)) {
+        if g == Guid::NONE || !seen.insert(g) { continue; }
+        out.unconfirmed += 1;
+        match request(g) {
+            Sent => out.sent += 1,
+            AwaitingPrior => out.awaiting_prior += 1,
+            NoReply => out.no_reply += 1,
+        }
+    }
+    out
+}
+
+/// Disconnect: make one bounded pass and keep the remaining work for ticks.
+pub fn clear(m: &Mod) { clear_map(m, false); }
+
+/// DLL unload: there will be no next tick to send the rest.
+pub fn finish(m: &Mod) { clear_map(m, true); }
+
+fn clear_map(m: &Mod, final_unload: bool) {
+    let now = Instant::now();
+    let (hidden, models, left, unanswered, final_counts) = with(|p| {
+        let h: Vec<_> = p.hides.iter().filter(|h| h.made.is_some()).map(|h| h.spec).collect();
+        let mut models = Vec::new();
+        for e in &p.entries {
+            match e.state {
+                State::Shown(g) if !final_unload => begin_delete(&mut p.deletions, g, now),
+                State::Asked(_) => {
+                    p.late.push((e.spec, now));
+                    models.push(e.spec.model);
+                }
+                State::Loading(_) => models.push(e.spec.model),
+                _ => {}
+            }
+        }
+        let mut deletions = std::mem::take(&mut p.deletions);
+        let late = std::mem::take(&mut p.late);
+        if final_unload {
+            let counts = dispatch_final_deletes(&p.entries, deletions, |g| world::request_object_delete(m, g));
+            *p = Placer::default();
+            (h, models, counts.unconfirmed, late.len(), Some(counts))
+        } else {
+            drain_deletes(&mut deletions, now, |g| world::existence(m, g), |g| world::delete_object(m, g));
+            let (left, unanswered) = (deletions.len(), late.len());
+            *p = Placer { late, deletions, looked: Some(now), ..Placer::default() };
+            (h, models, left, unanswered, None)
+        }
+    });
+    if let Some(c) = final_counts {
+        m.log(&format!("map objects: final unload sent {} deletes, {} already requested, {} without native reply; {left} handles unconfirmed, {unanswered} creates without a handle",
+            c.sent, c.awaiting_prior, c.no_reply));
+    } else if left != 0 || unanswered != 0 {
+        m.log(&format!("map objects: cleanup has {left} unconfirmed deletes, {unanswered} outstanding creates"));
     }
     for h in hidden {
         unhide(m, &h);
@@ -368,8 +491,45 @@ fn unhide(m: &Mod, h: &HideSpec) {
 /// Which entries to ask for now: the nearest of those wanted, as many as
 /// there is room for and at most `budget`. `wanted` is (index, distance).
 pub(crate) fn pick(mut wanted: Vec<(usize, f32)>, room: usize, budget: usize) -> Vec<usize> {
-    wanted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    wanted.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     wanted.into_iter().take(room.min(budget)).map(|(i, _)| i).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackerCount {
+    pub(crate) used: usize,
+    pub(crate) size: usize,
+    pub(crate) free_empty: bool,
+}
+
+fn tracker_count() -> Option<TrackerCount> {
+    #[cfg(windows)]
+    { crate::own_models::script_tracker::count() }
+    #[cfg(not(windows))]
+    { None }
+}
+
+/// Pending asks might not be present in the shared count yet. Double-counting
+/// one that already appeared is conservative. We never credit a requested delete.
+fn row_room(sample: Option<TrackerCount>, shown_or_leaving: usize, pending: usize) -> usize {
+    let local = shown_or_leaving.saturating_add(pending);
+    let headroom = match sample {
+        Some(t) if t.free_empty => 0,
+        Some(t) => t.size.saturating_sub(t.size.div_ceil(4).max(64))
+            .saturating_sub(t.used).saturating_sub(pending),
+        None => FALLBACK_MAX.saturating_sub(local),
+    };
+    headroom.min(SHOWN_MAX.saturating_sub(local))
+}
+
+#[cfg(windows)]
+pub(crate) fn headroom_status() -> String {
+    let tracker = tracker_count().map_or_else(
+        || format!("unavailable (fallback {FALLBACK_MAX})"),
+        |t| format!("{}/{} (reserve {})", t.used, t.size, t.size.div_ceil(4).max(64)),
+    );
+    with(|p| format!("; script-entity tracker {tracker}; map objects shown={} waiting for rows={} leaving={}",
+        p.shown, p.waiting_rows, p.deletions.len()))
 }
 
 /// Whether an object at `d` metres with this `distance` is wanted (`shown`:
@@ -388,12 +548,29 @@ fn v3(a: [f32; 3]) -> Vector3 {
 
 /// Slots as title+0x4C129C0 reads them (as `held` makes its objects); the
 /// last is the id box's type.
-fn ask(m: &Mod, s: &Spec) {
+enum CreateResult { Deferred, Unsuitable, Dispatched, Uncertain }
+
+fn ask(m: &Mod, s: &Spec, admit: impl FnOnce() -> bool) -> CreateResult {
     // A grown shape's boxes first: an object keeps the box it was made with.
-    crate::own_models::fit_model(m, s.model);
+    let grown = crate::own_models::fit_model(m, s.model);
+    if crate::own_models::is_keyed(s.model) && !grown {
+        m.log(&format!("map objects: {:016x} has no verified keyed shape; placement refused", s.model));
+        return CreateResult::Unsuitable;
+    }
+    // A stock model placed solid: collision from its own boxes (placed objects have none). A grown
+    // one has its shape's already.
+    if s.solid && !grown {
+        crate::own_models::solid_stock(m, s.model);
+    }
     let args = Args::new().u64(s.model).vector(v3(s.pos)).bool(false).bool(false).bool(false).bool(false).bool(false)
         .int(0).u64(0).u64(world::ID_BOX);
-    m.call(n::CREATE_OBJECT, &args);
+    if !admit() {
+        return CreateResult::Deferred;
+    }
+    match m.call(n::CREATE_OBJECT, &args) {
+        Some(_) => CreateResult::Dispatched,
+        None => CreateResult::Uncertain,
+    }
 }
 
 fn closest(m: &Mod, s: &Spec) -> Option<Guid> {
@@ -410,8 +587,13 @@ fn at(m: &Mod, g: Guid) -> Option<Vector3> {
 /// (`taken`) of other entries: only then is an object asked for there, so what turns up
 /// afterwards is the one asked for and never another feature's prop. The game's search goes by
 /// size as well, so its answer is checked against where the object really is.
-fn site_empty(m: &Mod, s: &Spec, taken: &[Guid]) -> bool {
+fn site_empty(m: &Mod, s: &Spec, taken: &[Guid], deletions: &VecDeque<Deletion>) -> bool {
     match closest(m, s) {
+        // A restart or a return to the site must not place a new object on
+        // top of the old generation while that old handle is still leaving.
+        Some(g) if deletions.iter().any(|d| d.guid == g) => {
+            at(m, g).is_some_and(|v| dist(s.pos, v) > FIND_WITHIN)
+        }
         Some(g) if g == Guid::NONE || taken.contains(&g) => true,
         Some(g) => at(m, g).is_some_and(|v| dist(s.pos, v) > FIND_WITHIN),
         None => false,
@@ -440,9 +622,8 @@ fn object_model(m: &Mod, model: u64) -> Option<bool> {
     Some(!m.call(n::IS_MODEL_A_PED, &one)?.bool() && !m.call(n::IS_MODEL_A_VEHICLE, &one)?.bool())
 }
 
-/// Another request of the same model near entry `me` still open (asked, an earlier entry
-/// loading, or given up on but maybe still coming): the two could find each other's object.
-/// Loading entries only hold back later ones, so neighbours that load together go in turn.
+/// An already dispatched request nearby can find the same entity. Loading
+/// alone does not block: nearest-first dispatch makes the first ask win.
 fn crowded(p: &Placer, look: &[usize], me: usize) -> bool {
     crowded_in(&p.entries, look, &p.late, me)
 }
@@ -453,9 +634,7 @@ fn crowded_in(entries: &[Entry], look: &[usize], late: &[(Spec, Instant)], me: u
     let near = |o: &Spec| o.model == s.model && dist(o.pos, v3(s.pos)) <= 2.0 * FIND_WITHIN;
     look.iter().any(|&i| {
         let e = &entries[i];
-        i != me
-            && (matches!(e.state, State::Asked(_)) || (i < me && matches!(e.state, State::Loading(_))))
-            && near(&e.spec)
+        i != me && matches!(e.state, State::Asked(_)) && near(&e.spec)
     }) || late.iter().any(|(o, _)| near(o))
 }
 
@@ -490,7 +669,7 @@ pub(crate) fn models() -> Vec<u64> {
 pub fn tick(m: &Mod, now: Instant) {
     with(|p| {
         if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY)
-            || (p.entries.is_empty() && p.hides.is_empty() && p.leaving.is_empty() && p.late.is_empty())
+            || (p.entries.is_empty() && p.hides.is_empty() && p.leaving.is_empty() && p.late.is_empty() && p.deletions.is_empty())
         {
             return;
         }
@@ -542,26 +721,23 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         budget -= 1;
     }
     p.hide_from = if count == 0 { 0 } else { (p.hide_from + looked) % count };
-    // Leaving entries: their objects go, a few a look.
+    // Retired resources cannot spawn. Their live entities keep their handles
+    // until confirmed gone; late arrivals go through the same deletion queue.
     if !p.leaving.is_empty() {
-        let leaving = std::mem::take(&mut p.leaving);
-        let mut gone = 0;
-        let mut late = Vec::new();
-        p.entries.retain(|e| {
+        let before = p.entries.len();
+        p.entries.retain_mut(|e| {
             if !leaves(&leaving, &e.owner, e.generation) {
                 return true;
             }
             match e.state {
                 State::Shown(g) => {
-                    if gone >= ASK_A_LOOK * 8 {
-                        return true;
-                    }
-                    gone += 1;
-                    world::delete_object(m, g);
+                    begin_delete(&mut p.deletions, g, now);
+                    e.state = State::Leaving(g);
+                    return true;
                 }
-                // An object may still turn up for it: it's deleted then.
+                State::Leaving(_) => return true,
                 State::Asked(_) => {
-                    late.push((e.spec, now));
+                    p.late.push((e.spec, now));
                     unload(m, e.spec.model);
                 }
                 State::Loading(_) => unload(m, e.spec.model),
@@ -569,145 +745,176 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             false
         });
-        p.dirty = true;
-        p.late.extend(late);
-        p.leaving = leaving
-            .into_iter()
-            .filter(|l| {
-                let l = std::slice::from_ref(l);
-                p.entries.iter().any(|e| leaves(l, &e.owner, e.generation)) || p.hides.iter().any(|h| leaves(l, &h.owner, h.generation))
-            })
-            .collect();
-    }
-    // Objects that turned up for requests given up on: deleted.
-    if !p.late.is_empty() {
-        let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-        p.late.retain(|(spec, since)| {
-            if let Some(g) = made(m, spec, &taken) {
-                world::delete_object(m, g);
-                return false;
-            }
-            now.duration_since(*since) < LATE_FOR
+        p.dirty |= p.entries.len() != before;
+        p.leaving.retain(|l| {
+            let l = std::slice::from_ref(l);
+            p.entries.iter().any(|e| leaves(l, &e.owner, e.generation))
+                || p.hides.iter().any(|h| leaves(l, &h.owner, h.generation))
         });
     }
-    let Some(me) = me else { return };
     if p.dirty {
         index(p);
     }
+    let mut taken: Vec<Guid> = p.live.iter().filter_map(|&i| {
+        if let State::Shown(g) = p.entries[i].state { Some(g) } else { None }
+    }).chain(p.deletions.iter().map(|d| d.guid)).collect();
+    p.late.retain(|(spec, since)| {
+        if let Some(g) = made(m, spec, &taken) {
+            taken.push(g);
+            begin_delete(&mut p.deletions, g, now);
+            return false;
+        }
+        now.saturating_duration_since(*since) < LATE_FOR
+    });
+    let gone = drain_deletes(&mut p.deletions, now, |g| world::existence(m, g), |g| world::delete_object(m, g));
+    if !gone.is_empty() {
+        taken.retain(|g| !gone.contains(g));
+        for &i in &p.live {
+            remove_confirmed(&mut p.entries[i], &gone);
+        }
+    }
+    let Some(me) = me else {
+        p.shown = p.live.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_))).count();
+        p.waiting_rows = 0;
+        return;
+    };
     let look = near(p, me);
     let len = look.len();
-    // Shown: still there (a few a look), still wanted.
     let mut checked = 0;
     for k in 0..len {
         let i = look[(p.check_from + k) % len.max(1)];
         let e = &mut p.entries[i];
         let State::Shown(g) = e.state else { continue };
         if !in_reach(dist(e.spec.pos, me), e.spec.distance, true) {
-            world::delete_object(m, g);
-            e.state = State::Away;
+            begin_delete(&mut p.deletions, g, now);
+            e.state = State::Leaving(g);
         } else if checked < CHECK_A_LOOK {
             checked += 1;
             if world::existence(m, g) == Some(false) {
                 e.state = State::Away;
+                taken.retain(|&id| id != g);
             }
         }
     }
     p.check_from = (p.check_from + CHECK_A_LOOK) % len.max(1);
-    // Asked or loading: found, loaded, or given up for a while. Asks this look, all told: at
-    // most ASK_A_LOOK.
-    let mut busy = 0;
-    let mut asks = 0;
+    // Reconcile dispatched creates before admitting more. Loading a model does
+    // not spend a row; a dispatched create reserves one until reconciled.
+    let mut pending = p.late.len();
     for &i in &look {
-        let spec = p.entries[i].spec;
-        match p.entries[i].state {
+        let e = &mut p.entries[i];
+        match e.state {
             State::Asked(at) => {
-                let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-                if let Some(g) = made(m, &spec, &taken) {
-                    settle(m, g, &spec);
-                    p.entries[i].state = State::Shown(g);
-                } else if now.duration_since(at) > MAKE_FOR {
-                    m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", p.entries[i].owner, spec.model, spec.pos, MAKE_FOR.as_secs()));
-                    p.late.push((spec, now));
-                    unload(m, spec.model);
-                    p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                if let Some(g) = made(m, &e.spec, &taken) {
+                    settle(m, g, &e.spec);
+                    e.state = State::Shown(g);
+                    taken.push(g);
                 } else {
-                    busy += 1;
-                }
-            }
-            State::Loading(since) => {
-                if !in_reach(dist(spec.pos, me), spec.distance, false) {
-                    // Gone out of reach while it loaded.
-                    unload(m, spec.model);
-                    p.entries[i].state = State::Away;
-                } else if asks >= ASK_A_LOOK || crowded(p, &look, i) {
-                    // Its turn comes at a later look.
-                    busy += 1;
-                } else if world::load_model(m, spec.model) {
-                    let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-                    if site_empty(m, &spec, &taken) {
-                        ask(m, &spec);
-                        asks += 1;
-                        p.entries[i].state = State::Asked(now);
-                        busy += 1;
-                    } else {
-                        unload(m, spec.model);
-                        p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    pending += 1;
+                    if now.saturating_duration_since(at) > MAKE_FOR {
+                        m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", e.owner, e.spec.model, e.spec.pos, MAKE_FOR.as_secs()));
+                        p.late.push((e.spec, now));
+                        unload(m, e.spec.model);
+                        e.state = State::Wait(now + RETRY_AFTER);
                     }
-                } else if now.duration_since(since) > LOAD_FOR {
-                    m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
-                    unload(m, spec.model);
-                    p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                } else {
-                    busy += 1;
                 }
             }
-            State::Wait(until) if now >= until => p.entries[i].state = State::Away,
+            State::Loading(_) if !in_reach(dist(e.spec.pos, me), e.spec.distance, false) => {
+                unload(m, e.spec.model);
+                e.state = State::Away;
+            }
+            State::Wait(until) if now >= until => e.state = State::Away,
             _ => {}
         }
     }
-    // Wanted and not in the game: the nearest, within the room left.
-    let shown_now = look.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_))).count();
+    p.shown = look.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_))).count();
+    let occupied = p.shown + p.deletions.len();
     let wanted: Vec<(usize, f32)> = look.iter().map(|&i| (i, &p.entries[i]))
-        .filter(|(_, e)| e.state == State::Away)
+        .filter(|(_, e)| matches!(e.state, State::Away | State::Loading(_)) && !leaves(&leaving, &e.owner, e.generation))
         .map(|(i, e)| (i, dist(e.spec.pos, me)))
         .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
+        .filter(|&(i, _)| {
+            #[cfg(windows)]
+            {
+                let e = &p.entries[i];
+                !crate::own_models::placement_key_pending(&e.owner, e.spec.model)
+            }
+            #[cfg(not(windows))]
+            { let _ = i; true }
+        })
         .collect();
-    let room = SHOWN_MAX.saturating_sub(shown_now + busy);
-    for i in pick(wanted, room, ASK_A_LOOK.saturating_sub(asks)) {
-        let spec = p.entries[i].spec;
-        // Only this entry is refused; one the game didn't answer for is tried again later.
-        match (world::model_validity(m, spec.model), object_model(m, spec.model)) {
-            (Some(true), Some(true)) => {}
-            (Some(false), _) => {
-                m.log(&format!("map objects: [{}] the game has no model {:016x}", p.entries[i].owner, spec.model));
-                p.entries[i].state = State::Refused;
-                continue;
-            }
-            (_, Some(false)) => {
-                m.log(&format!("map objects: [{}] {:016x} is a person's or a car's model, not an object's", p.entries[i].owner, spec.model));
-                p.entries[i].state = State::Refused;
-                continue;
-            }
-            _ => {
-                p.entries[i].state = State::Wait(now + RETRY_AFTER);
-                continue;
-            }
+    let room = if wanted.is_empty() { 0 } else { row_room(tracker_count(), occupied, pending) };
+    let mut candidates = wanted.len();
+    let mut work = ASK_A_LOOK.min(room);
+    for i in pick(wanted, if room > 0 { CANDIDATES_A_LOOK } else { 0 }, CANDIDATES_A_LOOK) {
+        if work == 0 {
+            break;
         }
-        // Never beside an open request of the same model, never where something of it stands.
+        let spec = p.entries[i].spec;
         if crowded(p, &look, i) {
             continue;
         }
-        let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-        if !site_empty(m, &spec, &taken) {
-            p.entries[i].state = State::Wait(now + RETRY_AFTER);
+        work -= 1;
+        if p.entries[i].state == State::Away {
+            match (world::model_validity(m, spec.model), object_model(m, spec.model)) {
+                (Some(true), Some(true)) => {}
+                (Some(false), _) => {
+                    m.log(&format!("map objects: [{}] the game has no model {:016x}", p.entries[i].owner, spec.model));
+                    p.entries[i].state = State::Refused;
+                    candidates -= 1;
+                    continue;
+                }
+                (_, Some(false)) => {
+                    m.log(&format!("map objects: [{}] {:016x} is a person's or a car's model, not an object's", p.entries[i].owner, spec.model));
+                    p.entries[i].state = State::Refused;
+                    candidates -= 1;
+                    continue;
+                }
+                _ => {
+                    p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    candidates -= 1;
+                    continue;
+                }
+            }
+            p.entries[i].state = State::Loading(now);
+        }
+        let State::Loading(since) = p.entries[i].state else { unreachable!() };
+        if !world::load_model(m, spec.model) {
+            if now.saturating_duration_since(since) > LOAD_FOR {
+                m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
+                unload(m, spec.model);
+                p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                candidates -= 1;
+            }
             continue;
         }
-        p.entries[i].state = State::Loading(now);
-        if world::load_model(m, spec.model) {
-            ask(m, &spec);
-            p.entries[i].state = State::Asked(now);
+        if !site_empty(m, &spec, &taken, &p.deletions) {
+            unload(m, spec.model);
+            p.entries[i].state = State::Wait(now + RETRY_AFTER);
+            candidates -= 1;
+            continue;
         }
+        // Another script could have consumed the earlier headroom. Recheck at
+        // dispatch, charging even a create whose native return was unreadable.
+        match ask(m, &spec, || row_room(tracker_count(), occupied, pending) != 0) {
+            CreateResult::Deferred => break,
+            CreateResult::Dispatched => {
+                pending += 1;
+                p.entries[i].state = State::Asked(now);
+            }
+            outcome => {
+                if matches!(outcome, CreateResult::Uncertain) {
+                    pending += 1;
+                    p.late.push((spec, now));
+                }
+                unload(m, spec.model);
+                p.entries[i].state = State::Wait(now + RETRY_AFTER);
+            }
+        }
+        candidates -= 1;
     }
+    p.waiting_rows = if candidates == 0 { 0 } else {
+        candidates.saturating_sub(row_room(tracker_count(), occupied, pending))
+    };
     // In play from now on: only entries this look went through can have come into play.
     p.live = look.into_iter().filter(|&i| in_play(p.entries[i].state)).collect();
 }
@@ -715,8 +922,8 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
 /// What `mod sixm maps` shows: entries and objects in the game, by resource.
 pub fn status() -> String {
     with(|p| {
-        // entries, shown, loading, asked, waiting, refused
-        let mut by: std::collections::BTreeMap<&str, [usize; 7]> = Default::default();
+        // entries, shown, loading, asked, waiting, refused, hides, leaving
+        let mut by: std::collections::BTreeMap<&str, [usize; 8]> = Default::default();
         for h in &p.hides {
             by.entry(h.owner.as_str()).or_default()[6] += usize::from(h.made.is_some());
         }
@@ -725,6 +932,7 @@ pub fn status() -> String {
             c[0] += 1;
             c[match e.state {
                 State::Shown(_) => 1,
+                State::Leaving(_) => 7,
                 State::Loading(_) => 2,
                 State::Asked(_) => 3,
                 State::Wait(_) => 4,
@@ -737,7 +945,7 @@ pub fn status() -> String {
         }
         by.iter()
             .map(|(o, c)| {
-                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[6])
+                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused, {} leaving; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[7], c[6])
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -785,6 +993,102 @@ mod tests {
     }
 
     #[test]
+    fn tracker_reserve_and_in_flight_creates_gate_nearest_first() {
+        let sample = |used, size, free_empty| Some(TrackerCount { used, size, free_empty });
+        let wanted = vec![(0, 40.0), (3, 10.0), (2, 10.0)];
+        let room = row_room(sample(297, 400, false), 90, 1);
+        assert_eq!(pick(wanted.clone(), room, 4), vec![2, 3]);
+        assert!(pick(wanted, row_room(sample(299, 400, false), 90, 1), 4).is_empty());
+        assert_eq!(row_room(sample(301, 400, false), 90, 0), 0);
+        assert_eq!(row_room(sample(191, 256, false), 0, 0), 1);
+        assert_eq!(row_room(sample(63, 128, false), 0, 0), 1);
+        assert_eq!(row_room(sample(0, 63, false), 0, 0), 0);
+        assert_eq!(row_room(sample(0, 400, true), 0, 0), 0);
+    }
+
+    #[test]
+    fn missing_tracker_counts_live_leaving_and_in_flight_against_fixed_budget() {
+        assert_eq!(row_room(None, 0, 0), FALLBACK_MAX);
+        assert_eq!(row_room(None, 126, 1), 1);
+        assert_eq!(row_room(None, 126, 2), 0);
+        assert_eq!(row_room(None, 125, 2), 1);
+    }
+
+    #[test]
+    fn leaving_stays_owned_until_existence_is_confirmed_false() {
+        let t = Instant::now();
+        let g = Guid { low: 7, high: 1 };
+        let spec = Spec {model:1, pos:[0.0;3], rotation:[0.0;3], solid:true, frozen:true, distance:10.0};
+        let mut e = Entry { owner: "map".into(), generation: 1, spec, state: State::Leaving(g) };
+        let mut q = VecDeque::new();
+        begin_delete(&mut q, g, t);
+        let mut calls = 0;
+        let gone = drain_deletes(&mut q, t, |_| Some(true), |_| calls += 1);
+        remove_confirmed(&mut e, &gone);
+        assert_eq!(calls, 1);
+        assert_eq!(e.state, State::Leaving(g));
+        let gone = drain_deletes(&mut q, t + DELETE_RETRY, |_| None, |_| panic!("unknown handle"));
+        remove_confirmed(&mut e, &gone);
+        assert_eq!(e.state, State::Leaving(g));
+        let gone = drain_deletes(&mut q, t + DELETE_RETRY, |_| Some(true), |_| calls += 1);
+        remove_confirmed(&mut e, &gone);
+        assert_eq!(calls, 2);
+        assert_eq!(e.state, State::Leaving(g));
+        let gone = drain_deletes(&mut q, t + DELETE_RETRY, |_| Some(false), |_| panic!("already gone"));
+        remove_confirmed(&mut e, &gone);
+        assert_eq!(e.state, State::Away);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn final_unload_dispatches_each_handle_without_a_following_tick() {
+        use world::ObjectDeleteRequest::*;
+        let now = Instant::now();
+        let g = |low| Guid { low, high: 1 };
+        let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
+        let entry = |state| Entry { owner: "map".into(), generation: 1, spec, state };
+        let mut entries: Vec<_> = (1..=21).map(|i| entry(State::Shown(g(i)))).collect();
+        entries.extend([entry(State::Leaving(g(22))), entry(State::Asked(now))]);
+        let mut pending = VecDeque::new();
+        for guid in [g(22), g(23), g(1), Guid::NONE] { begin_delete(&mut pending, guid, now); }
+        let mut requested = Vec::new();
+        let out = dispatch_final_deletes(&entries, pending, |g| {
+            requested.push(g.low);
+            match g.low {
+                22 => AwaitingPrior,
+                23 => NoReply,
+                _ => Sent,
+            }
+        });
+        assert!(requested.len() > DELETE_ASKS_A_LOOK);
+        assert_eq!(requested, (1..=23).collect::<Vec<_>>());
+        assert_eq!(out, FinalDeletes { unconfirmed: 23, sent: 21, awaiting_prior: 1, no_reply: 1 });
+    }
+
+    #[test]
+    fn cleanup_bounds_checks_and_calls_without_discarding_retries() {
+        let t = Instant::now();
+        let mut q = VecDeque::new();
+        for low in 1..=64 {
+            begin_delete(&mut q, Guid { low, high: 1 }, t);
+        }
+        let mut checked = Vec::new();
+        let mut calls = Vec::new();
+        drain_deletes(&mut q, t, |g| { checked.push(g.low); Some(true) }, |g| calls.push(g.low));
+        assert_eq!(checked.len(), DELETE_CHECKS_A_LOOK);
+        assert_eq!(calls.len(), DELETE_ASKS_A_LOOK);
+        checked.clear();
+        calls.clear();
+        drain_deletes(&mut q, t, |g| { checked.push(g.low); Some(true) }, |g| calls.push(g.low));
+        assert_eq!(checked[0], 33);
+        assert_eq!(calls[0], 33);
+        calls.clear();
+        drain_deletes(&mut q, t + Duration::from_secs(1), |_| Some(true), |g| calls.push(g.low));
+        assert!(!calls.contains(&1));
+        assert_eq!(q.len(), 64);
+    }
+
+    #[test]
     fn a_shown_object_stays_a_little_beyond_its_distance() {
         assert!(in_reach(100.0, 100.0, false));
         assert!(!in_reach(101.0, 100.0, false));
@@ -824,10 +1128,10 @@ mod tests {
         let now = Instant::now();
         let spec = |x: f32, model: u64| Spec { model, pos: [x, 0.0, 0.0], rotation: [0.0; 3], solid: true, frozen: true, distance: 100.0 };
         let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), generation: 1, spec: spec(x, model), state };
-        // Two loading side by side: the first goes, the second waits for it.
+        // Two loading side by side: whichever is nearest can dispatch first.
         let e = vec![entry(0.0, 7, State::Loading(now)), entry(1.0, 7, State::Loading(now))];
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));
-        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 1));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 1));
         // An asked one holds back every neighbour; another model or a far one doesn't.
         let e = vec![entry(0.0, 7, State::Away), entry(1.0, 7, State::Asked(now)), entry(1.0, 8, State::Away), entry(9.0, 7, State::Away)];
         assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &[], 0));

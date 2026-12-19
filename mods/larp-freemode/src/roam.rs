@@ -17,6 +17,9 @@ const STORY: u32 = 0x5B5E_EFFE;
 /// joaat("worldshops"). The game supplies the shop and event arguments.
 /// Never launch it ourselves or extend this exception to missions it starts.
 pub(super) const WORLD_SHOPS: u32 = 0x9866_AF61;
+/// joaat("photomode"): the pause menu's Photo Mode. The menu starts it when
+/// you press Photo Mode; refused, the button does nothing. It is no mission.
+const PHOTO_MODE: u32 = 0xE1B6_886F;
 
 const SCRIPT_THREAD_ITERATOR_RESET: u64 = 0x2327_97B2_C6C7_D147;
 const SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID: u64 = 0x817C_8283_C31C_04E9;
@@ -97,9 +100,10 @@ fn exit_after() -> Option<Duration> {
     std::env::var("LARP_FREEMODE_EXIT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs)
 }
 
-/// Keep the game's shop handler through both startup and hot-reload sweeps.
+/// Keep the game's shop handler and Photo Mode through both startup and
+/// hot-reload sweeps.
 fn allowed(hash: u32) -> bool {
-    hash == WORLD_SHOPS || std::env::var("LARP_FREEMODE_ALLOW")
+    hash == WORLD_SHOPS || hash == PHOTO_MODE || std::env::var("LARP_FREEMODE_ALLOW")
         .unwrap_or_default()
         .split(',')
         .filter_map(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
@@ -256,4 +260,31 @@ fn end_scripts(m: &Mod, names: Option<&[u32]>) -> Vec<u32> {
         }
     }
     ended
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The game's own hash of a script's name.
+    fn joaat(name: &str) -> u32 {
+        let mut h: u32 = 0;
+        for c in name.to_ascii_lowercase().bytes() {
+            h = h.wrapping_add(c as u32);
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    }
+
+    #[test]
+    fn photo_mode_and_the_shops_may_start_in_free_roam() {
+        assert_eq!(joaat("photomode"), PHOTO_MODE);
+        assert_eq!(joaat("worldshops"), WORLD_SHOPS);
+        assert!(allowed(PHOTO_MODE));
+        assert!(allowed(WORLD_SHOPS));
+        assert!(!allowed(STORY ^ 1), "any other script stays refused");
+    }
 }

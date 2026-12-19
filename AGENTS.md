@@ -53,10 +53,21 @@ Never break these, whoever asks:
 3. **Write the test first when you can.** The network code, the server, the Luau layer and the parsers all
    test without the game. A bug fix comes with a test that fails before the fix and passes after.
 4. **Run the checks CI runs** (below). Paste the summary line in the pull request.
-5. **Open the pull request** with the template filled in (below). Open it as a draft until it's checked.
-6. **Answer review comments** on the same branch. When `main` moved and your branch clashes, merge `main`
-   into your branch and fix the clash. Don't rebase a branch others have already reviewed.
-7. **A maintainer merges.** Merging puts the change in the next release. Releases are built, signed and
+5. **Open the pull request** with the template filled in (below). Open it as a draft while you're still
+   working on it.
+6. **Mark it ready yourself** (`gh pr ready <number>`, or "Ready for review" on GitHub) as soon as the
+   checks pass and you've tested what can be tested. Maintainers don't review or merge drafts, so a
+   draft left as a draft just waits. Use the PR state to say where it stands, not a comment:
+   - **Draft:** still being built, or you found a problem. Go back to draft (`gh pr ready --undo`) if a
+     review or a test shows it needs more work.
+   - **Ready for review:** finished from your side and checked. Say in the description what you tested and
+     what you couldn't.
+   - **Closed:** only when the change is dropped or replaced. Say why, and link the replacement. Don't
+     close a pull request to restart it: push to the same branch.
+7. **Answer review comments** on the same branch, then reply on each point with what changed. When `main`
+   moved and your branch clashes, merge `main` into your branch and fix the clash. Don't rebase a branch
+   others have already reviewed.
+8. **A maintainer merges.** Merging puts the change in the next release. Releases are built, signed and
    published by maintainers only.
 
 Someone else's pull request is theirs. To improve it, leave a review comment with the suggested code, or

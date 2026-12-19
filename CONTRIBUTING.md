@@ -30,7 +30,16 @@ tested in CI: say in your pull request what you checked in the game and what you
 3. Add a test where the change can be tested without the game (the network code, the server, the Luau
    scripting layer and the parsers can).
 4. Run the tests above and `cargo fmt`. A pull request must pass the test workflow.
-5. Open the pull request and fill in the template. A maintainer merges, and it goes out in the next release.
+5. Open the pull request and fill in the template, including **What to test**. A maintainer merges, and it
+   goes out in the next release.
+
+### Test builds
+
+A maintainer can put the `test-build` label on a pull request. Testers then get a download of it (a
+pre-release, a comment here and a post in Fluxer's test-builds channel), with your **What to test**
+section. The game shows that it is a test build and never updates itself. New commits on a branch in this
+repository are published while the label stays on; from a fork, a maintainer labels again for each one.
+See [test builds](docs/dev/test-builds.md) and the [tester guide](docs/players/test-builds.md).
 
 ### Size of a pull request
 

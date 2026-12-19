@@ -42,7 +42,7 @@ fn location(model: &str, pos: [f64; 3]) -> Result<(), &'static str> {
         .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|s| u64::from_str_radix(s, 16).ok());
     if hash.is_none_or(|h| h == 0) {
-        return Err("model must be a nonzero 0x + 16 hex digit string");
+        return Err("model must be a nonzero 0x + 16 hex digit string, or a model name of this resource");
     }
     if !pos.iter().all(|v| v.abs() <= 100_000.0) {
         return Err("pos components must be within +/-100000 m");
@@ -85,7 +85,30 @@ fn validate(text: &str, remaining: usize) -> Result<usize, String> {
     Ok(count)
 }
 
-pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>, String> {
+/// `text` with every entry's model that is one of `names` given its key; unchanged when none is.
+/// A model that is neither a key nor one of the names is left for [`validate`] to refuse.
+fn resolve(text: &str, names: &BTreeMap<String, u64>) -> Result<String, String> {
+    if names.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let mut v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut changed = false;
+    for list in ["objects", "hide"] {
+        let Some(rows) = v.get_mut(list).and_then(|r| r.as_array_mut()) else { continue };
+        for row in rows {
+            let Some(model) = row.get_mut("model") else { continue };
+            if let Some(key) = model.as_str().and_then(|n| names.get(n)) {
+                *model = serde_json::Value::String(format!("0x{key:016x}"));
+                changed = true;
+            }
+        }
+    }
+    Ok(if changed { v.to_string() } else { text.to_owned() })
+}
+
+/// The resource's map files, as every player's game gets them. `names`: the resource's model
+/// names ([`super::models::load`]), which map entries may use for a model.
+pub(super) fn load(dir: &Path, m: &Manifest, names: &BTreeMap<String, u64>) -> Result<BTreeMap<String, String>, String> {
     if m.maps.len() > MAX_MAPS {
         return Err(format!("at most {MAX_MAPS} maps per resource"));
     }
@@ -93,12 +116,12 @@ pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>,
     if !m.maps.is_empty() && m.client_scripts.is_empty() && m.ui_page.is_none() && !m.files.is_empty() {
         return Err("a maps-only client bundle cannot also declare files".into());
     }
-    let mut names = HashSet::new();
+    let mut paths = HashSet::new();
     for p in &m.maps {
         if !p.starts_with("maps/") || !p.ends_with(".map.json") || !sixm_script::nui::valid_path(p) {
             return Err(format!("expected maps/<name>.map.json, got {p:?}"));
         }
-        if !names.insert(p.to_ascii_lowercase()) || m.files.iter()
+        if !paths.insert(p.to_ascii_lowercase()) || m.files.iter()
             .chain(&m.server_scripts).chain(&m.client_scripts).chain(&m.ui_page)
             .any(|s| s.replace('\\', "/").eq_ignore_ascii_case(p)) {
             return Err(format!("{p}: duplicate map or already declared elsewhere"));
@@ -112,8 +135,12 @@ pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>,
             .map_err(|e| format!("{p}: {e}"))?;
         remaining -= bytes.len();
         let text = String::from_utf8(bytes).map_err(|e| format!("{p}: {e}"))?;
+        let text = resolve(&text, names).map_err(|e| format!("{p}: {e}"))?;
         entries -= validate(&text, entries).map_err(|e| format!("{p}: {e}"))?;
         files.insert(p.clone(), text);
+    }
+    if files.values().map(String::len).sum::<usize>() > MAX_BYTES {
+        return Err(format!("maps exceed {} KiB per resource once model names are keys", MAX_BYTES / 1024));
     }
     Ok(files)
 }
@@ -166,18 +193,18 @@ mod tests {
         let path = "maps/demo.map.json";
         let mut m = Manifest { maps: vec![path.into(), "maps/Demo.map.json".into()], ..Default::default() };
         let dir = Path::new("missing");
-        assert!(load(dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load(dir, &m, &BTreeMap::new()).unwrap_err().contains("duplicate"));
         m.maps.pop();
         m.files.push(path.into());
-        assert!(load(dir, &m).unwrap_err().contains("maps-only"));
+        assert!(load(dir, &m, &BTreeMap::new()).unwrap_err().contains("maps-only"));
         m.client_scripts.push("client.luau".into());
-        assert!(load(dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load(dir, &m, &BTreeMap::new()).unwrap_err().contains("duplicate"));
         for p in ["../a.map.json", "maps/../a.map.json", "maps/a.json", "maps/CON.map.json"] {
             m.maps = vec![p.into()];
-            assert!(load(dir, &m).unwrap_err().contains("expected maps/"));
+            assert!(load(dir, &m, &BTreeMap::new()).unwrap_err().contains("expected maps/"));
         }
         m.maps = vec![path.into(); MAX_MAPS + 1];
-        assert!(load(dir, &m).unwrap_err().contains("at most"));
+        assert!(load(dir, &m, &BTreeMap::new()).unwrap_err().contains("at most"));
     }
 
     #[test]
@@ -200,5 +227,18 @@ mod tests {
         std::fs::remove_file(dir.join(p)).unwrap();
         std::fs::remove_dir(dir.join("maps")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn model_names_become_keys() {
+        let names = BTreeMap::from([("my_bench".to_owned(), 0xb2u64)]);
+        let text = DATA.replace("\"0xffffffffffffffff\"", "\"my_bench\"");
+        let out = resolve(&text, &names).unwrap();
+        assert!(out.contains("0x00000000000000b2") && !out.contains("my_bench"));
+        assert!(validate(&out, MAX_ENTRIES).is_ok());
+        // An unknown name stays and is refused; without names the text is untouched.
+        let unknown = DATA.replace("\"0xffffffffffffffff\"", "\"other\"");
+        assert!(validate(&resolve(&unknown, &names).unwrap(), MAX_ENTRIES).unwrap_err().contains("model name"));
+        assert_eq!(resolve(DATA, &BTreeMap::new()).unwrap(), DATA);
     }
 }

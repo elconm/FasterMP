@@ -28,6 +28,7 @@
 .voiceLead+.voiceSetting{border-top:0}
 .voiceSetting label{font-weight:650;font-size:.98rem}
 .voiceSetting small{display:block;margin-top:2px;color:var(--mute);font-size:.84rem}
+.voiceSetting .experimental{color:var(--lime);font-weight:600;white-space:nowrap}
 .voiceSetting:focus-within{background:#ffffff04}
 .voiceSetting select,.bindRow select,.voiceSetting>button,.bindKey .bindPick{width:100%;min-width:0;height:40px;padding:0 12px;border:1px solid var(--line);border-radius:var(--r);background:var(--base);color:var(--ink);font-size:.9rem}
 .voiceSetting select,.bindRow select{appearance:none;padding-right:34px;background:var(--base) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23abb0ba' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 12px center/14px}

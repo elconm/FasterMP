@@ -59,6 +59,14 @@ const result = await response.json();
 Treat callback data as untrusted input. Reply once with `cb(...)`; a browser
 callback isn't authority to change a server state. Validate on the server too.
 
+**An empty Lua table reaches the page as `{}`, not `[]`** — Luau has one empty
+table, so a list with no entries is sent as an object, and `data.rows.findIndex`
+then throws `is not a function`. Guard arrays that came from Lua:
+`const rows = Array.isArray(data.rows) ? data.rows : [];` (as the bundled
+`chat/ui/chat.js` and `peds/ui/menu.js` do). A page error like that leaves the
+screen as it was — put a `try`/`catch` around each message handler if the page
+shows a "loading" state, so a bad payload is visible rather than stuck.
+
 `SetNuiFocus(keyboard, cursor)` gives an interactive page the active focus.
 Call `SetNuiFocus(false, false)` to release it. A page can still render a HUD
 without requesting focus; use a transparent page background and hide your modal

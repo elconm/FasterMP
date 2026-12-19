@@ -1,10 +1,12 @@
 # FasterMP
 
-FasterMP (previously SixM) is a multiplayer mod for PC runners: Larp, VODKA and most others. Join a server, see each other, drive, fight and talk together. Each server's game is made of **resources**: Luau scripts the server sends its players. So anyone can host a server and make their own game mode.
+FasterMP (previously SixM) is a multiplayer mod for PC runners. Join a server, see each other, drive, fight and talk together. Each server's game is made of **resources**: Luau scripts the server sends its players. So anyone can host a server and make their own game mode.
+
+**⭐ Like FasterMP? Star it on GitHub** with the ⭐ Star button at the top of this page. Stars are how mod lists rank projects, so each one helps new players find us.
 
 **Community:** join us on Fluxer at **https://fluxer.gg/5G405E0X** for help, bug reports, servers to play on and news of new builds.
 
-FasterMP isn't tied to one runner. It loads into any runner with a mod loader: Larp and its forks (LarpCity, larp-amd, Frontier, Nerr, Neo, MiniXS...), VODKA, Jaxe, Darner, ReVIctory, OceanDrive and more. Runners without a mod loader (CNF Larp, Gimzzy) can't run it. No runner is part of this repository. FasterMP is independent and not affiliated with Rockstar Games, Take-Two Interactive or FiveM.
+FasterMP isn't tied to one runner. It loads into any runner with a mod loader; runners without a mod loader can't run it. No runner is part of this repository. FasterMP is independent and not affiliated with Rockstar Games, Take-Two Interactive or FiveM.
 
 ## Download and play
 
@@ -14,7 +16,7 @@ FasterMP isn't tied to one runner. It loads into any runner with a mod loader: L
 2. The launcher finds your runner, puts FasterMP where that runner loads mods from, and starts the game.
 3. Press **F8** in the game and choose a server.
 
-**By hand instead:** download [sixm-mod-p11.zip](https://github.com/traidy2222/FasterMP/releases/latest/download/sixm-mod-p11.zip) and copy **both** `sixm.dll` and `sixm_host.dll` into your runner's mods folder (for Larp-based runners usually `bin/mods`). Keep only one copy of each. Which folder each runner uses is in the [launcher guide](apps/sixm-launcher/README.txt).
+**By hand instead:** download [sixm-mod-p11.zip](https://github.com/traidy2222/FasterMP/releases/latest/download/sixm-mod-p11.zip) and copy **both** `sixm.dll` and `sixm_host.dll` into your runner's mods folder. Keep only one copy of each. Which folder each runner uses is in the [launcher guide](apps/sixm-launcher/README.txt).
 
 `p11` is the network protocol: a game and a server must have the same one. After that FasterMP updates itself. New here? Read [getting started](docs/players/getting-started.md). Something doesn't work? See [troubleshooting](docs/players/troubleshooting.md).
 

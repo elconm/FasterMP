@@ -1,8 +1,8 @@
 #!/bin/bash
 # Embedded in egg-sixm-server.json and egg-sixm-server.yml. Those copies are what a panel runs.
-# Linux sixm-server, built from this repository. GitHub Releases ship the
-# Windows program only (HOSTING.md, section 10). The Docker image uses the
-# same Rust (rust:1.98.1-bookworm) and `cargo build --locked --release -p sixm-server`.
+# Linux sixm-server, built from this repository. Releases from build 195 also
+# ship a Linux build (HOSTING.md, section 10); this compiles it from source with
+# the same Rust (rust:1.98.1-bookworm) and `cargo build --locked --release -p sixm-server`.
 # Reinstall runs this again and replaces the binary. server.toml, admins.txt,
 # resources/, and the key and certificate already in this directory are kept.
 set -euo pipefail

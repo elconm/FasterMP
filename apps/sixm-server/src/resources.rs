@@ -71,7 +71,7 @@ use std::sync::{Arc, RwLock};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoiceHow, VoicePolicy};
+use larp_net::server::{Handle, Joining, Scripts, Target, VOICE_RESOURCE, VoiceHow, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
 use mlua::{Lua, LuaSerdeExt, Value, Variadic};
 use serde::Deserialize;
@@ -80,14 +80,17 @@ use sixm_script::{Json, Limits, Vm, to_json};
 mod fivem;
 mod maps;
 mod models;
+mod names;
 
 mod registry;
 mod places;
+mod seats;
 mod areas;
 mod projection;
 mod doors;
 mod player_data;
 mod event_limits;
+mod connecting;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +117,8 @@ struct Manifest {
     ui_page: Option<String>,
     #[serde(default = "yes")]
     autostart: bool,
+    #[serde(default)]
+    dependencies: Vec<String>,
     #[serde(default)]
     voice: Option<VoiceManifest>,
 }
@@ -305,7 +310,10 @@ fn log_event_name(name: &str) -> String {
 
 /// What reaches the scripts' thread.
 enum In {
-    Joined(PlayerInfo),
+    /// A player is in; the join attempt the resources were asked about, if any.
+    Joined(PlayerInfo, Option<u32>),
+    /// A join attempt the resources were asked about ended without the player.
+    ConnectEnded(u32),
     Left(PlayerInfo, &'static str),
     Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
     Respawned(PlayerInfo),
@@ -365,6 +373,8 @@ enum In {
         verdict: tokio::sync::oneshot::Sender<bool>,
         _queued: PlayerQueuePermit,
     },
+    /// A player is joining: the resources say whether they come in.
+    Connecting { who: Joining, verdict: connecting::Verdict, _queued: connecting::Queued },
 }
 
 struct CoalescedWanted {
@@ -382,12 +392,39 @@ struct ToThread {
     /// hits the player queue budget, keeping memory O(1) per player while
     /// reconciling final committed wanted state in FIFO channel order.
     pending_wanted: Mutex<BTreeMap<u32, Arc<Mutex<Option<CoalescedWanted>>>>>,
+    /// Joining players queued for the scripts' thread, until it takes them.
+    connecting: connecting::Queue,
+    /// The join attempts sent to the scripts' thread, until they end: only
+    /// their end is told there.
+    admitted: Mutex<std::collections::BTreeSet<u32>>,
 }
 
 impl Scripts for ToThread {
-    fn joined(&self, player: &PlayerInfo) {
+    fn connecting(&self, who: Joining, verdict: connecting::Verdict) {
+        // Held until the thread takes it, whether or not the game still
+        // waits: a thread that falls behind can't pile up joins.
+        let Some(queued) = self.connecting.enter() else {
+            let _ = verdict.send(Err(connecting::BUSY.into()));
+            return;
+        };
+        self.admitted.lock().unwrap_or_else(|e| e.into_inner()).insert(who.attempt);
+        // A closed thread drops the verdict, which lets the player in:
+        // nothing runs to object.
+        let _ = self.tx.send(In::Connecting { who, verdict, _queued: queued });
+    }
+    fn joined_after(&self, player: &PlayerInfo, attempt: Option<u32>) {
         if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
-        let _ = self.tx.send(In::Joined(player.clone()));
+        let attempt = attempt.filter(|n| self.admitted.lock().unwrap_or_else(|e| e.into_inner()).remove(n));
+        let _ = self.tx.send(In::Joined(player.clone(), attempt));
+    }
+    fn connect_ended(&self, attempt: u32) {
+        // One the thread never had (turned away at its queue): nothing to tell.
+        if self.admitted.lock().unwrap_or_else(|e| e.into_inner()).remove(&attempt) {
+            let _ = self.tx.send(In::ConnectEnded(attempt));
+        }
+    }
+    fn joined(&self, player: &PlayerInfo) {
+        self.joined_after(player, None);
     }
     fn left(&self, player: &PlayerInfo, reason: &'static str) {
         self.player_queue.charges().guests.remove(&player.id);
@@ -568,6 +605,8 @@ impl Resources {
             tx: tx.clone(),
             player_queue,
             pending_wanted: Mutex::default(),
+            connecting: Default::default(),
+            admitted: Default::default(),
         }));
         let handle = server.handle();
         std::thread::Builder::new()
@@ -631,6 +670,8 @@ struct Running {
     vm: std::rc::Rc<Vm>,
     manifest: Manifest,
     has_client: bool,
+    /// Its named models' donors (name -> key), from its bundle.
+    picks: BTreeMap<String, u64>,
     /// This running copy's number, for what it holds in [`Host::limits`].
     owner: u64,
 }
@@ -652,6 +693,7 @@ struct Host {
     world: registry::World,
     projection: projection::Projection,
     places: places::Sampler,
+    seats: seats::Seats,
     running: BTreeMap<String, Running>,
     unknown_events: BTreeMap<u32, UnknownEventLog>,
     /// The running resources, for `call` between them.
@@ -665,6 +707,8 @@ struct Host {
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
     /// The scripts' limits on players' events (`net.limit`).
     limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// Players joining, until the resources let them in or refuse them.
+    joins: std::rc::Rc<std::cell::RefCell<connecting::Joins>>,
     /// The last number given to a running copy of a resource.
     last_owner: u64,
 }
@@ -711,6 +755,92 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
     Ok(bytes)
 }
 
+/// For games before [`larp_net::world::BIG_BUNDLES`]: the bundle within the limits they had
+/// ([`larp_net::proto::LEGACY_BUNDLE`], model files 2 MiB), or `None` when it is within them
+/// already. Model files go first, then map files: scripts and pages always stay, as they always
+/// fit ([`client_bundle`] keeps them within the old limit).
+/// `named`: the resource's maps place named models; without their model files (taken out
+/// first) those would be stock props, so the maps go with them.
+fn legacy_bundle(bundle: &Bundle, manifest: &Manifest, named: bool) -> Option<Bundle> {
+    const OLD_MODEL_BYTES: usize = 2 * 1024 * 1024;
+    let models: usize = manifest.models.iter().filter_map(|p| bundle.files.get(p)).map(String::len).sum();
+    let prefix = sixm_script::model_picture::SIDECAR_PREFIX;
+    let has_pictures = bundle.files.keys().any(|p| p.starts_with(prefix));
+    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 && !has_pictures {
+        return None;
+    }
+    let mut files = bundle.files.clone();
+    files.retain(|p, _| !p.starts_with(prefix));
+    if has_pictures && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+        let fallback = Bundle::new(&bundle.name, bundle.scripts.clone(), files.clone());
+        if fallback.size() <= larp_net::proto::LEGACY_BUNDLE { return Some(fallback); }
+    }
+    let mut kept = sixm_script::content::Declared { maps: manifest.maps.clone(), models: Vec::new() };
+    for p in &manifest.models {
+        files.remove(p);
+    }
+    let size = |f: &BTreeMap<String, String>| f.iter().map(|(p, t)| p.len() + t.len()).sum::<usize>();
+    if named || size(&files) > larp_net::proto::LEGACY_BUNDLE {
+        for p in &manifest.maps {
+            files.remove(p);
+        }
+        kept.maps.clear();
+    }
+    files.remove(sixm_script::content::INDEX);
+    if let Some(index) = kept.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
+    }
+    let legacy = Bundle::new(&bundle.name, bundle.scripts.clone(), files);
+    (legacy.size() <= larp_net::proto::LEGACY_BUNDLE).then_some(legacy)
+}
+
+/// Strip keyed model files and their map rows; keep stock content and scripts.
+fn keyless_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
+    use serde_json::Value;
+    let keyed: std::collections::HashSet<_> = manifest.models.iter().filter_map(|p| {
+        let v: Value = serde_json::from_str(bundle.files.get(p)?).ok()?;
+        let key = v.get("key")?.as_str()?.to_ascii_lowercase();
+        Some((p.clone(), key))
+    }).collect();
+    if keyed.is_empty() { return None; }
+    let keys: std::collections::HashSet<_> = keyed.iter().map(|(_, key)| key.as_str()).collect();
+    let mut files = bundle.files.clone();
+    let mut kept = sixm_script::content::Declared { maps: Vec::new(), models: manifest.models.clone() };
+    for (p, _) in &keyed {
+        files.remove(p);
+        files.remove(&sixm_script::model_picture::sidecar_for(p));
+    }
+    kept.models.retain(|p| files.contains_key(p));
+    for p in &manifest.maps {
+        let Some(text) = files.get(p) else { continue };
+        // The full bundle is validated before publication. Omit any map that
+        // cannot be read here rather than sending unfiltered data.
+        let Ok(mut map) = serde_json::from_str::<Value>(text) else {
+            files.remove(p);
+            continue;
+        };
+        let mut count = 0;
+        let mut changed = false;
+        for group in ["objects", "hide"] {
+            if let Some(rows) = map.get_mut(group).and_then(Value::as_array_mut) {
+                let before = rows.len();
+                rows.retain(|row| !row.get("model").and_then(Value::as_str)
+                    .is_some_and(|key| keys.contains(key.to_ascii_lowercase().as_str())));
+                count += rows.len();
+                changed |= rows.len() != before;
+            }
+        }
+        if count == 0 { files.remove(p); continue; }
+        if changed { files.insert(p.clone(), map.to_string()); }
+        kept.maps.push(p.clone());
+    }
+    files.remove(sixm_script::content::INDEX);
+    if let Some(index) = kept.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
+    }
+    Some(Bundle::new(&bundle.name, bundle.scripts.clone(), files))
+}
+
 fn client_bundle(
     name: &str,
     dir: &Path,
@@ -718,9 +848,23 @@ fn client_bundle(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
+    client_bundle_picked(name, dir, manifest, fx, convars, &mut Vec::new()).map(|(bundle, _, _)| bundle)
+}
+
+/// [`client_bundle`], with the donors it picked for named models (name -> key): nothing is
+/// taken until a start with them succeeds ([`names::commit`]).
+fn client_bundle_picked(
+    name: &str,
+    dir: &Path,
+    manifest: &Manifest,
+    fx: Option<&fivem::Fx>,
+    convars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Result<(Bundle, BTreeMap<String, u64>, bool), String> {
     use sixm_script::nui;
-    let mut files = maps::load(dir, manifest)?;
-    files.extend(models::load(dir, manifest)?);
+    let (models, names, large_models) = models::load(name, dir, manifest, warnings)?;
+    let mut files = maps::load(dir, manifest, &names)?;
+    files.extend(models);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
         .any(|p| larp_net::streams::reserved(p)) {
         return Err("stream/ is reserved for binary data".into());
@@ -736,6 +880,7 @@ fn client_bundle(
             s.eq_ignore_ascii_case(nui::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+                || s.to_ascii_lowercase().starts_with(sixm_script::model_picture::SIDECAR_PREFIX)
         })
     {
         return Err("reserved NUI metadata filename".into());
@@ -759,7 +904,13 @@ fn client_bundle(
         nui::package(page, assets, &mut files)?;
     } else {
         for p in &manifest.files {
-            files.insert(p.clone(), read(dir, p)?);
+            if p.to_ascii_lowercase().ends_with(".png") {
+                use base64::Engine as _;
+                let bytes = bounded_file(dir, p, 300 * 1024, "PNG exceeds 300 KiB")?;
+                files.insert(p.clone(), base64::engine::general_purpose::STANDARD.encode(bytes));
+            } else {
+                files.insert(p.clone(), read(dir, p)?);
+            }
         }
     }
     if let Some(fx) = fx {
@@ -776,7 +927,17 @@ fn client_bundle(
     if let Some(index) = content.index() {
         files.insert(sixm_script::content::INDEX.into(), index);
     }
+    let content: usize = manifest.maps.iter().chain(&manifest.models).filter_map(|p| files.get(p)).map(|t| t.len()).sum();
     let bundle = Bundle::new(name, manifest.client_scripts.clone(), files);
+    // Scripts, pages and the rest stay within what every game takes: only maps and models may
+    // need games with larger bundles (older ones get the rest without them, `legacy_bundle`).
+    if bundle.size() - content > larp_net::proto::LEGACY_BUNDLE {
+        return Err(format!(
+            "its client files other than maps and models come to {} KiB, more than {} KiB",
+            (bundle.size() - content) / 1024,
+            larp_net::proto::LEGACY_BUNDLE / 1024
+        ));
+    }
     if bundle.size() > larp_net::proto::MAX_BUNDLE {
         return Err(format!(
             "its client files come to {} KiB, more than {} KiB",
@@ -784,7 +945,7 @@ fn client_bundle(
             larp_net::proto::MAX_BUNDLE / 1024
         ));
     }
-    Ok(bundle)
+    Ok((bundle, names, large_models))
 }
 
 // One reserved name, even on case-insensitive filesystems. A stale folder
@@ -951,6 +1112,64 @@ fn good_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 48 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Topological autostart order for discovered `(name, autostart, dependencies)`
+/// tuples, breaking ties alphabetically and reporting any dependency cycles.
+fn start_order(resources: &[(String, bool, Vec<String>)]) -> (Vec<String>, Vec<String>) {
+    let enabled: std::collections::BTreeSet<&str> = resources
+        .iter()
+        .filter(|(_, auto, _)| *auto)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    let mut indegree: BTreeMap<&str, usize> = enabled.iter().map(|&n| (n, 0)).collect();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, auto, deps) in resources {
+        if !*auto {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for dep in deps {
+            let d = dep.as_str();
+            if d != name && enabled.contains(d) && seen.insert(d) {
+                *indegree.get_mut(name.as_str()).unwrap() += 1;
+                dependents.entry(d).or_default().push(name.as_str());
+            }
+        }
+    }
+    let mut ready: std::collections::BTreeSet<&str> = indegree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(&n, _)| n)
+        .collect();
+    let mut order = Vec::with_capacity(enabled.len());
+    while let Some(next) = ready.pop_first() {
+        order.push(next.to_owned());
+        if let Some(children) = dependents.get(next) {
+            for &child in children {
+                let deg = indegree.get_mut(child).unwrap();
+                *deg -= 1;
+                if *deg == 0 {
+                    ready.insert(child);
+                }
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    if order.len() < enabled.len() {
+        let cycle: Vec<&str> = enabled
+            .into_iter()
+            .filter(|n| indegree.get(n).copied().unwrap_or(0) > 0)
+            .collect();
+        warnings.push(format!(
+            "resources: dependency cycle among {}; starting them in name order",
+            cycle.join(", ")
+        ));
+        for name in cycle {
+            order.push(name.to_owned());
+        }
+    }
+    (order, warnings)
+}
+
 impl Host {
     fn new(
         db: crate::database::Engine,
@@ -975,6 +1194,7 @@ impl Host {
             world: registry::World::default(),
             projection: Default::default(),
             places: Default::default(),
+            seats: Default::default(),
             running: BTreeMap::new(),
             calls: Default::default(), unknown_events: BTreeMap::new(),
             later: Default::default(),
@@ -982,6 +1202,7 @@ impl Host {
             refusal_log: Default::default(),
             player_data: Default::default(),
             limits: Default::default(),
+            joins: Default::default(),
             last_owner: 0,
         }
     }
@@ -991,7 +1212,7 @@ impl Host {
     }
 
     /// The resources in the folder, by name, with whether they start on
-    /// their own.
+    /// their own. Kept cheap for `resources` and `refresh`.
     fn found(&self) -> Vec<(String, bool)> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
@@ -1010,16 +1231,52 @@ impl Host {
         out
     }
 
+    fn found_with_deps(&self) -> Vec<(String, bool, Vec<String>)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !enabled(&name, self.online) { continue; }
+            let manifest = e.path().join("resource.toml");
+            if good_name(&name) && manifest.is_file() {
+                let (auto, deps) = std::fs::read_to_string(&manifest)
+                    .ok()
+                    .and_then(|t| toml::from_str::<Manifest>(&t).ok())
+                    .map_or((true, Vec::new()), |m| (m.autostart, m.dependencies));
+                out.push((name, auto, deps));
+            } else if good_name(&name)
+                && let Some(fx_file) = fivem::file(&e.path())
+            {
+                let deps = std::fs::read_to_string(e.path().join(fx_file))
+                    .ok()
+                    .and_then(|t| sixm_script::fivem::Manifest::read(&t).ok())
+                    .map(|m| {
+                        m.list("dependency")
+                            .iter()
+                            .filter(|d| !d.starts_with('/'))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push((name, true, deps));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>) {
-        let found = self.found();
+        let found = self.found_with_deps();
         if found.is_empty() {
             self.say(format!("resources: none in {} (a folder per resource, with a resource.toml or a FiveM fxmanifest.lua)", self.dir.display()));
         }
-        for (name, auto) in found {
-            if auto {
-                let said = self.start(&name);
-                self.say(said);
-            }
+        let (order, cycle_warnings) = start_order(&found);
+        for warning in cycle_warnings {
+            self.say(warning);
+        }
+        for name in order {
+            let said = self.start(&name);
+            self.say(said);
         }
         let mut next_database = 0usize;
         loop {
@@ -1054,8 +1311,10 @@ impl Host {
                 }
             }
             self.do_later();
+            self.joins.borrow_mut().sweep();
             self.send_player_data();
             self.sample_places();
+            self.sample_seats();
             self.projection.tick(&self.handle,&self.world);
             self.doors.borrow_mut().send(&self.handle, None);
         }
@@ -1063,15 +1322,26 @@ impl Host {
 
     fn take(&mut self, i: In) {
         match i {
-            In::Joined(p) => {
+            In::Joined(p, attempt) => {
                 self.doors.borrow_mut().send(&self.handle, Some(p.id));
                 // What is waiting goes first: the snapshot is the latest, and the
                 // joiner hears nothing older after it.
                 self.send_player_data();
                 let snapshot = self.player_data.borrow_mut().joined(p.id, &p.key);
                 self.send(snapshot);
-                let player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
+                let mut player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
+                // The join `player_connecting` was asked about, as `p.join` there.
+                let attempt = attempt.filter(|&n| self.joins.borrow_mut().ended(n));
+                if let (Some(n), Json::Object(o)) = (attempt, &mut player) {
+                    o.insert("join".into(), Json::from(n));
+                }
                 self.fire_all("player_joined", &[player]);
+            }
+            In::ConnectEnded(n) => {
+                // Only for a join the scripts were asked about.
+                if self.joins.borrow_mut().ended(n) {
+                    self.fire_all("player_connecting_failed", &[Json::from(n)]);
+                }
             }
             In::Settle(done) => {
                 // Stop callbacks can still submit their final saves. Only then
@@ -1090,6 +1360,7 @@ impl Host {
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
                 self.limits.borrow_mut().left(p.id);
+                self.seats.left(p.id);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
@@ -1258,6 +1529,7 @@ impl Host {
             In::Impact { from, impact, verdict, .. } => {
                 let _ = verdict.send(self.impact(from, &impact));
             }
+            In::Connecting { who, verdict, .. } => self.connecting(who, verdict),
         }
         self.do_later();
     }
@@ -1353,6 +1625,37 @@ impl Host {
                 why.to_owned()
             }
         })
+    }
+
+    /// Asks the resources about a joining player (`player_connecting`): the
+    /// first `return false, why` refuses them; `connecting.hold` makes them
+    /// wait for that resource's `connecting.done`.
+    fn connecting(&self, who: Joining, verdict: connecting::Verdict) {
+        // The game stopped waiting while this was queued: nobody to ask for.
+        if verdict.is_closed() {
+            return;
+        }
+        let n = who.attempt;
+        if !self.joins.borrow_mut().open(n, verdict) {
+            return;
+        }
+        let p = serde_json::json!({ "join": n, "name": who.name, "key": who.key, "fluxer": who.fluxer });
+        let mut refused = None;
+        for (rname, r) in &self.running {
+            if !r.vm.handles("player_connecting") {
+                continue;
+            }
+            let (why, errors) = r.vm.refusal("player_connecting", std::slice::from_ref(&p));
+            for e in errors {
+                (self.log)(format!("[{rname}] error: {e}"));
+            }
+            if let Some(why) = why {
+                (self.log)(format!("[{rname}] refused {:?} joining", refusal_text(&who.name, 32)));
+                refused = Some(why);
+                break;
+            }
+        }
+        self.joins.borrow_mut().asked(n, refused);
     }
 
     fn fire_all(&self, event: &str, args: &[Json]) {
@@ -1454,6 +1757,7 @@ impl Host {
     fn stop(&mut self, name: &str) -> String {
         match self.running.remove(name) {
             Some(r) => {
+                names::release(name);
                 self.handle.streams().remove(name);
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
                 // Not called from here on, not even by its own stopping.
@@ -1462,6 +1766,8 @@ impl Host {
                 r.vm.fire("resource_stopping", &[]);
                 // After its last callback, which may still set a limit.
                 self.limits.borrow_mut().stopped(r.owner);
+                // Nobody waits on a resource that is gone.
+                self.joins.borrow_mut().stopped(name);
                 r.db.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
@@ -1493,11 +1799,22 @@ impl Host {
                 }
             };
             let voice = manifest.voice_policy(name)?;
+            if !manifest.models.is_empty() {
+                let most = sixm_script::content::MAX_MODEL_RESOURCES;
+                let others = self.running.iter().filter(|(n, r)| n.as_str() != name && !r.manifest.models.is_empty()).count();
+                if others >= most {
+                    return Err(format!("at most {most} running resources may have models: stop one first"));
+                }
+            }
             let store = self.handle.streams();
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let bundle = client_bundle(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
+            let mut model_warnings = Vec::new();
+            let (bundle, picks, large_models) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public(), &mut model_warnings)?;
+            for warning in model_warnings {
+                self.say(format!("[{name}] warning: {warning}"));
+            }
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
@@ -1546,7 +1863,9 @@ impl Host {
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
-                self.handle.start_resource(bundle);
+                let legacy = legacy_bundle(&bundle, &manifest, !picks.is_empty());
+                let keyless = keyless_bundle(&bundle, &manifest);
+                self.handle.start_resource_for_packs(bundle, legacy, keyless, large_models);
             }
             Ok(Running {
                 db,
@@ -1554,6 +1873,7 @@ impl Host {
                 vm: std::rc::Rc::new(vm),
                 manifest,
                 has_client,
+                picks,
                 _cars: cars,
                 owner,
             })
@@ -1581,6 +1901,10 @@ impl Host {
                     r.manifest.client_scripts.len()
                 );
                 r.db.activate();
+                names::commit(name, &r.picks);
+                for (model, key) in names::given(name) {
+                    self.say(format!("[{name}] model {model:?} is on donor {key:#018x}"));
+                }
                 self.running.insert(name.to_owned(), r);
                 // Only now: a resource that failed to start was never callable.
                 self.calls.publish(&self.running[name].vm);
@@ -1613,6 +1937,27 @@ impl Host {
     /// The server's functions for a resource's scripts.
     fn api(&self, vm: &Vm, instance: Arc<()>, owner: u64) -> Result<(), String> {
         doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
+        {
+            // The join number: `p.join` of `player_connecting`, or that table.
+            fn join_of(v: &Value) -> mlua::Result<u32> {
+                let n = match v {
+                    Value::Table(t) => t.raw_get::<Value>("join")?,
+                    other => other.clone(),
+                };
+                match n {
+                    Value::Integer(n) => u32::try_from(n).ok(),
+                    Value::Number(n) if n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n) => Some(n as u32),
+                    _ => None,
+                }
+                .ok_or_else(|| mlua::Error::runtime("a joining player (from player_connecting) is needed"))
+            }
+            let (joins, me) = (self.joins.clone(), vm.name().to_owned());
+            vm.function("connecting", "hold", move |_, p: Value| Ok(joins.borrow_mut().hold(join_of(&p)?, &me)))?;
+            let (joins, me) = (self.joins.clone(), vm.name().to_owned());
+            vm.function("connecting", "done", move |_, (p, why): (Value, Option<String>)| {
+                Ok(joins.borrow_mut().done(join_of(&p)?, &me, why))
+            })?;
+        }
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
@@ -1693,7 +2038,9 @@ impl Host {
             let list: Vec<Json> = h.players().iter().map(|p| {
                 let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
                 with_weapon(&mut j, h.weapon(p.id));
+                with_motion(&mut j, h.motion(p.id));
                 with_ping(&mut j, h.ping(p.id));
+                with_online(&mut j, h.online(p.id));
                 j
             }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
@@ -1730,7 +2077,9 @@ impl Host {
             Some((p, pos)) => {
                 let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
                 with_weapon(&mut j, h.weapon(id));
+                with_motion(&mut j, h.motion(id));
                 with_ping(&mut j, h.ping(id));
+                with_online(&mut j, h.online(id));
                 sixm_script::to_lua(lua, &j)
             }
             None => Ok(Value::Nil),
@@ -2170,6 +2519,28 @@ fn with_ping(player: &mut Json, ping: Option<u32>) {
     }
 }
 
+/// `online`: whole seconds since the player was let in. Only `player` and
+/// `players` carry it.
+fn with_online(player: &mut Json, online: Option<std::time::Duration>) {
+    if let Some(d) = online {
+        player["online"] = Json::from(d.as_secs());
+    }
+}
+
+/// `heading` (degrees, 0 to 360) and `velocity` `{x, y, z}` (m/s): which way
+/// the player faces and how fast they move, their vehicle's in one, as their
+/// last state said. Absent before any. Only `player` and `players` carry them.
+fn with_motion(player: &mut Json, motion: Option<(f32, [f32; 3])>) {
+    if let Some((heading, [x, y, z])) = motion {
+        if heading.is_finite() {
+            player["heading"] = Json::from(f64::from(heading.rem_euclid(360.0)));
+        }
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            player["velocity"] = serde_json::json!({"x": x, "y": y, "z": z});
+        }
+    }
+}
+
 /// `weapon`: the hash of what the player's last state said they hold, as hex
 /// like the weapons resource's names. Their game's claim; absent when none is
 /// known. Only `player` and `players` carry it, as with `car`.
@@ -2537,6 +2908,8 @@ end)
             tx,
             player_queue,
             pending_wanted: Mutex::default(),
+            connecting: Default::default(),
+            admitted: Default::default(),
         };
         let p1 = PlayerInfo {
             id: 1,
@@ -2661,6 +3034,8 @@ end)
             tx: tx.clone(),
             player_queue: player_queue.clone(),
             pending_wanted: Mutex::default(),
+            connecting: Default::default(),
+            admitted: Default::default(),
         }));
         let handle = server.handle();
         let dir = root.0.join("resources");

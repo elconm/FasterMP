@@ -486,6 +486,9 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
         None => 0,
     });
     give!("GetEntityCoords", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.coords(e))));
+    // The layer's own, never a script's: where an entity is, or nil when the
+    // game didn't answer, so a failed read is never taken for the origin.
+    give!("_coords", |g, e: Value| g.entity(&e).and_then(|e| g.coords(e)).map(|v| vec![v.x, v.y, v.z]));
     give!("GetEntityHeading", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEADING, e)).map_or(0.0, |r| r.float().to_degrees().rem_euclid(360.0)));
     give!("GetEntityRotation", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.rotation(e))));
     // The camera: where it is and which way it looks, `(0, 0, 0)` and 0 before the game answers.
@@ -512,6 +515,12 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     });
     give!("GetPedMaxHealth", |g, e: Value| g.ped(&e).and_then(|e| g.of(n::GET_PED_MAX_HEALTH, e)).map_or(0, |r| r.int()));
     give!("IsEntityDead", |g, (e, _): (Value, Value)| g.entity(&e).is_some_and(|e| g.is(n::IS_ENTITY_DEAD, e)));
+    // A ped's state, as death, revive and animation scripts ask it.
+    give!("IsPedDeadOrDying", |g, (e, _): (Value, Value)| {
+        g.ped(&e).and_then(|e| g.ask(n::IS_PED_DEAD_OR_DYING, &Args::new().guid(e).bool(true))).is_some_and(|r| r.bool())
+    });
+    give!("IsPedRagdoll", |g, e: Value| g.ped(&e).is_some_and(|e| g.is(n::IS_PED_RAGDOLL, e)));
+    give!("IsPedMale", |g, e: Value| g.ped(&e).is_some_and(|e| g.is(n::IS_PED_MALE, e)));
     give!("GetEntityModel", |g, e: Value| g.entity(&e).map_or(0.0, |e| g.model_of(e)));
     give!("GetOffsetFromEntityInWorldCoords", |g, (e, x, y, z): (Value, f32, f32, f32)| {
         let ok = [x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0);
@@ -609,6 +618,17 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     give!("GetVehicleNumberPlateTextIndex", |_g, _e: Value| 0);
     give!("IsVehiclePreviouslyOwnedByPlayer", |_g, _e: Value| false);
     give!("IsPauseMenuActive", |_g, (): ()| crate::map_visibility::open());
+    // The game's time of day, as the player sees it (the server's clock once
+    // a server sets it).
+    for (name, native) in [
+        ("GetClockHours", n::GET_CLOCK_HOURS),
+        ("GetClockMinutes", n::GET_CLOCK_MINUTES),
+        ("GetClockSeconds", n::GET_CLOCK_SECONDS),
+        ("GetClockDayOfWeek", n::GET_CLOCK_DAY_OF_WEEK),
+    ] {
+        let g = g.clone();
+        t.raw_set(name, lua.create_function(move |_, ()| Ok(g.ask(native, &Args::new()).map_or(0, |r| r.int())))?)?;
+    }
     give!("_vehicles", |g, (): ()| g.all(pool::vehicles()));
     give!("_peds", |g, (): ()| g.all(pool::peds()));
     give!("_objects", |_g, (): ()| Vec::<u32>::new());
@@ -725,6 +745,47 @@ mod tests {
             low,
             high: 0x7a_0001,
         }
+    }
+
+    /// A ped's dead, ragdolled and male reads are the game's, for a ped only.
+    #[test]
+    fn ped_states_are_the_games() {
+        use crate::vehicle_lights::tests::fake_host;
+        let m = fake_host::test_mod();
+        fake_host::answer(n::DOES_ENTITY_EXIST, 1);
+        fake_host::answer(n::IS_ENTITY_A_PED, 1);
+        fake_host::answer(n::IS_PED_DEAD_OR_DYING, 1);
+        fake_host::answer(n::IS_PED_RAGDOLL, 1);
+        fake_host::answer(n::IS_PED_MALE, 0);
+        let vm = Vm::new("peds", sixm_script::Limits::CLIENT, |_| {}).unwrap();
+        let t = vm.lua().create_table().unwrap();
+        let g = Rc::new(Game { m, handles: RefCell::default(), said: RefCell::default(), blips: RefCell::default() });
+        let ped = g.number(Some(Guid { low: 41, high: 42 }));
+        add(&g, &vm, &t, Rc::new(|| None)).unwrap();
+        vm.lua().globals().set("game", t).unwrap();
+        vm.lua().globals().set("ped", ped).unwrap();
+        let said = vm.eval("return {game.IsPedDeadOrDying(ped, true), game.IsPedRagdoll(ped), game.IsPedMale(ped), game.IsPedRagdoll(0), game.IsPedDeadOrDying(nil)}").unwrap();
+        assert_eq!(said, serde_json::json!([true, true, false, false, false]));
+        let calls = fake_host::take_calls();
+        assert!(calls.iter().any(|(h, a)| *h == n::IS_PED_DEAD_OR_DYING && a.len() == 3 && a[2] == 1), "with its bool: {calls:?}");
+    }
+
+    /// FiveM's clock reads are the game's own clock.
+    #[test]
+    fn the_clock_is_the_games() {
+        use crate::vehicle_lights::tests::fake_host;
+        let m = fake_host::test_mod();
+        fake_host::answer(n::GET_CLOCK_HOURS, 21);
+        fake_host::answer(n::GET_CLOCK_MINUTES, 45);
+        fake_host::answer(n::GET_CLOCK_SECONDS, 7);
+        fake_host::answer(n::GET_CLOCK_DAY_OF_WEEK, 3);
+        let vm = Vm::new("clock", sixm_script::Limits::CLIENT, |_| {}).unwrap();
+        let t = vm.lua().create_table().unwrap();
+        let g = Rc::new(Game { m, handles: RefCell::default(), said: RefCell::default(), blips: RefCell::default() });
+        add(&g, &vm, &t, Rc::new(|| None)).unwrap();
+        vm.lua().globals().set("game", t).unwrap();
+        let said = vm.eval("return {game.GetClockHours(), game.GetClockMinutes(), game.GetClockSeconds(), game.GetClockDayOfWeek()}").unwrap();
+        assert_eq!(said, serde_json::json!([21, 45, 7, 3]));
     }
 
     #[test]

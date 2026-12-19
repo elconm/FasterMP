@@ -113,9 +113,10 @@ pub fn preset(m: &Mod) -> Option<Option<u32>> {
     crate::outfit::preset_of(game::player_ped(m)?)
 }
 
-/// Our hidden character is not one of the crowd, nor a puppet's.
+/// Our hidden character is not one of the crowd, nor a puppet's; nor are the
+/// hidden peds looks are made with.
 pub fn is_own(g: Guid) -> bool {
-    state().active.is_some_and(|s| s.own == g)
+    state().active.is_some_and(|s| s.own == g) || crate::tailor::is_helper(g)
 }
 
 /// Whether `g` is our own character, hidden here (unseen, no collision,

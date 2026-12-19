@@ -2,7 +2,7 @@
 # as egg-sixm-server.json. No YAML aliases.
 name: "FasterMP"
 author: "egg@sixm.invalid"
-description: "FasterMP dedicated server (sixm-server). Players join from the game over UDP on the primary allocation. Linux is built from the sixm repository at install; GitHub Releases ship the Windows program only."
+description: "FasterMP dedicated server (sixm-server). Players join from the game over UDP on the primary allocation. Linux is built from the sixm repository at install; releases from build 195 also ship a Linux build."
 features: []
 docker_images:
   Debian: "ghcr.io/parkervcp/yolks:debian"
@@ -28,9 +28,9 @@ scripts:
     content: |
       #!/bin/bash
       # Embedded in egg-sixm-server.json and egg-sixm-server.yml. Those copies are what a panel runs.
-      # Linux sixm-server, built from this repository. GitHub Releases ship the
-      # Windows program only (HOSTING.md, section 10). The Docker image uses the
-      # same Rust (rust:1.98.1-bookworm) and `cargo build --locked --release -p sixm-server`.
+      # Linux sixm-server, built from this repository. Releases from build 195 also
+      # ship a Linux build (HOSTING.md, section 10); this compiles it from source with
+      # the same Rust (rust:1.98.1-bookworm) and `cargo build --locked --release -p sixm-server`.
       # Reinstall runs this again and replaces the binary. server.toml, admins.txt,
       # resources/, and the key and certificate already in this directory are kept.
       set -euo pipefail

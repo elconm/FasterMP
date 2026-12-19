@@ -16,6 +16,14 @@ To star swearing out of chat (`what the f***`, slurs as stars), turn on
 **Settings > General > Filter swear words** (also under **Players**). Only
 your screen changes: others see what was typed.
 
+**Settings > General > Hide nudity** (experimental) dresses nude characters on
+your screen. Anyone without a top or bottoms (a player on one of the game's
+nude models, a player who took their clothes off, a nudist in the street) wears
+a t-shirt and shorts or pants, borrowed from someone clothed nearby. They keep
+their own skin, face and hair. Only your screen changes, and it's off at first.
+Turn it off and the borrowed clothes come off again. Nothing of their own is
+taken off.
+
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. On a server with levels (the `online` game mode), each
 name has its level next to it. If `/players` shows them but the roster doesn't, compare

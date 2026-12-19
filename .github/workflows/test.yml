@@ -34,8 +34,53 @@ jobs:
       - name: Rust toolchain (from rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+      # A pull request's build is also its test build: tagged with its number and commit (the game
+      # shows it and never updates itself), zipped for testers and kept a week. Nobody gets it until a
+      # maintainer puts the `test-build` label on (test-build.yml, docs/dev/test-builds.md).
+      - name: Tag a pull request's build as its test build
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: echo "SIXM_TEST_BUILD=${PR}-${HEAD:0:7}" >> "$GITHUB_ENV"
       - name: Build (release, as shipped)
         run: cargo build --release -p sixm-server -p sixm -p sixm-host
+      - name: Zip the test build
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          $dir = New-Item -ItemType Directory -Force test-build-files
+          'sixm.dll', 'sixm_host.dll', 'sixm-server.exe' | ForEach-Object { Copy-Item "target/release/$_" $dir }
+          Copy-Item tools/test-build/README.txt, tools/test-build/test-install.bat $dir
+          $short = $env:HEAD.Substring(0, 7)
+          @(
+            "FasterMP test build of pull request #$env:PR"
+            "https://github.com/$env:REPO/pull/$env:PR"
+            "Commit $env:HEAD, merged onto $env:BASE for this build"
+            "Tag in the game: TEST BUILD PR #$env:PR, commit $short"
+            "Built $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC"
+            ""
+            "pr=$env:PR"
+            "head=$env:HEAD"
+            "base=$env:BASE"
+          ) | Set-Content -Encoding utf8 "$dir/build.txt"
+          Compress-Archive -Path "$dir/*" -DestinationPath "FasterMP-test-pr$env:PR-$short.zip"
+      - name: Keep the test build
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-build
+          path: FasterMP-test-pr*.zip
+          if-no-files-found: error
+          retention-days: 7
+          # Already a zip.
+          compression-level: 0
 
   unit:
     runs-on: windows-latest
@@ -93,6 +138,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Docs (links, and every setting, command and script function)
         run: python3 tools/check_docs.py
+      - name: Test builds' publisher (decisions, texts, zip check)
+        run: python3 tools/test_test_build_publish.py
       - name: Rust toolchain (from rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2

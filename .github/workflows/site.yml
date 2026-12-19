@@ -1,0 +1,84 @@
+name: website deploy
+
+# Puts fastermp.app live after main changes, only once the "server list" tests passed on that commit.
+# The new version is checked on its own address first; the live site is replaced only if the checks pass,
+# so a broken build never takes fastermp.app down. `vercel rollback` (or promote the "before" address in
+# the run summary) goes back.
+on:
+  workflow_run:
+    workflows: [server list]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.repository == 'traidy2222/FasterMP' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: website
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    defaults:
+      run:
+        working-directory: apps/sixm-list
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tested commit, never a newer one.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 2
+      - name: Only when the website changed
+        id: changed
+        run: |
+          if [ "${{ github.event_name }}" = workflow_dispatch ] || ! git diff --quiet HEAD~1 HEAD -- . ; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No change under apps/sixm-list in this commit; nothing to deploy."
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.changed.outputs.go == 'true'
+        with:
+          node-version: 20
+      - name: Build
+        if: steps.changed.outputs.go == 'true'
+        run: |
+          test -n "$VERCEL_TOKEN" || { echo "VERCEL_TOKEN secret is missing"; exit 1; }
+          npx --yes vercel@latest pull --yes --environment=production --token="$VERCEL_TOKEN"
+          npx --yes vercel@latest build --prod --token="$VERCEL_TOKEN"
+      - name: Deploy beside the live site
+        if: steps.changed.outputs.go == 'true'
+        id: deploy
+        run: |
+          before=$(npx --yes vercel@latest ls --prod --token="$VERCEL_TOKEN" 2>/dev/null | grep -o 'https://[^ ]*vercel.app' | head -1 || true)
+          url=$(npx --yes vercel@latest deploy --prebuilt --prod --skip-domain --token="$VERCEL_TOKEN")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          { echo "New: $url"; echo "Live before: ${before:-unknown}"; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the new version
+        if: steps.changed.outputs.go == 'true'
+        run: |
+          url="${{ steps.deploy.outputs.url }}"
+          for path in / /api/servers; do
+            code=$(npx --yes vercel@latest curl "$url$path" --token="$VERCEL_TOKEN" -- -s -o /tmp/body -w '%{http_code}' || echo 000)
+            echo "$path -> $code"
+            [ "$code" = 200 ] || { echo "The new version failed $path; the live site is unchanged."; exit 1; }
+          done
+          python3 -c "import json;d=json.load(open('/tmp/body'));assert isinstance(d.get('servers'),list)" \
+            || { echo "/api/servers did not answer with a server list; the live site is unchanged."; exit 1; }
+      - name: Make it live
+        if: steps.changed.outputs.go == 'true'
+        run: |
+          npx --yes vercel@latest promote "${{ steps.deploy.outputs.url }}" --yes --token="$VERCEL_TOKEN"
+          echo "Live now: ${{ steps.deploy.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"

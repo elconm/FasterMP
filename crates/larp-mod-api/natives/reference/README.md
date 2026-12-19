@@ -34,7 +34,7 @@ Unnamed natives are listed under the block they lie in, which is a guess.
 | [ITEMSETS](ITEMSETS.md) | 35 | 7 | 0 | 0 |
 | [LAW](LAW.md) | 100 | 20 | 2 | 1 |
 | [LOCALIZATION](LOCALIZATION.md) | 1 | 1 | 0 | 0 |
-| [MAP](MAP.md) | 113 | 30 | 0 | 1 |
+| [MAP](MAP.md) | 113 | 31 | 1 | 1 |
 | [MISC](MISC.md) | 274 | 67 | 3 | 7 |
 | [MOBILE](MOBILE.md) | 20 | 20 | 20 | 0 |
 | [NETWORK](NETWORK.md) | 120 | 37 | 14 | 22 |

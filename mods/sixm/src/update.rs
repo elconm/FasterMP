@@ -8,7 +8,8 @@
 //! F9: `update check` checks without applying during play; `update now` explicitly
 //! requests a check and applies the verified result. `LARP_SIXM_UPDATE_EVERY` overrides
 //! the normal 45?75 second interval; errors and rate limits lengthen it.
-//! `no-update.txt` in the mod's data folder turns it off.
+//! `no-update.txt` in the mod's data folder turns it off, and a test build
+//! ([`TEST_BUILD`]) never updates itself.
 //! A server that lets in only its own build is another matter: see [`server`].
 
 use std::path::{Path, PathBuf};
@@ -26,6 +27,38 @@ pub mod server;
 
 /// This build. Raised for every release: only a higher one replaces it.
 pub const BUILD: u32 = 195;
+/// A test build of a pull request: `SIXM_TEST_BUILD` when it was built, `<number>-<short commit>`
+/// (CI's `test-build` label, `.github/workflows/test.yml`). None in a release. A test build never
+/// updates itself, neither to a release nor to a server's build, so the release can't replace
+/// it; `test-install.bat undo` puts the release back. It says so on screen and in crash reports.
+pub const TEST_BUILD: Option<&str> = test_build(option_env!("SIXM_TEST_BUILD"));
+
+/// `tag` when it is `<digits>-<hex>`, short enough for a crash line; else none.
+const fn test_build(tag: Option<&'static str>) -> Option<&'static str> {
+    let Some(t) = tag else { return None };
+    let b = t.as_bytes();
+    if b.is_empty() || b.len() > 32 {
+        return None;
+    }
+    let (mut i, mut dash) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'0'..=b'9' => {}
+            b'a'..=b'f' if dash > 0 => {}
+            b'-' if dash == 0 && i > 0 && i + 1 < b.len() => dash = i,
+            _ => return None,
+        }
+        i += 1;
+    }
+    if dash == 0 { None } else { Some(t) }
+}
+
+/// The words on screen for a test build: `TEST BUILD PR #12 · 1a2b3c4`.
+pub fn test_label() -> Option<String> {
+    let (pr, commit) = TEST_BUILD?.split_once('-')?;
+    Some(format!("TEST BUILD PR #{pr} · {commit}"))
+}
+
 /// The release key's public half.
 const KEY: &str = larp_net::update::RELEASE_KEY;
 
@@ -87,8 +120,13 @@ fn file() -> Option<PathBuf> {
 }
 const OFF_FILE: &str = "no-update.txt";
 
+/// What the updater says while it is off.
+fn off_words() -> String {
+    if TEST_BUILD.is_some() { "a test build: updates stay off".into() } else { "updates are off (no-update.txt)".into() }
+}
+
 fn off(m: &Mod) -> bool {
-    m.data_dir().join(OFF_FILE).exists()
+    TEST_BUILD.is_some() || m.data_dir().join(OFF_FILE).exists()
 }
 
 /// Whether FasterMP updates itself.
@@ -98,6 +136,9 @@ pub fn enabled(m: &Mod) -> bool {
 
 /// Turns updating itself on or off (the settings).
 pub fn set_enabled(m: &Mod, on: bool) -> Result<String, String> {
+    if TEST_BUILD.is_some() {
+        return Err("This is a test build: it never updates itself. Run test-install.bat undo to go back to the release.".into());
+    }
     keep_off(&m.data_dir(), !on).map_err(|e| format!("couldn't save that: {e}"))?;
     // Started with updates off, the checker never ran, so nothing is due:
     // it starts now, as at load, and goes on by the usual policy after.
@@ -212,7 +253,7 @@ pub fn start(m: &Mod, _provider: *const ()) {
     let _ = KEEP.set(m.data_dir().join("update"));
     server::start(m);
     if off(m) {
-        return say(m, "updates are off (no-update.txt)".into());
+        return say(m, off_words());
     }
     #[cfg(windows)]
     helper::start(m, _provider);
@@ -439,7 +480,7 @@ pub fn tick(m: &Mod, playing: bool) {
             s.validator = None;
             s.failures = 0;
             s.interval = policy::delay(interval(), roll(), 0, Duration::ZERO);
-            s.said = "updates are off (no-update.txt)".into();
+            s.said = off_words();
             return;
         }
         let (mut note, notify) = match result {
@@ -569,7 +610,7 @@ fn install_waiting(m: &Mod) {
         s.waiting=None;
         s.apply_requested=false;
         drop(s);
-        return say(m, "updates are off (no-update.txt)".into());
+        return say(m, off_words());
     }
     let waiting = {
         let mut s = state();
@@ -616,7 +657,7 @@ fn manual(m: &Mod, apply: bool) -> String {
     match policy::manual(disabled, s.check.is_some(), s.finished.map(|t| t.elapsed()), s.failures, s.server_wait) {
         policy::Manual::Disabled => {
             s.apply_requested=false;
-            "updates are off (no-update.txt)".into()
+            off_words()
         }
         policy::Manual::InFlight => {
             s.manual=true;
@@ -807,6 +848,16 @@ pub fn command(m: &Mod, arg: Option<&str>) -> String {
 #[cfg(test)]
 mod setting_tests {
     use super::{OFF_FILE, keep_off};
+
+    #[test]
+    fn a_test_build_tag_is_a_number_and_a_commit() {
+        use super::test_build;
+        assert_eq!(test_build(Some("123-1a2b3c4")), Some("123-1a2b3c4"));
+        assert_eq!(test_build(None), None);
+        for bad in ["", "123", "-1a2b", "123-", "12-3-4", "12-ABC", "12 abc", "abc-123", "1-\n", "1-1111111111111111111111111111111"] {
+            assert_eq!(test_build(Some(bad)), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn updates_turned_off_and_on_from_the_settings() {

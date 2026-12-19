@@ -339,6 +339,9 @@ unsafe fn record(info: *const EXCEPTION_POINTERS) {
     let mut line = Line { text: [0; LONGEST], len: 0 };
     let (module, off) = place(what.ExceptionAddress as u64);
     line.put(&[b"ev=crash_place code=", hex(u64::from(what.ExceptionCode as u32)).text(), b" build=", decimal(crate::update::BUILD).text()]);
+    if let Some(test) = crate::update::TEST_BUILD {
+        line.put(&[b" test=", test.as_bytes()]);
+    }
     line.put(&[b" in=", module.as_bytes(), b" off=", hex(off).text()]);
     if what.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
         let how: &[u8] = match what.ExceptionInformation[0] { 0 => b"read", 1 => b"write", _ => b"run" };

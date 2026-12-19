@@ -3847,6 +3847,7 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "mlua",
+ "png",
  "serde",
  "serde_json",
 ]
@@ -3855,6 +3856,7 @@ dependencies = [
 name = "sixm-server"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "clap",
  "futures-util",

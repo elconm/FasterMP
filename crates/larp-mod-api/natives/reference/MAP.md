@@ -91,7 +91,7 @@
 | 4CEC6D72819958AA |  | slots `i` -> `-` |  | title+0x44c2ca0 |
 | 40E8B892FB88FC97 |  | slots `v i i` -> `-` |  | title+0x44c2cf0 |
 | 0815AC2C9CD55EF4 | _SET_MINIMAP_FOW_SHOULD_UPDATE | void _SET_MINIMAP_FOW_SHOULD_UPDATE(bool p0, int p1) | db | title+0x44c36e0 |
-| 43D5F41AED047FF0 |  | slots `f f f i` -> `-` |  | title+0x44c3730 |
+| 43D5F41AED047FF0 | _SET_NEW_WAYPOINT_AT_COORD | void _SET_NEW_WAYPOINT_AT_COORD(float x, float y, float z, int flags) | untested | Static only, title+0x44C3730 -> 0x44EDDA0. Sets the player's map waypoint as a click on the pause map does: its blip, and a GPS route to it (the CGpsManager's slot 0, the player's route). x, y and z are three float slots, not a packed Vector3. What flags does is not known; 0 is what others pass. SET_WAYPOINT_OFF takes it away. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage); layout and the GPS request from moooohung/pqpnavi (gtaVI/docs/gta6-natives.md), whose driving runs set it and follow the route it makes. |
 | 08D576189DCC9F68 |  | slots `i i` -> `q` |  | title+0x44c3790 |
 | 6670D09317835129 |  | slots `v f` -> `-` |  | title+0x44c37f0 |
 | B8D738A41F77B3E7 | _SET_PAUSEMAP_COORDS_WITH_RADIUS | void _SET_PAUSEMAP_COORDS_WITH_RADIUS(Vector3 p0, float p1, bool p2) | db | title+0x44c3850 |

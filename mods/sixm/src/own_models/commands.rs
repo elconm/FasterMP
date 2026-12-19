@@ -9,13 +9,18 @@ pub enum Command<'a> {
     Watch(Seconds),
     Server(bool),
     Grow(bool),
+    Collision(bool),
+    Slot(u64),
+    Registered,
+    /// `models keys`: the models of their own keys made this session, and their shapes' state.
+    Keys,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seconds(pub(super) u16);
 
 pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
-    const USAGE: &str = "models [status | on | off | server on|off | grow on|off | find <model> | watch <1..300>]";
+    const USAGE: &str = "models [status | on | off | server on|off | grow on|off | collision on|off | find <model> | watch <1..300> | slot <0x model key> | registered | keys]";
     if line.len() > 128 || line.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
         return Err(USAGE);
     }
@@ -23,7 +28,9 @@ pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
     if words.next() != Some("models") {
         return Err(USAGE);
     }
-    match (words.next(), words.next(), words.next()) {
+    let first = words.next();
+    match (first, words.next(), words.next()) {
+        (Some("keys"), None, None) => Ok(Command::Keys),
         (None | Some("status"), None, None) => Ok(Command::Status),
         (Some("on"), None, None) => Ok(Command::Enable(true)),
         (Some("off"), None, None) => Ok(Command::Enable(false)),
@@ -31,12 +38,21 @@ pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
         (Some("server"), Some("off"), None) => Ok(Command::Server(false)),
         (Some("grow"), Some("on"), None) => Ok(Command::Grow(true)),
         (Some("grow"), Some("off"), None) => Ok(Command::Grow(false)),
+        (Some("collision"), Some("on"), None) => Ok(Command::Collision(true)),
+        (Some("collision"), Some("off"), None) => Ok(Command::Collision(false)),
         // Catalogue key only. Never derive a filesystem name from it.
         (Some("find"), Some(name), None)
             if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
         {
             Ok(Command::Find(name))
         }
+        (Some("registered"), None, None) => Ok(Command::Registered),
+        (Some("slot"), Some(k), None) => k
+            .strip_prefix("0x")
+            .filter(|h| (1..=16).contains(&h.len()))
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .map(Command::Slot)
+            .ok_or(USAGE),
         (Some("watch"), Some(n), None) if n.bytes().all(|b| b.is_ascii_digit()) => {
             let seconds = n.parse::<u16>().map_err(|_| USAGE)?;
             if !(1..=300).contains(&seconds) {
@@ -125,10 +141,13 @@ mod tests {
         assert_eq!(parse("models on"), Ok(Command::Enable(true)));
         assert_eq!(parse("models off"), Ok(Command::Enable(false)));
         assert_eq!(parse("models grow off"), Ok(Command::Grow(false)));
+        assert_eq!(parse("models collision off"), Ok(Command::Collision(false)));
+        assert_eq!(parse("models collision on"), Ok(Command::Collision(true)));
         assert_eq!(parse("models grow on"), Ok(Command::Grow(true)));
         assert_eq!(parse("models find test_1"), Ok(Command::Find("test_1")));
         assert_eq!(parse("models watch 300"), Ok(Command::Watch(Seconds(300))));
         assert_eq!(parse("models find x"), Ok(Command::Find("x")));
+        assert_eq!(parse("models keys"), Ok(Command::Keys));
         for bad in [
             "find",
             "on now",

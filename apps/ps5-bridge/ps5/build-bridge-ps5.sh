@@ -12,7 +12,10 @@ B=${LLVM_DIR:-$HOME/leonida-build/llvm/usr/lib/llvm-18}; S=${PS5_PAYLOAD_SDK:-$H
 export LD_LIBRARY_PATH=$B/lib:$(dirname "$B")/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} PATH=$HOME/.cargo/bin:$S/bin:$B/bin:$PATH LLVM_CONFIG=$B/bin/llvm-config PS5_PAYLOAD_SDK=$S
 export CC_x86_64_sie_ps5_std=$S/bin/prospero-clang CXX_x86_64_sie_ps5_std=$S/bin/prospero-clang++ AR_x86_64_sie_ps5_std=$S/bin/prospero-ar CXXSTDLIB_x86_64_sie_ps5_std=c++
 export CFLAGS_x86_64_sie_ps5_std="-fPIC -include $D/ps5/stublibs/ps5_extra.h -ffile-prefix-map=$HOME=~"
-export CXXFLAGS_x86_64_sie_ps5_std="-fPIC -idirafter $S/target/include -ffile-prefix-map=$HOME=~"
+# Luau reports script errors with longjmp, not C++ throw: the payload's dl_iterate_phdr (ps5-std-rt) reports no
+# loaded objects, so the unwinder finds no frames and ANY thrown error aborts the bridge ("phase 1 unwinding").
+# Test: tests/robust.sh.
+export CXXFLAGS_x86_64_sie_ps5_std="-fPIC -DLUA_USE_LONGJMP=1 -idirafter $S/target/include -ffile-prefix-map=$HOME=~"
 export RUSTFLAGS="-Zunstable-options --cfg mio_unsupported_force_waker_pipe --remap-path-prefix=$HOME=~ -Clink-arg=-lc++abi -Clink-arg=-lunwind"
 BRIDGE_ARGS="--listen"$'\x1f'"auto"; for x in "$@"; do BRIDGE_ARGS+=$'\x1f'"$x"; done; export BRIDGE_ARGS
 cd "$D"

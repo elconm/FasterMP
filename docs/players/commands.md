@@ -170,6 +170,7 @@ commands you don't understand.
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |
 | `outfit` | `[numeric-player-id]` | Inspect clothing data, not change clothes. |
+| `nudity` | none | Say whether **Hide nudity** is on, how many people it has dressed, who nearby is still nude and why, and how many outfits it has to lend. |
 | `blips` | none | Report player and race marker state, not toggle it. |
 | `doorprobe` | `[metres]` | Lists nearby registered doors on the supported title build. Defaults to 50 metres and accepts 1?250. |
 | `copprobe` | `[metres]` | Lists the people near you (80 metres unless given, 1-300), nearest first, with model, relationship group, population type and the car they sit in, then how many there are of each group. Also written to the log. Reads only. |

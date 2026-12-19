@@ -464,6 +464,56 @@ fn due_shots(seen: &mut Option<u32>, history: &VecDeque<(PlayerState, Instant)>,
     }
     shots
 }
+/// Tries at bringing a body to its owner's carried weapons before it is left
+/// as it is (some weapons are never given: 119 of 168 arrive).
+const CARRIED_TRIES: u8 = 5;
+
+/// What to do to a body that carries `have` so it carries `want`: weapons to
+/// give, and weapons to take (never `in_hand`, which the hand's own code keeps).
+fn carried_plan(want: &[u32], have: &[u32], in_hand: u64) -> (Vec<u32>, Vec<u32>) {
+    let give = want.iter().copied().filter(|w| !have.contains(w)).collect();
+    let take = have.iter().copied().filter(|w| !want.contains(w) && u64::from(*w) != in_hand).collect();
+    (give, take)
+}
+
+#[test]
+fn a_copy_gets_what_its_owner_carries_and_loses_the_rest() {
+    let (give, take) = carried_plan(&[1, 2, 3], &[2, 4, 5], 5);
+    assert_eq!(give, vec![1, 3]);
+    assert_eq!(take, vec![4], "the weapon in hand stays");
+    assert_eq!(carried_plan(&[1], &[1], 0), (vec![], vec![]));
+}
+
+/// Brings copy `ped` to its owner's carried weapons, once a [`ARM_EVERY`],
+/// until it matches or [`CARRIED_TRIES`] are spent. Nothing when the owner
+/// hasn't said what they carry (an older game or server).
+fn wear_carried(m: &Mod, p: &mut Puppet, ped: Guid, in_hand: u64) {
+    if world::carried_off() { return; }
+    let Some(want) = p.carried_want.as_ref() else { return };
+    if p.carried_done.as_ref() == Some(want) { return; }
+    if p.carried_at.is_some_and(|at| at.elapsed() < ARM_EVERY) { return; }
+    p.carried_at = Some(Instant::now());
+    let Some(have) = world::carried(m, ped) else { return };
+    let (give, take) = carried_plan(want, &have, in_hand);
+    if (give.is_empty() && take.is_empty()) || p.carried_tries >= CARRIED_TRIES {
+        p.carried_done = Some(want.clone());
+        p.carried_tries = 0;
+        return;
+    }
+    p.carried_tries += 1;
+    let gave = !give.is_empty();
+    for w in give {
+        world::give_weapon(m, ped, w);
+    }
+    for w in take {
+        let _ = world::remove_weapon(m, ped, u64::from(w));
+    }
+    // A weapon given may come to hand: the owner's own goes back there.
+    if gave && in_hand != 0 {
+        world::equip(m, ped, in_hand, false);
+    }
+}
+
 /// The least time between two tries at giving a puppet its weapon.
 const ARM_EVERY: Duration = Duration::from_secs(1);
 /// How long one crouch task lasts; given again while its player stays down.
@@ -1364,6 +1414,15 @@ struct Puppet {
     weapon: u64,
     /// When its weapon was last asked for.
     armed_at: Option<Instant>,
+    /// The weapons its owner carries, stowed or in hand, when they have said
+    /// ([`larp_net::world::CARRIED_WEAPONS`]); None: only the one in hand is known.
+    carried_want: Option<Vec<u32>>,
+    /// The list this body was last brought to (or given up on), and how many
+    /// tries the current one has had.
+    carried_done: Option<Vec<u32>>,
+    carried_tries: u8,
+    /// When its carried weapons were last read and asked for.
+    carried_at: Option<Instant>,
     /// The phone state put on this body (None: no phone made on it).
     phone: Option<i8>,
     /// When the phone was last changed.
@@ -1547,7 +1606,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), carried_want: None, carried_done: None, carried_tries: 0, carried_at: None }
     }
 }
 
@@ -2092,7 +2151,7 @@ pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
     let Some(mut p) = puppets().by_object.remove(&id) else { return (None, None) };
     let (ped, car) = (p.ped.guid(), p.vehicle.guid());
     if let Some(g) = ped {
-        crate::outfit::cancel_ped(g);
+        crate::outfit::retire_look(g);
     }
     if let Some(g) = car {
         crate::far_cars::forget(m, g);
@@ -2250,7 +2309,7 @@ fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
     model_swap::stash_orphan(p.pending_swap.take());
     // Stream-out/disconnect can happen before the next identity check in step().
     if let Slot::Have { guid, model } = p.ped {
-        crate::outfit::cancel_ped(guid);
+        crate::outfit::retire_look(guid);
         if world::existence(m, guid) == Some(true)
             && ped_identity::bound(model, model, world::model_of(m, guid), game::player_ped(m) == Some(guid)) == ped_identity::Bound::Keep
         {
@@ -2291,7 +2350,7 @@ enum PedExit { Other, Player, Swap }
 
 fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
     use larp_mod_api::{Args, natives as n};
-    crate::outfit::cancel_ped(ped);
+    crate::outfit::retire_look(ped);
     if retired(ped) { return; }
     let local = game::player_ped(m);
     if local == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) { return; }
@@ -3285,6 +3344,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             &mut p.look_variants,
             &mut p.look_preset,
         );
+        p.carried_want = view.carried.get(id).cloned();
         p.dressed.mark_hat(model, view.look_variants.get(id)
             .filter(|v| v.model == model && p.look.is_some())
             .and_then(|v| v.knocked_off.first().copied()));
@@ -4468,7 +4528,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
         Slot::Have { guid, model: had } => {
             match world::existence(m, guid) {
                 Some(false) => {
-                    crate::outfit::cancel_ped(guid);
+                    crate::outfit::retire_look(guid);
                     p.ped = Slot::None;
                 }
                 Some(true) if had != model && world::model_of(m, guid) == Some(had) => {
@@ -4477,7 +4537,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
                 }
                 Some(true) if world::model_of(m, guid).is_some_and(|actual| actual != had) => {
                     // A recycled GUID is not this replica; do not touch it.
-                    crate::outfit::cancel_ped(guid);
+                    crate::outfit::retire_look(guid);
                     p.ped = Slot::None;
                 }
                 _ => {}
@@ -4706,6 +4766,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     }
     if p.ped.guid().is_none() {
         p.weapon = 0;
+        p.carried_done = None;
+        p.carried_tries = 0;
         p.base = None;
         p.stale_knockdown = None;
         p.player_floor_attempt = None;
@@ -4725,7 +4787,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 return;
             }
             PlayerPedPresence::Gone => {
-                crate::outfit::cancel_ped(guid);
+                crate::outfit::retire_look(guid);
                 p.ped = Slot::None;
                 p.model_swap.reset();
             }
@@ -4744,7 +4806,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 }
                 ped_identity::Bound::Forget => {
                     p.player_spawn.received = None;
-                    crate::outfit::cancel_ped(guid);
+                    crate::outfit::retire_look(guid);
                     p.ped = Slot::None;
                     p.model_swap.reset();
                 }
@@ -5125,6 +5187,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.weapon = s.weapon;
         }
     }
+    wear_carried(m, p, ped, s.weapon);
     // The phone in the player's hand (only players' states carry one).
     phone_on_copy(m, p, ped, if player_replica { s.phone } else { None });
     if let EntityRef::Player(id) = entity {

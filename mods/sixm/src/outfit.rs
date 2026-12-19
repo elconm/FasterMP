@@ -6,6 +6,8 @@
 //! native, so this works on the one build they were found in and does
 //! nothing on another.
 
+#[path = "outfit_made.rs"]
+pub(crate) mod made;
 #[path = "outfit_own.rs"]
 mod own;
 #[path = "outfit_queue.rs"]
@@ -18,6 +20,9 @@ mod hat;
 mod barber;
 #[path = "outfit_strip.rs"]
 mod strip;
+#[path = "outfit_cover.rs"]
+mod cover;
+pub(crate) use cover::{report as cover_report, tick as cover_tick, undo as cover_undo, unload as cover_unload};
 #[allow(unused_imports)]
 pub use variants::{active_variants, variant_context};
 pub(crate) use own::{Look, MOST_ITEMS};
@@ -178,6 +183,12 @@ pub(crate) fn spawn_preset_descriptor(model:u64, preset:u32) -> Option<[u32;3]> 
 /// `None` when it can't be read on this build.
 pub(crate) fn preset_of(ped: Guid) -> Option<Option<u32>> {
     variants::active_preset(ped)
+}
+
+/// The look made to measure (`made`) `ped` was made from, by the two words that
+/// name it: `Some(None)` for any other ped, `None` while it can't be read.
+pub(crate) fn made_from(ped: Guid) -> Option<Option<[u32; 2]>> {
+    variants::made_from(ped)
 }
 
 /// Calls `title+rva` under the native lock.
@@ -381,15 +392,70 @@ fn take_rejected(ped: Guid) -> usize {
         .take_rejected(ped)
 }
 
-/// Cancels any pending queued clothing items for `ped` (on retire or model swap).
+/// What each copy of another player (or a person a script placed) is asked to
+/// wear now, as [`dress`] last got it from the network or the script: the
+/// authoritative outfit, read by the nudity cover so it never takes off a
+/// piece someone chose, even one it had lent them first.
+/// Entries leave with their owner (retire, stream-out, resource stop via
+/// [`retire_look`], disconnect via [`reset`]); the cap is a backstop.
+/// Kept whether or not the nudity filter is on.
+static WANTED: LazyLock<Mutex<WantedLooks>> = LazyLock::new(Default::default);
+
+/// Most authoritative outfits kept at once; the oldest goes first.
+const WANTED_CAP: usize = 512;
+
+#[derive(Default)]
+struct WantedLooks {
+    seq: u64,
+    map: std::collections::HashMap<Guid, (u64, Vec<u32>)>,
+}
+
+impl WantedLooks {
+    fn get(&self, ped: &Guid) -> Option<&Vec<u32>> { self.map.get(ped).map(|e| &e.1) }
+    fn insert(&mut self, ped: Guid, items: Vec<u32>) {
+        self.seq += 1;
+        if !self.map.contains_key(&ped) && self.map.len() >= WANTED_CAP {
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.0).map(|(g, _)| *g) {
+                self.map.remove(&oldest);
+            }
+        }
+        self.map.insert(ped, (self.seq, items));
+    }
+    fn remove(&mut self, ped: &Guid) { self.map.remove(ped); }
+    fn clear(&mut self) { self.map.clear(); }
+    fn len(&self) -> usize { self.map.len() }
+}
+
+/// The items `ped` is asked to wear now by its player or script (empty when
+/// it is nobody's copy).
+pub(crate) fn wanted_items(ped: Guid) -> Vec<u32> {
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).get(&ped).cloned().unwrap_or_default()
+}
+
+/// Cancels any pending queued clothing items for `ped` (a look change, its own
+/// player's queue). The ped stays, so its authoritative look is kept.
 pub(crate) fn cancel_ped(ped: Guid) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.cancel_ped(ped);
 }
 
-/// Clears all pending queued clothing items (on disconnect or purge).
+/// `ped` is leaving (puppet retired or streamed out, its resource stopped, a
+/// model swap's old body): its queued work is cancelled and its look retired.
+pub(crate) fn retire_look(ped: Guid) {
+    cancel_ped(ped);
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&ped);
+}
+
+/// Clears all pending queued clothing items (a purge, FasterMP unloading).
+/// Characters that stay, like passengers kept in a car, keep their looks;
+/// those that go retire theirs through [`retire_look`].
 pub(crate) fn clear_queue() {
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.queue.clear();
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.clear();
+}
+
+/// The full reset on disconnect: queued work and every look gone.
+fn forget_looks() {
+    clear_queue();
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 struct GameMetaPedOps<'a> {
@@ -709,7 +775,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     let now = Instant::now();
     if dressed.ped != Some(ped) {
         if let Some(old) = dressed.ped {
-            cancel_ped(old);
+            retire_look(old);
         }
         let bare = dressed.hat.bare;
         dressed.clear_hat(m);
@@ -717,6 +783,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
         *dressed = Dressed { ped: Some(ped), ready: Some(now + wait), placed: dressed.placed, ..Default::default() };
         dressed.hat.bare = bare;
     }
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).insert(ped, items.to_vec());
     let same = dressed.items == items && dressed.variants == variants;
     let verifying = dressed.hat.due(now);
     if !same {
@@ -942,7 +1009,7 @@ static SENT: LazyLock<Mutex<(Option<Instant>, Capture)>> =
 
 pub fn reset() {
     *SENT.lock().unwrap_or_else(|e| e.into_inner()) = (None, Capture::default());
-    clear_queue();
+    forget_looks();
 }
 
 impl Capture {
@@ -1155,6 +1222,25 @@ pub fn report(m: &Mod, id: Option<u32>) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn wanted_looks_leave_with_owners_and_stay_bounded() {
+        // Filter off or on, the record is kept and retired the same way.
+        let mut w = WantedLooks::default();
+        let g = |n: u64| Guid { low: n, high: 7 };
+        for round in 0..50u64 {
+            for n in 0..20 { w.insert(g(n), vec![n as u32]); }
+            for n in 0..20 { w.insert(g(1000 + round * 20 + n), vec![]); w.remove(&g(1000 + round * 20 + n)); }
+            for n in 0..20 { w.remove(&g(n)); }
+            assert_eq!(w.len(), 0, "retire empties round {round}");
+            for n in 0..20 { w.insert(g(n), vec![1]); }
+        }
+        for n in 0..(WANTED_CAP as u64 * 3) { w.insert(g(5000 + n), vec![]); }
+        assert_eq!(w.len(), WANTED_CAP);
+        assert!(w.get(&g(5000)).is_none(), "oldest evicted");
+        assert!(w.get(&g(5000 + WANTED_CAP as u64 * 3 - 1)).is_some());
+        w.clear();
+        assert_eq!(w.len(), 0);
+    }
+    #[test]
     fn spawned_models_can_wear_garments_without_inventory_entries() {
         let visible=[7,8];
         assert_eq!(merge_sources(Some(vec![]),Some(&visible),None,&[],|_|None).0,Some(vec![7,8]));
@@ -1293,6 +1379,24 @@ mod tests {
         // A placed person not dressed yet is looked over sooner.
         assert!(!check_due(ready + PLACED_AGAIN / 2, Some(ready), true, Some(ready), PLACED_AGAIN));
         assert!(check_due(ready + PLACED_AGAIN, Some(ready), true, Some(ready), PLACED_AGAIN));
+    }
+
+    #[test]
+    fn clearing_queued_work_keeps_a_living_look_and_retiring_removes_it() {
+        let _g = OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (stays, goes) = (Guid { low: 91, high: 0x4f }, Guid { low: 92, high: 0x4f });
+        let model = 0x2_0000_0042u64;
+        WANTED.lock().unwrap().insert(stays, vec![11, 12]);
+        WANTED.lock().unwrap().insert(goes, vec![13]);
+        assert_eq!(enqueue_put_on(stays, model, 11, None), queue::EnqueueResult::Queued);
+        cancel_ped(stays);
+        clear_queue();
+        assert_eq!(QUEUE.lock().unwrap().queue.pending_for_ped(stays), 0);
+        assert_eq!(wanted_items(stays), vec![11, 12]);
+        retire_look(goes);
+        assert!(wanted_items(goes).is_empty());
+        retire_look(stays);
+        assert!(wanted_items(stays).is_empty());
     }
 
     /// A live puppet of `model` that takes every item, recording what went on.

@@ -15,6 +15,9 @@ Example format (illustrative hashes, not verified game models):
  "hide":[{"model":"0x2222222222222222","pos":[10,20,30],"radius":1}]}
 ```
 
+`model` is a model key, or the name of a [named model](own-models.md#by-a-name-of-its-own) in
+the same resource (the server puts its donor's key in its place).
+
 The resource's server scripts can read the validated text with
 `maps.read("maps/yard.map.json")`; client scripts use `files.read("maps/yard.map.json")`.
 No map data is executed or automatically mounted as a UI asset.

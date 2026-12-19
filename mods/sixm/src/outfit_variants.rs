@@ -67,6 +67,10 @@ fn valid(b: usize, ctx: u32, item: u32, variant: u32) -> bool {
         check(ctx,item,variant) != 0
     }
 }
+/// The body context of `ped`'s model (0 or 1), as the item checks read it.
+pub(super) fn context_of(ped: Guid) -> Option<u32> {
+    with_ped(ped, |_, _, ctx| Some(ctx))
+}
 /// Resolve the context locally; never accept a registry index from a peer.
 pub fn variant_context(ped: Guid, item: u32, variant: u32) -> Option<u32> {
     with_ped(ped, |b, _, ctx| valid(b,ctx,item,variant).then_some(ctx))
@@ -235,6 +239,32 @@ pub(super) fn with_drawn_categories<R>(ped: Guid, f: impl FnOnce(usize, usize, &
             categories.push((item, read::<u32>(record.checked_add(0x54)?)?));
         }
         f(b, obj, &categories)
+    })
+}
+/// The name of the collection made at run time (kind 3) `ped` was made from. The
+/// game writes it in the record it makes for a look (0xb46d54), which the ped
+/// keeps. Seen in the game: 22 peds of 22, each with the name it was asked by.
+/// `Some(None)` when every record was read and none is such a look; `None`
+/// when any of it can't be read.
+pub(super) fn made_from(ped: Guid) -> Option<Option<[u32; 2]>> {
+    with_ped(ped, |b, obj, _| {
+        let handle = read::<u32>(obj.checked_add(0x9c)?)?;
+        let appearance = unsafe {
+            let get: extern "system" fn(u32) -> usize = std::mem::transmute(b + APPEARANCE);
+            get(handle)
+        };
+        if appearance == 0 { return None; }
+        let n = read::<u32>(appearance.checked_add(0x154)?)? as usize;
+        if n > MOST { return None; }
+        let array = read::<usize>(appearance.checked_add(0x158)?)?;
+        for i in 0..n {
+            let record = read::<usize>(array.checked_add(i * 8)?)?;
+            let d = read::<[u32; 3]>(record.checked_add(0x3e0)?)?;
+            if d[2] & 15 == 3 {
+                return Some(Some([d[0], d[1]]));
+            }
+        }
+        Some(None)
     })
 }
 /// Positive = locally rebuilt the actual clone-selected named preset; known

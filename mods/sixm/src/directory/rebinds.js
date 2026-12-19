@@ -64,6 +64,7 @@ function general(){
   }
   $('genTags').checked=!!g.nameplates;
   $('genChatFilter').checked=!!g.chatFilter;
+  $('genNudity').checked=!!g.hideNudity;
   $('genGestureAsks').checked=g.gestureAsks!==false;
   const [min,max,step,def]=g.ranges||[10,500,10,120],range=$('genRange');
   Object.assign(range,{min,max,step});
@@ -77,7 +78,7 @@ function general(){
   $('genOnline').setAttribute('aria-pressed',String(!story));$('genStory').setAttribute('aria-pressed',String(story));
   $('genModeAsk').hidden=askMode==null||askMode===!!g.story;
   $('genUpdates').checked=!!g.updates;
-  $('genBuild').textContent='Build '+g.build+(g.updateNote?' · '+g.updateNote:'');
+  $('genBuild').textContent=(g.testBuild?g.testBuild+' · on build ':'Build ')+g.build+(g.updateNote?' · '+g.updateNote:'');
   $('wheelOpen').disabled=pending||!g.classic;$('playersRow').hidden=!g.onServer;$('playersOpen').disabled=pending||!g.classic;
   if(!g.classic)$('wheelOpen').title='The classic menu can’t show in this game.';
   buttons();
@@ -94,7 +95,7 @@ function chooseMode(story){
   if(askMode!=null)$('genModeNo').focus();
 }
 function text(message){status.textContent=message;}
-const generalFields=['genRename','genTags','genRange','genChatFilter','genGestureAsks','genAutojoin','genDiscord','genDiscordServers','genOnline','genStory','genUpdates','genCheck','genCommunity','genClassic'];
+const generalFields=['genRename','genTags','genRange','genChatFilter','genGestureAsks','genNudity','genAutojoin','genDiscord','genDiscordServers','genOnline','genStory','genUpdates','genCheck','genCommunity','genClassic'];
 function buttons(){ for(const id of generalFields)$(id).disabled=pending||!model?.general;
   $('genRange').disabled ||= !$('genTags').checked;$('genCheck').disabled ||= !$('genUpdates').checked;
   $('genOnline').disabled ||= !!model?.general?.switching;$('genStory').disabled ||= !!model?.general?.switching;
@@ -216,7 +217,7 @@ $('bindCancel').onclick=close;$('settingsClose').onclick=close;
 for(const key of SECTIONS)$(key+'Tab').onclick=()=>selectSection(key);
 $('genRename').onclick=()=>void request('rename');
 $('genCommunity').onclick=()=>void say('fluxer-community');
-for(const [id,route] of [['genTags','nameplates'],['genChatFilter','chat-filter'],['genGestureAsks','gesture-asks'],['genAutojoin','autojoin'],['genPings','pings'],['genDiscord','discord'],['genDiscordServers','discord-servers'],['genUpdates','updates']])
+for(const [id,route] of [['genTags','nameplates'],['genChatFilter','chat-filter'],['genGestureAsks','gesture-asks'],['genNudity','hide-nudity'],['genAutojoin','autojoin'],['genPings','pings'],['genDiscord','discord'],['genDiscordServers','discord-servers'],['genUpdates','updates']])
   $(id).onchange=()=>void say(route,{on:$(id).checked});
 $('genRange').oninput=()=>{$('genRangeOut').textContent=$('genRange').value+' m';};
 $('genRange').onchange=()=>void say('nameplate-range',{metres:Number($('genRange').value)});

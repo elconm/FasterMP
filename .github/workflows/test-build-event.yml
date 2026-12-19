@@ -1,0 +1,22 @@
+name: test build event
+
+# Only says that a pull request's `test-build` label was put on or taken off, or that it was
+# closed: `test build` (test-build.yml) runs after this, on `workflow_run`, and decides from the
+# pull request as it is then. GitHub doesn't let `pull_request_target` run on this public
+# repository, so this is the way label events reach it.
+#
+# This runs the pull request's own copy of this file, with no token permissions and no secrets:
+# nothing here is trusted. The publisher never takes this run's word for what happened; it reads
+# the label and who put it on from the pull request itself.
+on:
+  pull_request:
+    types: [labeled, unlabeled, closed]
+
+permissions: {}
+
+jobs:
+  note:
+    if: github.event.action == 'closed' || github.event.label.name == 'test-build'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "test-build event"

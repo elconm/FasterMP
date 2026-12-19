@@ -44,6 +44,8 @@ pub mod station;
 pub mod streams;
 pub mod update;
 pub mod tls;
+/// M15b51m: what this client is, sent in Hello as `client` when set (the PS5 bridge sets it; the game doesn't).
+pub static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
@@ -1373,6 +1375,92 @@ mod tests {
         }
     }
 
+    /// Scripts that let joining players in, refuse them, or hold them until
+    /// the test answers.
+    #[derive(Default)]
+    struct Door {
+        asked: std::sync::Mutex<Vec<server::Joining>>,
+        held: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+        /// How each attempt ended: `(attempt, Some(name))` in, `(attempt, None)` not.
+        ended: std::sync::Mutex<Vec<(u32, Option<String>)>>,
+    }
+
+    impl server::Scripts for Door {
+        fn connecting(&self, who: server::Joining, verdict: tokio::sync::oneshot::Sender<Result<(), String>>) {
+            match who.name.as_str() {
+                "mallory" => { let _ = verdict.send(Err("not on the list".into())); }
+                "bob" => self.held.lock().unwrap().push(verdict),
+                _ => { let _ = verdict.send(Ok(())); }
+            }
+            self.asked.lock().unwrap().push(who);
+        }
+        fn joined_after(&self, p: &PlayerInfo, attempt: Option<u32>) {
+            self.ended.lock().unwrap().push((attempt.unwrap_or(0), Some(p.name.clone())));
+        }
+        fn connect_ended(&self, attempt: u32) {
+            self.ended.lock().unwrap().push((attempt, None));
+        }
+        fn joined(&self, _: &PlayerInfo) {}
+        fn left(&self, _: &PlayerInfo, _: &'static str) {}
+        fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+        fn command(&self, _: u32, _: String) {}
+    }
+
+    /// The server's scripts are asked about each joining player, with their
+    /// proven key, before they are let in: they may refuse them with a reason,
+    /// or hold them until they answer.
+    #[test]
+    fn scripts_decide_who_comes_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let door = std::sync::Arc::new(Door::default());
+        server.set_scripts(door.clone());
+        let addr = server.addr.to_string();
+
+        let alice_id = Identity::generate().unwrap();
+        let alice_key = alice_id.public_hex();
+        let alice = Client::connect(&addr, "alice", alice_id).unwrap();
+        assert!(wait_for(&alice, |v| v.id.is_some()).id.is_some(), "alice is let in");
+        let asked = door.asked.lock().unwrap().clone();
+        assert_eq!(asked, vec![server::Joining { attempt: 1, name: "alice".into(), key: Some(alice_key), fluxer: None }]);
+
+        let mallory = Client::connect(&addr, "mallory", Identity::generate().unwrap()).unwrap();
+        let refused = event(&mallory, |e| matches!(e, Event::Refused(_)));
+        assert_eq!(refused, Some(Event::Refused("not on the list".into())));
+        assert!(mallory.view().id.is_none());
+
+        let bob = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while door.held.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(bob.view().id.is_none(), "bob waits for the answer");
+        let verdict = door.held.lock().unwrap().pop().expect("bob was held");
+        verdict.send(Ok(())).unwrap();
+        assert!(wait_for(&bob, |v| v.id.is_some()).id.is_some(), "bob is let in once answered");
+        assert_eq!(server.players().len(), 2);
+        // Held again, then gone before the answer: that attempt ends too.
+        let carol = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while door.held.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Its game is gone without a word: the server stops waiting after
+        // CONNECTING_WAIT at the latest.
+        carol.close();
+        let until = Instant::now() + server::CONNECTING_WAIT + Duration::from_secs(3);
+        while door.ended.lock().unwrap().len() < 4 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Each attempt ended once, the right way, under its own number.
+        let mut ended = door.ended.lock().unwrap().clone();
+        ended.sort();
+        assert_eq!(ended, [(1, Some("alice".into())), (2, None), (3, Some("bob".into())), (4, None)]);
+        drop((alice, mallory, bob, server));
+    }
+
     /// Resources: a player is told which to run at the welcome, fetches
     /// the bundle, hears of changes; events and commands reach the
     /// server's scripts, which hear of joins and leaves; too many events
@@ -1460,6 +1548,55 @@ mod tests {
         handle.stop_resource("big");
         events(&a, 100);
 
+        // A resource with files for older games: this game gets the whole one, an older game the
+        // legacy one, each told and fetched its own.
+        let mut lf = std::collections::BTreeMap::new();
+        lf.insert("client.luau".to_owned(), "print('old')".to_owned());
+        let legacy = Bundle::new("big", vec!["client.luau".into()], lf);
+        handle.start_resource_with_legacy(big.clone(), Some(legacy.clone()));
+        let old = Client::connect_without_big_bundles(&server.addr.to_string(), "old", Identity::generate().unwrap()).unwrap();
+        let e = events(&a, 300);
+        assert!(e.contains(&Event::Started(big.reference())), "{e:?}");
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            seen.extend(events(&old, 100));
+            if !seen.is_empty() { break; }
+        }
+        old.fetch("big");
+        for _ in 0..20 {
+            seen.extend(events(&old, 100));
+            if seen.iter().any(|e| matches!(e, Event::Bundle(_))) { break; }
+        }
+        assert!(seen.iter().any(|e| matches!(e, Event::Bundle(b) if *b == legacy)), "{seen:?}");
+        assert!(seen.iter().any(|e| matches!(e, Event::Resources(r) if r.contains(&legacy.reference()))), "{seen:?}");
+        assert!(!seen.iter().any(|e| matches!(e, Event::Bundle(b) if *b == big)));
+        old.close();
+        handle.stop_resource("big");
+        events(&a, 100);
+
+        // Key support is independent of whether the client accepts large bundles.
+        let keyless = Bundle::new("keys", vec![], Default::default());
+        let keyed = Bundle::new("keys", vec![], [("models/key.model.json".into(), "{}".into())].into());
+        handle.start_resource_variants(keyed.clone(), None, Some(keyless.clone()));
+        let join = |name, bits| Client::connect_with_mod_bits(&server.addr.to_string(), name, Identity::generate().unwrap(), Some(bits)).unwrap();
+        let old = join("keyless", world::BIG_BUNDLES);
+        let new = join("keyed", world::KEYED_MODELS);
+        for (peer, expected, other) in [(&old, &keyless, &keyed), (&new, &keyed, &keyless)] {
+            let mut seen = events(peer, 300);
+            peer.fetch("keys");
+            for _ in 0..20 {
+                seen.extend(events(peer, 100));
+                if seen.iter().any(|e| matches!(e, Event::Bundle(_))) { break; }
+            }
+            assert!(seen.iter().any(|e| matches!(e, Event::Resources(r) if r.contains(&expected.reference()))), "{seen:?}");
+            assert!(seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == expected.hash)), "{seen:?}");
+            assert!(!seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == other.hash)), "{seen:?}");
+        }
+        old.close();
+        new.close();
+        handle.stop_resource("keys");
+        events(&a, 100);
+
         // A changed resource and a stopped one reach those in.
         let mut files = bundle.files.clone();
         files.insert("client.luau".into(), "print('changed')".into());
@@ -1491,6 +1628,61 @@ mod tests {
         assert!(rt.block_on(server.goodbye()));
         assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left carol stopped"));
         drop((b, c, server));
+    }
+
+    #[test]
+    fn large_model_packs_are_negotiated_on_join_restart_and_fetch() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default()
+        };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let handle = server.handle();
+        let old_bits = world::BIG_BUNDLES | world::KEYED_MODELS;
+        let connect = |name, bits| Client::connect_with_mod_bits(
+            &server.addr.to_string(), name, Identity::generate().unwrap(), Some(bits),
+        ).unwrap();
+        let map = "maps/city.map.json";
+        let compatible = Bundle::new("city", vec![], [(map.into(), "{}".into())].into());
+        let mut files = compatible.files.clone();
+        for i in 0..17 { files.insert(format!("models/{i}.model.json"), "{}".into()); }
+        let large = Bundle::new("city", vec![], files);
+        let collect = |c: &Client, until: &dyn Fn(&Event) -> bool| {
+            let end = Instant::now() + Duration::from_secs(4);
+            let mut got = Vec::new();
+            while Instant::now() < end {
+                got.extend(c.events());
+                if got.iter().any(until) { break; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got
+        };
+        let refusal = |e: &Event| matches!(e, Event::Notice(t) if t.contains("city") && t.contains("update"));
+        handle.start_resource(compatible.clone());
+        let old = connect("previous", old_bits);
+        let original = collect(&old, &|e| matches!(e, Event::Resources(_)));
+        assert!(original.contains(&Event::Resources(vec![compatible.reference()])), "{original:?}");
+        handle.start_resource_for_packs(large.clone(), None, None, true);
+        let changed = collect(&old, &refusal);
+        assert!(changed.contains(&Event::Stopped("city".into())), "{changed:?}");
+        assert!(changed.iter().any(refusal), "{changed:?}");
+        assert!(!changed.contains(&Event::Started(large.reference())));
+        let joining_old = connect("older", old_bits);
+        let denied = collect(&joining_old, &refusal);
+        assert!(denied.contains(&Event::Resources(vec![])) && denied.iter().any(refusal), "{denied:?}");
+        old.fetch("city");
+        let denied_fetch = collect(&old, &|e| matches!(e, Event::Notice(t) if t.contains("city")));
+        assert!(denied_fetch.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("city"))), "{denied_fetch:?}");
+        assert!(!denied_fetch.iter().any(|e| matches!(e, Event::Bundle(_))));
+        let new = connect("current", old_bits | world::LARGE_MODEL_PACKS);
+        let offered = collect(&new, &|e| matches!(e, Event::Resources(_)));
+        assert!(offered.contains(&Event::Resources(vec![large.reference()])), "{offered:?}");
+        new.fetch("city");
+        let fetched = collect(&new, &|e| matches!(e, Event::Bundle(_)));
+        assert!(fetched.contains(&Event::Bundle(large.clone())) && large.files.contains_key(map), "{fetched:?}");
+        handle.start_resource(compatible.clone());
+        let restored = collect(&old, &|e| matches!(e, Event::Started(_)));
+        assert!(restored.contains(&Event::Started(compatible.reference())), "{restored:?}");
     }
 
     /// A player whose game crashed or reloaded sixm comes back with the same
@@ -2254,6 +2446,43 @@ mod tests {
     }
 
     #[test]
+    fn carried_weapons_reach_games_that_agreed_on_change_late_join_and_zone_return() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "Alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "Bob", Identity::generate().unwrap()).unwrap();
+        // A game that didn't agree to carried weapons: never told, and can't tell.
+        let old = Client::connect_with_mod_bits(&addr, "Old", Identity::generate().unwrap(), Some(world::SHOVE)).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 2).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        wait_for(&old, |v| v.players.len() == 2);
+        let expect = |client: &Client, who: u32, weapons: &[u32]| {
+            let view = wait_for(client, |v| v.carried.get(&who).map(Vec::as_slice) == Some(weapons));
+            assert_eq!(view.carried.get(&who).map(Vec::as_slice), Some(weapons));
+        };
+        // Sorted, without zeros, each once.
+        assert!(a.carried(vec![22, 0, 11, 22]));
+        expect(&b, ia, &[11, 22]);
+        assert!(!old.carried(vec![5]), "nothing is sent without the feature");
+        // A late joiner gets what is already carried.
+        let c = Client::connect(&addr, "Cara", Identity::generate().unwrap()).unwrap();
+        expect(&c, ia, &[11, 22]);
+        // Another zone hears nothing, and is told again on its way back.
+        assert!(server.handle().set_zone(ib, 5));
+        wait_for(&b, |v| !v.players.contains_key(&ia));
+        assert!(!b.view().carried.contains_key(&ia), "a player gone takes their weapons");
+        assert!(a.carried(vec![33]));
+        expect(&c, ia, &[33]);
+        assert!(server.handle().set_zone(ib, 0));
+        expect(&b, ia, &[33]);
+        // An empty list is a list: nothing carried.
+        assert!(a.carried(vec![]));
+        expect(&b, ia, &[]);
+        old.command("carried_barrier");
+        assert!(event(&old, |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")).is_some());
+        assert!(old.view().carried.is_empty());
+    }
+
+    #[test]
     fn people_left_behind_go_to_whoever_is_by_them() {
         let (_rt, server, addr) = serve();
         let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
@@ -2732,11 +2961,11 @@ mod tests {
         let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
         let addr = server.addr.to_string();
         // Legacy Build 193 client (no WANTED bit): SHARED_WANTED is stripped so police stay off.
-        let legacy_offer = world::offer().unwrap() & !world::WANTED;
+        let legacy_offer = world::offer_without(world::WANTED | world::KEYED_MODELS | world::LARGE_MODEL_PACKS).unwrap();
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::CARRIED_WEAPONS, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false
@@ -2880,6 +3109,71 @@ mod tests {
             ("music/intro.opus".to_owned(), sound.clone()),
         ]);
         drop((older, newer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// M15b75: the PS5 bridge: the sounds come without a question, textures never, and it won't say yes to what it doesn't take.
+    #[test]
+    fn a_client_of_sounds_alone() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-sounds-{}", std::process::id()));
+        let res = dir.join("res");
+        std::fs::create_dir_all(res.join("stream")).unwrap();
+        let sound = streams::sound::tests::tone(1, 0.4);
+        std::fs::write(res.join("stream").join("blips.ztd"), little_ztd()).unwrap();
+        std::fs::write(res.join("stream").join("intro.opus"), &sound).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let publish = |required: bool| store.publish(store.preflight("shop", store.scan("shop", &res, true, required).unwrap()).unwrap()).unwrap();
+        let join = |most: u64| Client::connect_sounds(&addr, "ps5", Identity::generate().unwrap(), None, None, dir.join("cache"), most).unwrap();
+        publish(false);
+        for _ in 0..2 { // the second from the cache
+            let c = join(1 << 20);
+            assert!(wait_for(&c, |v| v.id.is_some()).id.is_some());
+            let d = c.downloads.clone().unwrap();
+            until(|| d.status(false).is_some_and(|s| s.contains("verified")));
+            let got = d.take_staged();
+            assert_eq!((got.len(), got[0].path.as_str()), (1, "intro.opus"));
+            assert_eq!(std::fs::read(&got[0].file).unwrap(), sound);
+        }
+        let small = join(10);
+        assert!(wait_for(&small, |v| v.id.is_some()).id.is_some());
+        assert!(small.downloads.clone().unwrap().take_staged().is_empty());
+        publish(true);
+        let c = join(1 << 20);
+        let mut why = String::new();
+        until(|| { for e in c.events() { why += &e.to_string(); } why.contains(streams::NOT_OURS) });
+        assert!(c.view().id.is_none());
+        std::fs::remove_file(res.join("stream").join("blips.ztd")).unwrap();
+        publish(true);
+        let c = join(1 << 20);
+        assert!(wait_for(&c, |v| v.id.is_some()).id.is_some());
+        assert_eq!(c.downloads.clone().unwrap().take_staged().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// PR 793 review: optional sounds over the budget don't cost the join when the required ones fit;
+    /// the required sound comes, the optional one doesn't.
+    #[test]
+    fn a_client_of_sounds_alone_joins_when_only_its_required_sounds_fit() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-sounds-mixed-{}", std::process::id()));
+        let (need, extra) = (dir.join("need"), dir.join("extra"));
+        for d in [&need, &extra] { std::fs::create_dir_all(d.join("stream")).unwrap(); }
+        let small = streams::sound::tests::tone(1, 0.2);
+        let big = streams::sound::tests::tone(2, 2.0);
+        std::fs::write(need.join("stream").join("door.opus"), &small).unwrap();
+        std::fs::write(extra.join("stream").join("music.opus"), &big).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let publish = |name: &str, res: &std::path::Path, required: bool| store.publish(store.preflight(name, store.scan(name, res, true, required).unwrap()).unwrap()).unwrap();
+        publish("need", &need, true);
+        publish("extra", &extra, false);
+        let most = small.len() as u64 + big.len() as u64 / 2;
+        let c = Client::connect_sounds(&addr, "ps5", Identity::generate().unwrap(), None, None, dir.join("cache"), most).unwrap();
+        assert!(wait_for(&c, |v| v.id.is_some()).id.is_some(), "joined");
+        let d = c.downloads.clone().unwrap();
+        until(|| d.status(false).is_some_and(|s| s.contains("optional sounds are too big")));
+        let got = d.take_staged();
+        assert_eq!(got.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["door.opus"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

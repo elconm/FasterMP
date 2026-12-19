@@ -412,8 +412,9 @@ Delete that folder to go back to the image's build.
 
 `apps/sixm-server/systemd/sixm-server@.service` runs one server per folder
 under `/srv/sixm`, as the user `sixm`; `sixm-server@one` is the folder
-`/srv/sixm/one`. Releases hold the Windows program only, so build the server
-from this repository first (as part 9 does in Docker). On the machine:
+`/srv/sixm/one`. A release ships a Linux build from build 195 (the tarball in
+section 3), or build the server from this repository (as part 9 does in
+Docker). On the machine:
 
 ```
 sudo apt-get update && sudo apt-get install -y build-essential git curl

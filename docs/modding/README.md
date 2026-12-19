@@ -84,9 +84,18 @@ the map, and making people or props.
   the server. Memory ends at 64 MiB in a game and 256 MiB on the server.
 - A player may send 60 events or commands at once and then 20 a second. The
   rest are dropped. Don't send one each frame.
-- Scripts, pages and pictures a player downloads can be 6 MiB a resource.
+- Scripts, pages and pictures a player downloads can be 6 MiB a resource, with maps and models on top up to 24 MiB in all.
 - `spawn_car` needs the model's hash, 64 bits in hex. The built-in
   [`car`](../../apps/sixm-server/resources/car/server.luau) resource has a list to start from.
+- **A table with no entries is sent as `{}`, not `[]`.** Luau has one empty
+  table, so a list that happens to be empty arrives in JSON as an object
+  (`{ slots = 3, chars = {} }` becomes `{"chars":{},"slots":3}`). A page that
+  then calls `.findIndex`, `.map`, `.forEach` or `.length` on it stops with a
+  JavaScript error and nothing shows. Guard what you read:
+  `const chars = Array.isArray(data.chars) ? data.chars : [];` — the bundled
+  pages do this (`chat/ui/chat.js`, `peds/ui/menu.js`, `roster/ui/roster.js`).
+  A table whose keys are 1, 2, 3 in order is still an array, even with one
+  entry; `json.encode({})` prints `{}` if you want to check.
 
 ## When it doesn't work
 

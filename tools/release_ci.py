@@ -13,6 +13,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'release-out')
 TARGET = os.path.join(os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target'), 'release')
 NOTES = os.path.join(ROOT, '.github', 'release-notes.md')
+# Where the release page's notes start, after the download guide (release.yml writes it).
+NOTES_MARK = '<!-- release notes -->'
 REPO = os.environ.get('GITHUB_REPOSITORY', 'traidy2222/FasterMP')
 FILES = ['sixm.dll', 'sixm_host.dll', 'sixm-server.exe', 'sixm-mod-p11.zip', 'sixm-server-p11.zip',
          'sixm-voice-resource.zip', 'SixM-Windows-Launcher.zip', 'update.json', 'update.sig']
@@ -69,6 +71,10 @@ def plan(server_only, dry):
     if len(notes) < 80:
         stop('Write the release notes in .github/release-notes.md (in a pull request) first.')
     last_notes = run('gh', 'release', 'view', last['tagName'], '--repo', REPO, '--json', 'body', '--jq', '.body')
+    # The published page is the download guide, NOTES_MARK, then the notes: compare the notes only,
+    # whatever the guide said then.
+    if NOTES_MARK in last_notes:
+        last_notes = last_notes.split(NOTES_MARK, 1)[1]
     if notes == last_notes.strip():
         stop(f'.github/release-notes.md still holds the notes of {last["tagName"]}. Write the new ones first.')
     output('tag', tag)

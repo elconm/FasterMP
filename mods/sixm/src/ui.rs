@@ -253,6 +253,14 @@ pub fn can_fade() -> bool {
     ui().is_some() && sixm_egui::status().error.is_none()
 }
 
+/// Whether a fade is being drawn now: egui is in use, has not failed, and
+/// has drawn a frame. A request taken before the first frame is not shown
+/// until then, and none is once drawing failed.
+pub fn fade_shown() -> bool {
+    let status = sixm_egui::status();
+    ui().is_some() && status.error.is_none() && status.drawn > 0
+}
+
 /// How dark the screen is from `screen.fade` from the next frame on, 0 clear
 /// to 1 black. Set again each tick; 0 once nothing holds a fade.
 pub fn set_fade(alpha: f32) {
@@ -373,6 +381,7 @@ pub fn end_tick(m: &Mod) {
             u.panels.iter().any(Option::is_some)
                 || u.notice.is_some()
                 || crate::voice::badge()
+                || crate::update::TEST_BUILD.is_some()
                 || !u.toasts.is_empty()
                 || u.race_hud.is_some()
                 || u.fade > 0.0
@@ -1056,6 +1065,17 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
                 if sending { "HOT MIC · SENDING" } else { "HOT MIC" },
                 egui::FontId::proportional(15.0),
                 if sending { egui::Color32::LIGHT_GREEN } else { egui::Color32::YELLOW });
+        }
+        // A test build says so in every frame, screenshots included.
+        if let Some(test) = crate::update::test_label() {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip, egui::Id::new("sixm_test_build")));
+            let font = egui::FontId::proportional(14.0);
+            let size = painter.layout_no_wrap(test.clone(), font.clone(), egui::Color32::BLACK).size();
+            let at = ui.max_rect().left_bottom() + egui::vec2(12.0, -12.0 - size.y - 8.0);
+            let rect = egui::Rect::from_min_size(at, size + egui::vec2(16.0, 8.0));
+            painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(20, 20, 20, 200));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, test, font, egui::Color32::from_rgb(255, 196, 0));
         }
         // Never two: the runner shows the system's own whenever it lets the
         // mouse go, and hides it while it looks around with it.

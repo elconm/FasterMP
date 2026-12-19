@@ -5,6 +5,10 @@
 FROM rust:1.98.1-bookworm AS build
 WORKDIR /src
 COPY . .
+# The commit this image is built from, for `--version`. .dockerignore keeps .git
+# out of the build, so build.rs cannot ask git and would print "unknown"; pass it
+# with --build-arg SIXM_GIT_COMMIT=$(git rev-parse HEAD) (the release workflow does).
+ARG SIXM_GIT_COMMIT=
 # The toolchain file also asks for the Windows target; this image's Rust is the same version.
 RUN rm -f rust-toolchain.toml \
  && cargo build --locked --release -p sixm-server \

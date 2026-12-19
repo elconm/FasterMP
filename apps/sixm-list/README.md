@@ -1,8 +1,11 @@
 # sixm-list: the server browser
 
 Live at **https://sixm-servers.vercel.app** (Vercel project `sixm-servers`, Upstash Redis for the
-listings). `sixm-server --list` and the game use it by default. Redeploy with `vercel deploy
---prod` from this folder. `.env.local` here holds the project's tokens: never commit or show it.
+listings). `sixm-server --list` and the game use it by default. A change to this folder on `main`
+goes live by itself once the server list tests pass (`.github/workflows/site.yml`): the new version is
+checked on its own address first, and the live site is only replaced if it answers. A failed check leaves
+the live site as it was; `vercel rollback` goes back. By hand: `vercel deploy --prod` from this folder.
+`.env.local` here holds the project's tokens: never commit or show it.
 
 The FasterMP website: servers list themselves here and players find and join them, plus the API
 both use. It is a Next.js app (App Router, static pages):
@@ -196,8 +199,15 @@ Each copy uses one EVAL with HGETALL and batched changes (internal commands also
 Goodbyes stay for ten minutes. The hash holds at most MAX_SERVERS plus the larger of 2000 or
 MAX_SERVERS records, including goodbyes; at capacity, new keys wait for expiry.
 
+With MongoDB Atlas (`MONGODB_URI`) the same copy runs every 10 seconds instead (`lib/mongo.js`):
+Atlas has no monthly allowance to save, so instances agree within seconds. There each listing is
+a document of its own, and a copy is one transaction: read them all, merge, write what changed and
+a marker document every writer touches, so two instances writing at once can't both commit (the
+loser runs again on the newer rows). Icons are documents Atlas deletes when they run out (and each
+instance deletes run-out ones hourly, in case the expiry index couldn't be made).
+
 This is best effort while the database refuses requests: each instance uses its own memory and
-waits 15 minutes before trying again. Different instances may show different lists. An instance
+waits 15 minutes (1 minute with Atlas) before trying again. Different instances may show different lists. An instance
 stopping before a copy can lose a heartbeat; the next normally comes in 90 seconds.
 
 ## Deploy to Vercel
@@ -205,11 +215,19 @@ stopping before a copy can lose a heartbeat; the next normally comes in 90 secon
 1. Create a Vercel project from this folder (`apps/sixm-list` as the root directory), or run
    `vercel deploy` here. `vercel.json` sets the framework to Next.js, which builds with
    `npm run build`; the API routes become functions.
-2. Add a database: in the project's **Storage** tab, add **Upstash for Redis** (free plan) and
-   connect it to the project. It sets `KV_REST_API_URL` and `KV_REST_API_TOKEN` (or the
-   `UPSTASH_REDIS_REST_*` pair); either works. Without it the list lives in memory, which Vercel
-   doesn't share between requests, so listings come and go.
-3. Redeploy, then check `https://<project>.vercel.app/api/servers` says `"store":"upstash"`.
+2. Add a database. Either:
+   - **MongoDB Atlas** (what the public list uses): a cluster in the same region as the project's
+     functions (Vercel's `iad1` is AWS `us-east-1`), a database user that can read and write, the
+     IP access list open to `0.0.0.0/0` (Vercel has no fixed addresses), and its `mongodb+srv://`
+     connection string as the project's `MONGODB_URI` (`vercel env add MONGODB_URI production`).
+     The data goes in the database `fastermp`. It is used whenever `MONGODB_URI` is set.
+   - **Upstash for Redis** (free plan), from the project's **Storage** tab. It sets
+     `KV_REST_API_URL` and `KV_REST_API_TOKEN` (or the `UPSTASH_REDIS_REST_*` pair); either works.
+
+   Without either the list lives in memory, which Vercel doesn't share between requests, so
+   listings come and go.
+3. Redeploy, then check `https://<project>.vercel.app/api/servers` says `"store":"mongo"` (Atlas)
+   or `"store":"synced"` (Upstash).
 4. Hosts list there with `sixm-server --list https://<project>.vercel.app ...`; players set
    `mod sixm site https://<project>.vercel.app` once.
 

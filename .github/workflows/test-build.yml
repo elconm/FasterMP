@@ -1,0 +1,67 @@
+name: test build
+
+# Hands a pull request's test build to testers once a maintainer puts the `test-build` label on
+# it: a pre-release `test-pr-<N>` with a download that needs no GitHub sign-in, one comment on the
+# pull request, and a post in Fluxer's test-builds channel. See tools/test_build_publish.py and
+# docs/dev/test-builds.md.
+#
+# It runs with this repository's token and secrets, so nothing from the pull request is checked out
+# or run here: the script comes from the default branch, the build is passed on as a file, and the
+# title and description are only ever text.
+on:
+  # A pull request's `test` run finished (publish its build if the label is on), or its label was
+  # put on or taken off or it was closed (test-build-event.yml). GitHub doesn't run
+  # `pull_request_target` on this public repository, so label events come this way.
+  workflow_run:
+    workflows: [test, test build event]
+    types: [completed]
+
+permissions:
+  contents: write       # the pre-release and its tag
+  pull-requests: write  # the comment
+  issues: write         # (comments go through the issues API)
+  actions: read         # the build's run and artifact
+
+jobs:
+  # Which pull request the finished run is about.
+  resolve:
+    # Only this repository's own runs: a fork's copy of this workflow has nothing to publish to.
+    if: github.repository == 'traidy2222/FasterMP'
+    runs-on: ubuntu-latest
+    outputs:
+      pr: ${{ steps.which.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: tools/test_build_publish.py
+          sparse-checkout-cone-mode: false
+      - id: which
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/test_build_publish.py resolve
+
+  # Brings that pull request's test build in step with the pull request as it is now: one run at a
+  # time per pull request, whichever event started it.
+  reconcile:
+    needs: resolve
+    if: needs.resolve.outputs.pr != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: test-build-pr-${{ needs.resolve.outputs.pr }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            tools/test_build_publish.py
+            tools/test-build
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.resolve.outputs.pr }}
+          FLUXER_WEBHOOK: ${{ secrets.FLUXER_TEST_BUILDS_WEBHOOK }}
+        run: python3 tools/test_build_publish.py reconcile

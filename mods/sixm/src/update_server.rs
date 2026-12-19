@@ -162,6 +162,7 @@ fn hint(plan: Plan) -> Option<&'static str> {
         Plan::Reloading | Plan::Busy(_) | Plan::Have | Plan::Get => {
             "Getting the server's FasterMP build; rejoins."
         }
+        Plan::Off if super::TEST_BUILD.is_some() => "Server needs another build; this is a test build.",
         Plan::Off => "Server needs another FasterMP build; updates off.",
         Plan::NoFile => "Server needs another FasterMP build. See console.",
         Plan::TooOld => "Server's FasterMP build is too old. Ask the host.",
@@ -185,6 +186,9 @@ fn words(plan: Plan, want: u32, running: u32) -> String {
         ),
         Plan::Busy(build) => format!(
             "{asks} FasterMP is still getting build {build} for another server: join again in a moment."
+        ),
+        Plan::Off if super::TEST_BUILD.is_some() => format!(
+            "{asks} This test build can't change to build {want} by itself: join a server that takes any build, or run test-install.bat undo to go back to the release."
         ),
         Plan::Off => format!(
             "{asks} FasterMP would change to the server's build by itself, but its updates are turned off: turn them on in FasterMP's settings and join again, or pick another server."
@@ -772,7 +776,9 @@ mod tests {
             "{back}"
         );
         assert!(words(Plan::Get, running, want).contains("updates to it"));
-        assert!(words(Plan::Off, want, running).contains("turned off"));
+        // A test build says what it is instead (SIXM_TEST_BUILD at build time).
+        let off = if super::super::TEST_BUILD.is_some() { "test-install.bat undo" } else { "turned off" };
+        assert!(words(Plan::Off, want, running).contains(off));
         assert!(words(Plan::Restart, want, running).contains("Restart the game"));
     }
 

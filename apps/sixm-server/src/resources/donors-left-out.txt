@@ -1,0 +1,27 @@
+# Donors left out of the donor table (donors.json), one key a line; read by the server
+# (resources/names.rs) and by tools/model-donors.py. A live pass on 2026-12-18 put one named
+# model on each one-part donor: these 23 of 62 were never offered (the model loads, but its
+# blocks never come through the load the models change), so a model on one never grows.
+0x9eac7d739ff3fb83
+0x8a2eb2bd89a759fb
+0x215f7a807b8f7efa
+0xd566075e2fc8fec5
+0x8e0c5383949ea6be
+0xa8ab851ed0ec6067
+0x2c8cac864325590c
+0x5e8cee1a5fc79c47
+0xe5984ce07a204cb3
+0xb8a17e9daf96e43d
+0x9dfd82b9c99143c8
+0xf5b9113ad9a5f266
+0xe7edd45634b981bd
+0x2ca560ae46c1db05
+0xa7bbd4931fa56dde
+0x91fb8c015b465319
+0xfdbf7a03c8a0bc01
+0x0ddc7fd09303563f
+0x804eecc18e7dcd27
+0x7920254118425447
+0xcc635b4107b582cb
+0x98af6f1fb7f169df
+0xbae5d465c9883a86

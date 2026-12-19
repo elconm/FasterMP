@@ -4,6 +4,11 @@ services:
     build:
       context: ../../..
       dockerfile: apps/sixm-server/docker/Dockerfile
+      # What --version prints as the commit; empty falls back to git, which the
+      # build cannot see (.dockerignore keeps .git out) and so says "unknown".
+      # SIXM_GIT_COMMIT=$(git rev-parse HEAD) docker compose ... --build
+      args:
+        SIXM_GIT_COMMIT: ${SIXM_GIT_COMMIT:-}
     image: sixm-server
     container_name: sixm-server
     # Also how `restart` in the console comes back: the server exits with code 75 and this starts it again.
