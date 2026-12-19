@@ -481,6 +481,9 @@ const CALM_PER_SWEEP: usize = 8;
 /// Discovery is bounded too: a sweep looks at the nearest `SWEEP_LOOKS`
 /// officers, and at most `POSTS_MOST` posts are kept.
 const SWEEP_LOOKS: usize = 24;
+/// First-seen history is kept for the nearest this many officers, so it
+/// outlasts the shortlist but stays bounded.
+const SEEN_MOST: usize = 96;
 const POSTS_MOST: usize = 64;
 static CALM_FULL_SAID: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -492,12 +495,17 @@ enum Plan {
     Leave,
 }
 
-/// `gone` taken so far this sweep, `room` the minute's limit lets go,
-/// `calmed` calmed so far this sweep, `d` the distance to the player
-/// (negative when unread).
-fn plan(gone: usize, room: usize, calmed: usize, d: f32) -> Plan {
-    if gone < room {
+/// `gone` taken so far this sweep; `sweep` this sweep's budget and `minute`
+/// what the minute had left when the sweep began, kept apart: only once the
+/// minute is spent is anyone calmed. A sweep that has used its own budget
+/// while the minute has more leaves the rest for the next sweep (traidy2222's
+/// review). `calmed` calmed so far this sweep, `d` the distance to the
+/// player (negative when unread).
+fn plan(gone: usize, sweep: usize, minute: usize, calmed: usize, d: f32) -> Plan {
+    if gone < sweep {
         Plan::Take
+    } else if gone < minute {
+        Plan::Leave
     } else if calmed < CALM_PER_SWEEP && (0.0..=CALM_WITHIN).contains(&d) {
         Plan::Calm
     } else {
@@ -665,17 +673,22 @@ fn a_calmed_guard_is_forgotten_only_once_gone() {
 fn past_the_limit_the_nearest_within_100_m_are_calmed() {
     // Officers nearest first; the minute's limit lets two go.
     let distances = [5.0, 20.0, 60.0, 99.0, 140.0, -1.0];
-    let (room, mut gone, mut calmed) = (2, 0, 0);
+    let (minute, mut gone, mut calmed) = (2, 0, 0);
+    let sweep = sweep_room(minute);
     let plans: Vec<Plan> = distances.iter().map(|&d| {
-        let p = plan(gone, room, calmed, d);
+        let p = plan(gone, sweep, minute, calmed, d);
         if p == Plan::Take { gone += 1; }
         if p == Plan::Calm { calmed += 1; }
         p
     }).collect();
     assert_eq!(plans, [Plan::Take, Plan::Take, Plan::Calm, Plan::Calm, Plan::Leave, Plan::Leave]);
-    assert_eq!(plan(0, 0, 0, 50.0), Plan::Calm, "limit used up: calmed");
-    assert_eq!(plan(0, 6, 0, 50.0), Plan::Take, "within the limit: taken as before");
-    assert_eq!(plan(0, 0, CALM_PER_SWEEP, 50.0), Plan::Leave, "this sweep's calming used up: the next sweep");
+    assert_eq!(plan(0, 0, 0, 0, 50.0), Plan::Calm, "the minute spent: calmed");
+    assert_eq!(plan(0, 6, 40, 0, 50.0), Plan::Take, "within the limit: taken as before");
+    assert_eq!(plan(0, 0, 0, CALM_PER_SWEEP, 50.0), Plan::Leave, "this sweep's calming used up: the next sweep");
+    // The review's case: the sweep's 6 used, 34 left this minute: nobody calmed,
+    // the next sweep takes them.
+    assert_eq!(plan(6, 6, 40, 0, 10.0), Plan::Leave, "sweep budget spent, minute not: left for the next sweep");
+    assert_eq!(plan(6, 6, 6, 0, 10.0), Plan::Calm, "both spent: calmed");
 }
 
 #[test]
@@ -688,6 +701,10 @@ fn first_seen_is_kept_while_an_officer_is_there() {
     assert_eq!(seen, [(a, 1), (b, 2)], "a keeps sweep 1");
     note_seen(&mut seen, &[b], 3);
     assert_eq!(seen, [(b, 2)], "a gone: forgotten");
+    // Bounded: it holds only what it is given, at most SEEN_MOST.
+    let many: Vec<Guid> = (0..SEEN_MOST as u64).map(|i| Guid { low: 10 + i, high: 0 }).collect();
+    note_seen(&mut seen, &many, 4);
+    assert_eq!(seen.len(), SEEN_MOST);
 }
 
 #[test]
@@ -796,8 +813,13 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
     // Nearest first: when the minute's limit is reached, those close by have gone.
     let mut by_distance: Vec<(f32, Guid)> = every.iter().map(|&g| (far(g), g)).collect();
     by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let cops: Vec<Guid> = by_distance.into_iter().map(|(_, g)| g).take(SWEEP_LOOKS).collect();
-    let room = sweep_room(minute_room_now(now));
+    // Bookkeeping (first seen) covers the nearest `SEEN_MOST`, the decisions
+    // the nearest `SWEEP_LOOKS` of those.
+    let known: Vec<Guid> = by_distance.into_iter().map(|(_, g)| g).take(SEEN_MOST).collect();
+    let cops: Vec<Guid> = known.iter().copied().take(SWEEP_LOOKS).collect();
+    // The two budgets, read once and kept apart.
+    let minute = minute_room_now(now);
+    let room = sweep_room(minute);
     // Past the minute's limit nobody is taken, but guards at posts are still
     // calmed: that takes nobody.
     // Read from the game first, with POSTS not held.
@@ -828,7 +850,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
         // Noted for every officer there, not only the nearest looked at, so
         // one moving in and out of the shortlist keeps when he was first seen
         // and isn't taken for a refill.
-        note_seen(&mut p.seen, &every, sweep);
+        note_seen(&mut p.seen, &known, sweep);
         sweep
     };
     // People and cars taken this sweep: a car's police count each.
@@ -861,7 +883,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                     AtPost::Take => {}
                 }
             }
-            match plan(gone, room, calmed_now, far(g)) {
+            match plan(gone, room, minute, calmed_now, far(g)) {
                 Plan::Take => {}
                 Plan::Calm => {
                 if calm_guard(m, g, true) { calmed_now += 1; }
@@ -894,7 +916,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
             if gone + cost > room {
                 // A later sweep takes it; meanwhile one near enough is calmed.
                 if cost <= COP_SWEEP_MOST {
-                    if plan(gone, room, calmed_now, far(g)) == Plan::Calm && calm_guard(m, g, true) { calmed_now += 1; }
+                    if plan(gone, room, minute, calmed_now, far(g)) == Plan::Calm && calm_guard(m, g, true) { calmed_now += 1; }
                     continue;
                 }
             } else {
@@ -908,7 +930,7 @@ fn sweep_cops_now(m: &Mod, player: Guid) {
                 continue;
             }
         }
-        match plan(gone, room, calmed_now, far(g)) {
+        match plan(gone, room, minute, calmed_now, far(g)) {
             Plan::Take => {}
             Plan::Calm => {
                 if calm_guard(m, g, true) { calmed_now += 1; }
