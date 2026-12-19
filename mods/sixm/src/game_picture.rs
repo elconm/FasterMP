@@ -184,6 +184,12 @@ fn checks(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the game's picture store is built and as expected, so a picture
+/// put now goes in (and isn't refused for being too early).
+pub(crate) fn store_built() -> bool {
+    crate::pool::title().is_some_and(|base| checks(base).is_ok())
+}
+
 /// The texture description the game reads (14 of its 16 bytes).
 #[repr(C)]
 struct Desc {
