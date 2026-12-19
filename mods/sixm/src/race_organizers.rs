@@ -37,6 +37,16 @@ pub(crate) const CHANGE_EVERY: Duration = Duration::from_secs(1);
 /// How often one resource may change only what its people wear: they are
 /// dressed again, not made again.
 pub(crate) const DRESS_EVERY: Duration = Duration::from_millis(250);
+/// How often one resource may change only where its people walk to: they
+/// turn and go, not made again.
+pub(crate) const WALK_EVERY: Duration = Duration::from_millis(250);
+/// The farthest a placed person may be asked to walk from where it was made:
+/// it is taken away past `FAR` from there, so a walk stays well inside.
+pub(crate) const WALK_MOST: f32 = 100.0;
+/// Near enough to where it walks to: there, it stops and faces its heading.
+const WALK_THERE: f32 = 1.0;
+/// The longest a walk is given before the person stops where it got to.
+const WALK_FOR: Duration = Duration::from_secs(90);
 /// Made within this many metres of the player, taken away past `FAR`.
 const NEAR: f32 = 120.0;
 const FAR: f32 = 160.0;
@@ -828,6 +838,166 @@ pub(crate) struct Placed {
     /// Each resource's people whose clothes couldn't be put on, by place in
     /// its list: the clothes, and the key of the person's own look.
     fallen: BTreeMap<String, HashMap<usize, Fallen>>,
+    /// Each person here who was asked to walk somewhere (`walk`).
+    walking: HashMap<Guid, Walk>,
+    /// Walks whose ending the game hasn't confirmed yet, and how many times it
+    /// was tried: tried again each turn until it is, the person is confirmed
+    /// gone, or `END_TRIES` is reached.
+    ending: HashMap<Guid, u8>,
+}
+
+/// A placed person's walk: where to, when it was first seen asked to, and
+/// when it set off (none yet: still settling, or out of sight being dressed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Walk {
+    to: [f32; 3],
+    seen: Instant,
+    started: Option<Instant>,
+    done: bool,
+    /// Starts the game refused in a row.
+    tries: u8,
+}
+
+/// Starts a walk may fail in a row before it is given up (held where it is).
+const GO_TRIES: u8 = 5;
+/// Times a walk's ending is tried before it is given up (said in the log).
+const END_TRIES: u8 = 10;
+
+/// What a start leaves: set off only if the game took the walk. Refused, it
+/// waits to settle again and tries again, given up after `GO_TRIES`.
+fn after_go(w: &mut Walk, now: Instant, dispatched: bool) {
+    if dispatched {
+        w.started = Some(now);
+        w.tries = 0;
+    } else {
+        w.tries += 1;
+        w.seen = now;
+        w.done = w.tries >= GO_TRIES;
+    }
+}
+
+/// What came of ending a walk.
+#[derive(Debug, PartialEq)]
+enum Ended {
+    /// The game took it, or the person is confirmed gone: forgotten.
+    Yes,
+    /// Neither: tried again next turn.
+    Retry,
+    /// `END_TRIES` reached: forgotten, said in the log.
+    GiveUp,
+}
+
+/// `called`: the game took the call to end the walk; `exists`: whether the
+/// person is there (None: unread); `tries`: times tried before this one.
+fn ended(called: bool, exists: Option<bool>, tries: u8) -> Ended {
+    if called || exists == Some(false) {
+        Ended::Yes
+    } else if tries + 1 >= END_TRIES {
+        Ended::GiveUp
+    } else {
+        Ended::Retry
+    }
+}
+
+/// What a walk needs this turn.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Nothing: settling, out of sight, on the way, or already there.
+    Wait,
+    /// Set off (let go of where it is held, and walk).
+    Go,
+    /// There, or given up on: held where it stands, facing its heading.
+    Stop,
+}
+
+/// Whether a walk has set off and not yet stopped: the game is walking them.
+fn under_way(w: &Walk) -> bool {
+    w.started.is_some() && !w.done
+}
+
+/// The people whose walk is under way but who are no longer here: theirs is
+/// ended before the walk is forgotten.
+fn forgotten(walking: &HashMap<Guid, Walk>, here: &HashSet<Guid>) -> Vec<Guid> {
+    walking.iter().filter(|(ped, w)| !here.contains(*ped) && under_way(w)).map(|(ped, _)| *ped).collect()
+}
+
+/// Asks the game to end the walk it is doing for `ped` (freezing alone would
+/// leave the task running): whether it took the call, and whether the person
+/// is there.
+fn end_walk(m: &Mod, ped: Guid) -> (bool, Option<bool>) {
+    let exists = world::existence(m, ped);
+    let called = exists == Some(true) && world::end_tasks(m, ped).is_some();
+    (called, exists)
+}
+
+/// The step for a walk, given whether the person is in sight and how far it
+/// is from where it walks to.
+fn step(w: &Walk, now: Instant, shown: bool, gap: Option<f32>) -> Step {
+    if w.done {
+        return Step::Wait;
+    }
+    match w.started {
+        // Held first (see `Organizers::tick`), then let go: a person set off
+        // before it settled would be held again where it got to.
+        None if shown && now.saturating_duration_since(w.seen) >= SETTLE + Duration::from_millis(300) => Step::Go,
+        None => Step::Wait,
+        Some(at) if gap.is_some_and(|g| g <= WALK_THERE) || now.saturating_duration_since(at) >= WALK_FOR => Step::Stop,
+        Some(_) => Step::Wait,
+    }
+}
+
+#[test]
+fn a_walk_sets_off_once_settled_and_stops_there_or_after_a_while() {
+    let t = Instant::now();
+    let w = Walk { to: [1.0, 2.0, 3.0], seen: t, started: None, done: false, tries: 0 };
+    assert_eq!(step(&w, t, true, Some(30.0)), Step::Wait, "still settling");
+    let later = t + SETTLE + Duration::from_millis(300);
+    assert_eq!(step(&w, later, false, Some(30.0)), Step::Wait, "out of sight, being dressed");
+    assert_eq!(step(&w, later, true, Some(30.0)), Step::Go);
+    let going = Walk { started: Some(later), ..w };
+    assert_eq!(step(&going, later, true, Some(30.0)), Step::Wait);
+    assert_eq!(step(&going, later, true, None), Step::Wait, "unread: walks on");
+    assert_eq!(step(&going, later, true, Some(0.8)), Step::Stop);
+    assert_eq!(step(&going, later + WALK_FOR, true, Some(30.0)), Step::Stop, "given up on");
+    assert_eq!(step(&Walk { done: true, ..going }, later, true, Some(30.0)), Step::Wait);
+}
+
+#[test]
+fn walks_under_way_are_ended_before_they_are_forgotten() {
+    let t = Instant::now();
+    let g = |i| Guid { low: i, high: 0 };
+    let settling = Walk { to: [0.0; 3], seen: t, started: None, done: false, tries: 0 };
+    let going = Walk { started: Some(t), ..settling };
+    let there = Walk { done: true, ..going };
+    let walking: HashMap<Guid, Walk> = [(g(1), going), (g(2), going), (g(3), settling), (g(4), there)].into();
+    let here: HashSet<Guid> = [g(2)].into();
+    assert_eq!(forgotten(&walking, &here), [g(1)], "gone and walking: ended; here, not set off, or there: left");
+}
+
+#[test]
+fn a_refused_start_is_not_a_start() {
+    let t = Instant::now();
+    let mut w = Walk { to: [0.0; 3], seen: t, started: None, done: false, tries: 0 };
+    let later = t + Duration::from_secs(2);
+    after_go(&mut w, later, false);
+    assert_eq!((w.started, w.done, w.tries, w.seen), (None, false, 1, later), "not started: settles and tries again");
+    assert_eq!(step(&w, later, true, Some(30.0)), Step::Wait, "waits to settle before the next try");
+    for _ in 1..GO_TRIES {
+        after_go(&mut w, later, false);
+    }
+    assert!(w.done && w.started.is_none(), "given up after GO_TRIES: held, never counted as walking");
+    let mut ok = Walk { to: [0.0; 3], seen: t, started: None, done: false, tries: 2 };
+    after_go(&mut ok, later, true);
+    assert_eq!((ok.started, ok.tries), (Some(later), 0));
+}
+
+#[test]
+fn a_refused_ending_is_tried_again() {
+    assert_eq!(ended(true, Some(true), 0), Ended::Yes, "the game took it");
+    assert_eq!(ended(false, Some(false), 0), Ended::Yes, "confirmed gone");
+    assert_eq!(ended(false, Some(true), 0), Ended::Retry, "refused: again next turn");
+    assert_eq!(ended(false, None, 3), Ended::Retry, "unread: again next turn");
+    assert_eq!(ended(false, Some(true), END_TRIES - 1), Ended::GiveUp, "bounded");
 }
 
 /// How long a placed person's clothes may take to go on before it is made
@@ -1076,6 +1246,7 @@ impl Placed {
         race: &Organizers,
         wants: &BTreeMap<String, Vec<Want>>,
         clothes: &BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
+        walks: &BTreeMap<String, Vec<Option<[f32; 3]>>>,
         running: impl Fn(&str) -> bool,
     ) {
         for owner in wants.keys() {
@@ -1102,6 +1273,106 @@ impl Placed {
         self.by_owner.retain(|_, set| !set.idle());
         self.fallen.retain(|owner, f| self.by_owner.contains_key(owner) && !f.is_empty());
         self.dress(m, &made, clothes);
+        self.walk(m, &made, walks);
+    }
+
+    /// Walks each person here that its script asked to walk somewhere, and
+    /// forgets those gone. One asked to walk nowhere any more stops where it is.
+    fn walk(&mut self, m: &Mod, wants: &BTreeMap<String, Vec<Want>>, walks: &BTreeMap<String, Vec<Option<[f32; 3]>>>) {
+        let now = Instant::now();
+        let mut here = HashSet::new();
+        let (mut to_end, mut started) = (Vec::new(), Vec::new());
+        for (owner, set) in &self.by_owner {
+            let want = wants.get(owner).map(Vec::as_slice).unwrap_or(&[]);
+            let to = walks.get(owner).map(Vec::as_slice).unwrap_or(&[]);
+            for (i, ped) in set.peds().into_iter().enumerate() {
+                let Some(ped) = ped else { continue };
+                let heading = want.get(i).map_or(0.0, |w| w.heading);
+                let Some(target) = to.get(i).copied().flatten() else {
+                    if self.walking.remove(&ped).is_some_and(|w| under_way(&w)) {
+                        to_end.push(ped);
+                        hold(m, ped, heading);
+                    }
+                    continue;
+                };
+                here.insert(ped);
+                let fresh = Walk { to: target, seen: now, started: None, done: false, tries: 0 };
+                let w = self.walking.entry(ped).or_insert(fresh);
+                if w.to != target {
+                    // Somewhere else: off again from where it stands.
+                    *w = Walk { seen: w.seen, ..fresh };
+                }
+                let gap = game::coords(m, ped).map(|at| distance(target, at));
+                match step(w, now, !set.veiled(ped), gap) {
+                    Step::Wait => {}
+                    Step::Go => {
+                        let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(false));
+                        let to = Vector3::new(target[0], target[1], target[2]);
+                        let dispatched = world::go_to_around(m, ped, to, 1.0).is_some()
+                            || world::go_to(m, ped, to, 1.0).is_some();
+                        after_go(w, now, dispatched);
+                        if dispatched {
+                            // Its own walk now: an older ending isn't wanted.
+                            started.push(ped);
+                        } else {
+                            // Not walking: held again until the next try.
+                            hold(m, ped, heading);
+                        }
+                    }
+                    Step::Stop => {
+                        to_end.push(ped);
+                        hold(m, ped, heading);
+                        w.done = true;
+                    }
+                }
+            }
+        }
+        // Those no longer here (their script stopped, or they were made
+        // again or let go): a walk under way is ended before it is forgotten.
+        // They are not held: whoever has them now decides that.
+        to_end.extend(forgotten(&self.walking, &here));
+        self.walking.retain(|ped, _| here.contains(ped));
+        for ped in started {
+            self.ending.remove(&ped);
+        }
+        self.retry_ends(m);
+        for ped in to_end {
+            self.end(m, ped);
+        }
+    }
+
+    /// Ends `ped`'s walk once; kept in `ending` while the game hasn't
+    /// confirmed it, the person is there and `END_TRIES` isn't reached.
+    fn end(&mut self, m: &Mod, ped: Guid) -> Ended {
+        let tries = self.ending.get(&ped).copied().unwrap_or(0);
+        let (called, exists) = end_walk(m, ped);
+        let outcome = ended(called, exists, tries);
+        match outcome {
+            Ended::Yes => {
+                self.ending.remove(&ped);
+            }
+            Ended::Retry => {
+                self.ending.insert(ped, tries + 1);
+            }
+            Ended::GiveUp => {
+                self.ending.remove(&ped);
+                m.log(&format!("placed people: a walk could not be ended after {END_TRIES} tries"));
+            }
+        }
+        outcome
+    }
+
+    /// Endings not confirmed yet, tried again; one walking again (its own
+    /// new walk) is left to it.
+    fn retry_ends(&mut self, m: &Mod) {
+        let pending: Vec<Guid> = self.ending.keys().copied().collect();
+        for ped in pending {
+            if self.walking.get(&ped).is_some_and(under_way) {
+                self.ending.remove(&ped);
+            } else {
+                self.end(m, ped);
+            }
+        }
     }
 
     /// Dresses each person here that has clothes of its script's, and
@@ -1197,11 +1468,24 @@ impl Placed {
 
     /// Everyone's people given up: a server left.
     pub(crate) fn clear(&mut self, m: &Mod) {
+        self.end_walks(m);
         for set in self.by_owner.values_mut() {
             set.clear(m);
         }
         self.fallen.clear();
         self.undress();
+    }
+
+    /// Every walk under way ended and all walks forgotten: nothing is left
+    /// walking for a turn that may not come.
+    fn end_walks(&mut self, m: &Mod) {
+        let under: Vec<Guid> = forgotten(&self.walking, &HashSet::new());
+        self.walking.clear();
+        let pending: HashSet<Guid> = self.ending.keys().copied().chain(under).collect();
+        // Tried up to END_TRIES times now: there may be no later turn.
+        for ped in pending {
+            while self.end(m, ped) == Ended::Retry {}
+        }
     }
 
     /// Nothing more goes on the people that are going.
@@ -1214,6 +1498,7 @@ impl Placed {
 
     /// FasterMP unloading: no turn comes after this.
     pub(crate) fn unload(&mut self, m: &Mod) {
+        self.end_walks(m);
         for set in self.by_owner.values_mut() {
             set.unload(m);
         }
