@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_net::{Client, EntityRef, Event, Identity, Impact, ImpactKind, NO_SEAT, PlayerState, flags};
+use larp_net::{Client, EntityRef, Event, Identity, Impact, ImpactKind, NO_SEAT, ObjectKind, PlayerState, flags};
 
 const MAGIC: &[u8; 4] = b"SXB1";
 const T_HELLO: u8 = 1;
@@ -21,6 +21,10 @@ const T_STATUS: u8 = 3;
 const T_PEER: u8 = 4;
 const T_LEFT: u8 = 5;
 const T_KNOCK: u8 = 6;
+/// LOOK (outfits agent, M15b46): bridge -> PS5, what player `id` wears: u32 id, u64 model, u32 preset (0 none),
+/// u8 n, n x (u32 item, u32 variant; 0 = the item's base). From FasterMP `Look` items + `LookVariants` pairs.
+/// Sent when it changes and again every 5 s; older Duo builds ignore the type.
+const T_LOOK: u8 = 15; // 13 is the PS5 mic, 14 SPEAK
 const STATE_LEN: usize = 96;
 
 /// Set by SIGINT/SIGTERM: say goodbye to the server instead of lingering until its timeout.
@@ -37,6 +41,7 @@ macro_rules! log { ($($a:tt)*) => { println!("{} {}", crate::stamp(), format!($(
 
 mod companion;
 mod host;
+mod nui_menu; // M15b50m
 #[cfg(any(feature = "voice", feature = "voice-link"))]
 mod voice;
 #[cfg(not(any(feature = "voice", feature = "voice-link")))]
@@ -125,11 +130,30 @@ fn pad_presses(wire: &mut u32, p: u32) -> u32 {
     pressed
 }
 
-struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, ps5_voice: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
+struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, ps5_voice: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf, pnut: wire::Pnut }
+
+/// M15b51m: what this program is, in Hello (`client`) and the join event.
+pub const CLIENT: &str = "sixm-ps5-bridge M15b56 (FasterMP 195)";
+const TAG: &str = " [PS5]";
+/// M15b51m: the player name with " [PS5]" on the end, always, so every server's join log ("#N name (key) in") shows a
+/// PS5 player. The base is cut on a character so the whole fits the server's 32 (it trims, drops control characters,
+/// and keeps 32); a tag the player typed already isn't doubled.
+fn ps5_name(name: &str) -> String {
+    let mut base: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+    loop {
+        let low = base.to_ascii_lowercase();
+        let t = low.trim_end();
+        let cut = ["[ps5]", "(ps5)"].iter().find(|x| t.ends_with(*x)).map(|x| t.len() - x.len());
+        match cut { Some(n) => { base.truncate(n); base = base.trim_end().to_string(); } None => break }
+    }
+    let base: String = base.chars().take(32 - TAG.chars().count()).collect();
+    let base = base.trim_end();
+    format!("{}{TAG}", if base.is_empty() { "Player" } else { base })
+}
 
 fn args() -> Result<Args, String> {
     let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, ps5_voice: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
-        companion: Some("0.0.0.0:30182".into()), list: larp_net::list::DEFAULT_LIST.into(), cache: "resources-cache".into() };
+        companion: Some("0.0.0.0:30182".into()), list: larp_net::list::DEFAULT_LIST.into(), cache: "resources-cache".into(), pnut: wire::Pnut::default() };
     let mut it = arg_list().into_iter();
     while let Some(x) = it.next() {
         let mut val = || it.next().ok_or(format!("{x} needs a value"));
@@ -138,6 +162,7 @@ fn args() -> Result<Args, String> {
             "--key" => a.key = val()?.into(),
             "--listen" => a.listen = val()?,
             "--fp" => a.fp = Some(val()?),
+            "--pnut" => a.pnut = wire::Pnut::parse(&val()?)?, // M15b50-pnut
             "--ps5" => { let v = val()?; let v = if v.contains(':') { v } else { format!("{v}:30181") }; a.ps5 = Some(v.parse().map_err(|_| "bad --ps5")?) }
             "--build" => a.build = Some(val()?.parse().map_err(|_| "bad --build")?),
             "--companion" => a.companion = Some(val()?),
@@ -159,6 +184,7 @@ fn args() -> Result<Args, String> {
         }
     }
     if a.server.is_empty() { return Err("no server given".into()); }
+    a.name = ps5_name(&a.name); // M15b51m: always marked, whatever the args say
     // "auto": this machine's own network address (on the PS5: the loader's relay treats 127.0.0.1 as the game,
     // so the bridge knocks on the console's LAN address instead; the packets never leave the console)
     if a.listen.starts_with("auto") || a.ps5.is_none() && cfg!(feature = "ps5") {
@@ -272,11 +298,12 @@ fn main() {
     #[cfg(feature = "ps5")]
     ps5_setup();
     let started = Instant::now();
+    let _ = larp_net::CLIENT.set(CLIENT.to_string()); // M15b51m
     let a = match args() {
         Ok(a) => a,
         Err(e) => {
             if !e.is_empty() { eprintln!("{e}"); }
-            eprintln!("usage: sixm-ps5-bridge <server ip[:port]> [--name PS5] [--key ps5.key] [--listen 0.0.0.0:30180] [--fp FINGERPRINT] [--build N] [--ps5 IP[:30181]]\n       [--companion 0.0.0.0:30182 | --no-companion] [--list URL] [--cache resources-cache]\n       [--feed] [--open-mic]");
+            eprintln!("usage: sixm-ps5-bridge <server ip[:port]> [--name PS5] [--key ps5.key] [--listen 0.0.0.0:30180] [--fp FINGERPRINT] [--build N] [--ps5 IP[:30181]]\n       [--companion 0.0.0.0:30182 | --no-companion] [--list URL] [--cache resources-cache]\n       [--feed] [--open-mic] [--pnut hits,world,cars,swings,punch,gate,mode,summon|all]");
             std::process::exit(2);
         }
     };
@@ -312,10 +339,13 @@ fn main() {
     let (mut server, mut server_fp) = (a.server.clone(), a.fp.clone());
     let mut client = join(&a, &server, server_fp.as_deref());
     let mut rejoin_at: Option<Instant> = None;
+    let mut told: Option<u32> = None; // M15b51m: the id the join event was sent for
 
     // M15: the server's client scripts run here (host.rs); the companion page
     // (companion.rs) gives the player a keyboard, the server browser and the log.
     let mut host = host::Host::new(a.cache.clone());
+    let caps_file = std::path::PathBuf::from("caps.txt"); // M15b49m: the working folder (on the PS5 /data/sixm-bridge)
+    host.set_server(&caps_file, &server);
     let page = a.companion.as_deref().and_then(|addr| match self_update::retry(|| companion::start(addr)) {
         Ok((p, tok)) => {
             // the address the PS5's network reaches this laptop on (no packet is sent: a UDP connect only picks a route)
@@ -356,6 +386,18 @@ fn main() {
     let mut was_dead = false;
     let mut hits_in = 0u64;
     let mut hits_out = 0u64;
+    // M15b50-pnut (PNUT's The Block ports, each only with its --pnut word)
+    let pn = a.pnut;
+    let mut own_vehicles: HashSet<u32> = HashSet::new();
+    let mut last_world = Instant::now() - Duration::from_secs(10);
+    let mut my_swing: Option<Instant> = None;
+    let mut own_at: Option<([f32; 3], u16, Instant)> = None;
+    let mut last_punch: HashMap<u32, Instant> = HashMap::new();
+    let mut last_swing: HashMap<u32, Instant> = HashMap::new();
+    let mut hit_gate = wire::HitGate::default();
+    let mut said_mode = false;
+    let (mut swings_out, mut punches, mut hits_refused) = (0u32, 0u32, 0u32);
+    if pn.hits || pn.world || pn.cars || pn.swings || pn.punch || pn.gate || pn.mode || pn.summon { log!("pnut ports on: {pn:?}"); }
     // voice: push-to-talk is the PS5 touchpad held (see PROTOCOL.md), or the companion page button
     let mut voice = voice::Voice::new();
     let mut page_talk = companion::TalkLease::default();
@@ -368,6 +410,7 @@ fn main() {
     let mut ps5_seen = Instant::now() - Duration::from_secs(60);
     let mut ps5_was_live = false;
     let mut sent_to_ps5: HashMap<u32, u32> = HashMap::new(); // id -> last seq relayed
+    let mut sent_look: HashMap<u32, (u64, Instant)> = HashMap::new(); // LOOK: id -> (content hash, sent at)
     let mut known: HashSet<u32> = HashSet::new();
     let mut from_ps5 = 0u64;
     let mut to_ps5 = 0u64;
@@ -442,7 +485,7 @@ fn main() {
                 voice::from_ps5(&b[8..]);
                 continue;
             }
-            if !matches!(b[4], T_HELLO | T_STATE | wire::T_PAD | wire::T_HIT | wire::T_TEXT) {
+            if !matches!(b[4], T_HELLO | T_STATE | wire::T_PAD | wire::T_HIT | wire::T_TEXT) && !(b[4] == wire::T_SWING && pn.swings) {
                 if unknown_logged.insert(b[4]) { log!("PS5 sent unknown type {} (logged once)", b[4]); }
                 dropped += 1;
                 continue;
@@ -481,6 +524,7 @@ fn main() {
                             last_hit = None;
                         }
                         was_dead = dead;
+                        own_at = Some((s.pos, s.flags, Instant::now()));
                         host.set_own(s.pos, s.heading);
                         client.send_state(s);
                     }
@@ -510,12 +554,45 @@ fn main() {
                         }
                     }
                 }
+                wire::T_SWING => {
+                    // M15b50-pnut: our player swung a fist: the server tells the others (Melee), at most one in 400 ms
+                    if let Some(target) = wire::get_swing(&b[5..n]) {
+                        if my_swing.is_none_or(|at| at.elapsed() >= Duration::from_millis(400)) && client.joined() {
+                            my_swing = Some(Instant::now());
+                            client.melee(target);
+                            swings_out += 1;
+                            if swings_out <= 10 { log!("PS5 swings (at {target:?})"); }
+                            // punch: 30 points when the server's own last positions put both within 4.5 m, once in 0.7 s per target
+                            if let (true, Some(t)) = (pn.punch, target) {
+                                let lands = {
+                                    let view = client.view();
+                                    let tgt = view.players.contains_key(&t).then(|| view.states.get(&t)).flatten();
+                                    wire::punch_lands(own_at.map(|(p, f, at)| (p, f, at.elapsed().as_millis())),
+                                        tgt.map(|(s, at)| (s.pos, s.flags, s.health, at.elapsed().as_millis())), 4.5)
+                                        .and_then(|d| tgt.map(|(s, _)| (s.pos, d)))
+                                };
+                                if let Some((at, dist)) = lands {
+                                    if last_punch.get(&t).is_none_or(|x| x.elapsed() >= Duration::from_millis(700)) {
+                                        last_punch.insert(t, Instant::now());
+                                        client.impact(Impact::hit(t, ImpactKind::Melee, 30, 0, at));
+                                        punches += 1;
+                                        if punches <= 20 { log!("PS5 punch hits #{t} for 30 ({dist:.1} m)"); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 wire::T_HIT => {
                     if let Some(h) = wire::get_hit(&b[5..]) {
-                        let here = client.view().players.contains_key(&h.target);
-                        if here {
+                        let (here, me) = { let v = client.view(); (v.players.contains_key(&h.target), v.id) };
+                        // M15b50-pnut gate: not on ourselves, not while dead, rate-limited, bullets at most 250, weapon 0
+                        let ok = !pn.gate || (Some(h.target) != me && !own_at.is_some_and(|(_, f, _)| f & flags::DEAD != 0) && hit_gate.admit(h.target, h.kind, Instant::now()));
+                        if !ok && hits_refused < 10 { hits_refused += 1; log!("PS5 hit on #{} refused (us, dead, or too fast)", h.target); }
+                        if here && ok {
                             let kind = match h.kind { 0 => ImpactKind::Melee, 1 => ImpactKind::Bullet, 2 => ImpactKind::Vehicle, 4 => ImpactKind::Explosion, _ => ImpactKind::Other };
-                            let mut imp = Impact::hit(h.target, kind, h.damage, h.weapon, h.at);
+                            let (dmg, weapon) = if pn.gate { (wire::HitGate::points(h.kind, h.damage), 0) } else { (h.damage, h.weapon) };
+                            let mut imp = Impact::hit(h.target, kind, dmg, weapon, h.at);
                             imp.bone = h.bone;
                             client.impact(imp);
                             hits_out += 1;
@@ -533,9 +610,55 @@ fn main() {
         #[cfg(not(feature = "ps5"))]
         let _ = got_any;
         stage(3);
+        if pn.mode && !said_mode && client.joined() {
+            said_mode = true; // M15b50-pnut: the server moves (/tp, /summon) only players whose game says free roam
+            client.emit("sixm:mode", vec![false.into()]);
+            log!("told the server our game is in free roam");
+        }
         for e in client.events() {
             log!("{e}");
             host.event(&client, &e);
+            // M15b50-pnut: an admin summoned our player to another one: the PS5 goes there (CMD 2, the server-fx teleport)
+            if let (true, Event::Script { name, args }) = (pn.summon, &e) {
+                if name == "moderation:move" && args.first().and_then(|a| a.as_str()) == Some("summon") {
+                    let to = args.get(3).and_then(|a| a.as_u64()).and_then(|t| u32::try_from(t).ok());
+                    let at = to.and_then(|t| client.view().states.get(&t).map(|(s, _)| s.pos));
+                    match (at, ps5) {
+                        (Some(p), Some(addr)) if p.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) && p[2] > -300.0 && p[2] < 3000.0 => {
+                            for d in wire::to_ps5(&mut serials, &host::ToPs5::Teleport([p[0] + 2.0, p[1], p[2] + 0.5])) { let _ = sock.send_to(&d, addr); }
+                            log!("summoned to #{}: teleporting the PS5 there", to.unwrap_or(0));
+                        }
+                        _ => log!("a summon of the PS5 player could not be followed"),
+                    }
+                }
+            }
+            // M15b50-pnut: a vehicle the server made for our player: only our game can make it (CMD 5), and remove it (CMD 6)
+            if pn.cars {
+                if let Event::Object(o) = &e {
+                    if o.kind == ObjectKind::Vehicle && o.tag == 0 && Some(o.owner) == client.view().id {
+                        if let Some(to) = ps5 {
+                            let _ = sock.send_to(&wire::spawn_vehicle(o.id, o.model, o.pos, o.heading, o.auto_place), to);
+                            own_vehicles.insert(o.id);
+                            log!("told the PS5 to create vehicle {} ({:x})", o.id, o.model);
+                        }
+                    }
+                }
+                if let Event::Removed(id) = &e {
+                    if own_vehicles.remove(id) {
+                        if let Some(to) = ps5 { let _ = sock.send_to(&wire::remove_vehicle(*id), to); }
+                        log!("told the PS5 to remove vehicle {id}");
+                    }
+                }
+            }
+            // M15b50-pnut: a player we show swung: the PS5 plays it on their puppet (CMD 8), one in 150 ms per player
+            if let (true, Event::Melee { from, target }) = (pn.swings, &e) {
+                if let Some(to) = ps5 {
+                    if known.contains(from) && last_swing.get(from).is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+                        last_swing.insert(*from, Instant::now());
+                        let _ = sock.send_to(&wire::swing(*from, *target), to);
+                    }
+                }
+            }
             // a hit on our player: the PS5 applies it to its own character
             if let Event::Impact { from, impact } = &e {
                 if impact.target == EntityRef::Player(client.view().id.unwrap_or(u32::MAX)) && impact.damage > 0 {
@@ -543,7 +666,8 @@ fn main() {
                     hits_in += 1;
                     if let Some(to) = ps5 {
                         let kind = match impact.kind { ImpactKind::Melee => 0, ImpactKind::Bullet => 1, ImpactKind::Vehicle => 2, ImpactKind::Push => 3, ImpactKind::Explosion => 4, ImpactKind::Other => 5 };
-                        let _ = sock.send_to(&wire::damage(*from, impact.damage, impact.weapon, impact.bone, kind), to);
+                        let d = if pn.hits { wire::damage30(*from, impact.damage, impact.weapon, impact.bone, kind) } else { wire::damage(*from, impact.damage, impact.weapon, impact.bone, kind) };
+                        let _ = sock.send_to(&d, to);
                     }
                 }
             }
@@ -588,12 +712,22 @@ fn main() {
             sent_to_ps5.clear();
             host.stop_all();
             client = join(&a, &server, server_fp.as_deref());
+            said_mode = false; // M15b50-pnut
+            host.set_server(&caps_file, &server); // M15b50m: caps.txt again on every rejoin
+            told = None;
             page_talk.clear();
             hot_mic = false;
         }
 
         stage(5);
         let view = client.view();
+        // M15b51m: once a join: an event whose name says PS5. A stock server with no resource listening logs it
+        // ("#N sent event sixm:client:ps5, which no resource listens for"), so owners see it even where character
+        // names or Fluxer replace the player's name; a resource may listen (net.on) and get {platform, client}.
+        if view.id.is_some() && told != view.id {
+            told = view.id;
+            client.emit("sixm:client:ps5", vec![serde_json::json!({"platform": "ps5", "client": CLIENT})]);
+        }
         if last_ping.elapsed() > Duration::from_secs(5) {
             last_ping = Instant::now();
             for id in view.players.keys() { client.ping(*id); }
@@ -631,6 +765,31 @@ fn main() {
                 put_state(&mut b, state);
                 if sock.send_to(&b, to).is_ok() { to_ps5 += 1; }
             }
+            // LOOK: their outfit (items + named variants), on change and every 5 s
+            for (id, items) in &view.looks {
+                if Some(*id) == view.id || !view.players.contains_key(id) || items.is_empty() { continue; }
+                let lv = view.look_variants.get(id);
+                let model = lv.map(|v| v.model).unwrap_or(0);
+                let preset = lv.and_then(|v| v.preset).unwrap_or(0);
+                let mut b = header(T_LOOK);
+                b.extend_from_slice(&id.to_le_bytes());
+                b.extend_from_slice(&model.to_le_bytes());
+                b.extend_from_slice(&preset.to_le_bytes());
+                let n = items.len().min(40);
+                b.push(n as u8);
+                for item in &items[..n] {
+                    let var = lv.and_then(|v| v.pairs.iter().find(|p| p.0 == *item)).map(|p| p.1).unwrap_or(0);
+                    b.extend_from_slice(&item.to_le_bytes());
+                    b.extend_from_slice(&var.to_le_bytes());
+                }
+                let h = b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
+                if sent_look.get(id).is_some_and(|(old, at)| *old == h && at.elapsed() < Duration::from_secs(5)) { continue; }
+                if sock.send_to(&b, to).is_ok() {
+                    if sent_look.get(id).is_none_or(|(old, _)| *old != h) { log!("LOOK #{id}: {n} items, model {model:#x}, preset {preset:#x}"); }
+                    sent_look.insert(*id, (h, Instant::now()));
+                }
+            }
+            sent_look.retain(|id, _| view.players.contains_key(id));
             // departures
             let now: HashSet<u32> = view.players.keys().copied().collect();
             for gone in known.difference(&now) {
@@ -640,6 +799,11 @@ fn main() {
                 sent_to_ps5.remove(gone);
             }
             known = now;
+            // M15b50-pnut: the server's clock, weather and traffic, four times a second (CMD 7)
+            if pn.world && last_world.elapsed() >= Duration::from_millis(250) {
+                last_world = Instant::now();
+                if let Some(w) = view.world_now() { let _ = sock.send_to(&wire::world(&w), to); }
+            }
             if last_status.elapsed() > Duration::from_secs(1) {
                 last_status = Instant::now();
                 let mut b = header(T_STATUS);
@@ -707,6 +871,8 @@ fn main() {
                                 hot_mic = false;
                                 server = addr;
                                 server_fp = fp;
+                                host.set_server(&caps_file, &server); // M15b49m
+                                told = None;
                                 rejoin_at = None;
                                 notices.push_back(format!("joining {server}"));
                             }
@@ -830,7 +996,7 @@ fn main() {
                 let rtt = view.ping_of(p.id).map(|d| format!(" rtt {:.0}ms", d.as_secs_f64() * 1000.0)).unwrap_or_default();
                 format!("#{} {} [{st}{rtt}]", p.id, p.name)
             }).collect();
-            log!("status: joined={} me=#{} server rtt {} | PS5 {} (states in {from_ps5}, out {to_ps5}, dropped {dropped}, hits in {hits_in} out {hits_out}, voice sent {} heard {} devices {:?}) | scripts: {} | players: {}",
+            log!("status: joined={} me=#{} server rtt {} | PS5 {} (states in {from_ps5}, out {to_ps5}, dropped {dropped}, hits in {hits_in} out {hits_out} (pnut swings {swings_out} punches {punches}), voice sent {} heard {} devices {:?}) | scripts: {} | players: {}",
                 client.joined(), view.id.unwrap_or(0),
                 view.server_rtt.map(|d| format!("{:.1}ms", d.as_secs_f64() * 1000.0)).unwrap_or("?".into()),
                 if ps5_live { "linked" } else { "not linked" }, voice.sent, voice.heard, voice.devices(), host.running().join(","), if peers.is_empty() { "none".into() } else { peers.join("; ") });
@@ -927,6 +1093,24 @@ mod tests {
         // PAD goes quiet with the button down (the held state expires elsewhere), then comes back still down
         assert_eq!(pad_presses(&mut wire, 0x800), 0);
         assert_eq!(pad_presses(&mut wire, 0x880), 0x080);
+    }
+
+    #[test]
+    fn the_name_always_says_ps5() {
+        use super::ps5_name as n;
+        assert_eq!(n("PS5"), "PS5 [PS5]");
+        assert_eq!(n("  Sam  "), "Sam [PS5]");
+        assert_eq!(n("Sam [PS5]"), "Sam [PS5]");
+        assert_eq!(n("Sam [ps5] (PS5)"), "Sam [PS5]");
+        assert_eq!(n(""), "Player [PS5]");
+        assert_eq!(n("[PS5]"), "Player [PS5]");
+        let long = n(&"é".repeat(40));
+        assert_eq!(long.chars().count(), 32);
+        assert!(long.ends_with(" [PS5]"));
+        // what the server keeps (trim, no control characters, 32) still ends in the tag
+        let kept: String = long.trim().chars().filter(|c| !c.is_control()).take(32).collect();
+        assert_eq!(kept, long);
+        assert_eq!(n("abcdefghijklmnopqrstuvwxy       z"), "abcdefghijklmnopqrstuvwxy [PS5]");
     }
 
     #[test]

@@ -259,6 +259,8 @@ struct Shared {
     placed_peds: BTreeMap<String, Vec<crate::race_organizers::Want>>,
     /// The look of each person a resource placed, in its order (`peds.presets`).
     placed_looks: BTreeMap<String, Vec<Option<u32>>>,
+    /// How each of them is doing (`peds.states`).
+    placed_states: BTreeMap<String, Vec<crate::race_organizers::PlacedState>>,
     /// The clothes of each person a resource placed, in its order (`items`).
     placed_clothes: BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
     placed_dressed: BTreeMap<String, std::time::Instant>,
@@ -397,6 +399,7 @@ impl Shared {
         self.release_input(owner);
         self.map_marks.remove(owner);
         self.map_numbers.release(owner);
+        crate::map_icons::release(owner);
         self.release_peds(owner);
 
         crate::labels::release(owner);
@@ -426,6 +429,7 @@ impl Shared {
         self.placed_changed.remove(owner);
         self.placed_clothes.remove(owner);
         self.placed_dressed.remove(owner);
+        self.placed_states.remove(owner);
     }
 
     /// How many people the resources other than `owner` ask for.
@@ -667,6 +671,33 @@ fn ctrl_v_types_the_clipboard_and_nothing_else_reads_it() {
     assert_eq!(with_paste("a\u{16}".into(), || None), "a", "no text there");
 }
 
+/// Register a PNG declared in this resource's files. Returns a sprite for
+/// map.marks, or nil and a reason so the caller can use a built-in sprite.
+fn map_icon(vm: &Vm, files: std::collections::BTreeMap<String, String>, supported: bool) -> Result<(), String> {
+    let owner = vm.name().to_owned();
+    vm.function("map", "icon", move |_, (name, path): (String, Option<String>)| {
+        use base64::Engine as _;
+        let Some(path) = path else {
+            crate::map_icons::remove(&owner, &name);
+            return Ok((None, None));
+        };
+        if !supported { return Ok((None, Some("map icons are unavailable".to_owned()))); }
+        if !path.to_ascii_lowercase().ends_with(".png") || path.contains("..") || path.contains(':') || path.starts_with('/') || path.contains('\\') {
+            return Ok((None, Some("use a declared resource PNG path".to_owned())));
+        }
+        let Some(data) = files.get(&path) else { return Ok((None, Some("PNG is not in this resource's files".to_owned()))); };
+        if data.len() > 409_600 { return Ok((None, Some("PNG exceeds 300 KiB".to_owned()))); }
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok((None, Some("invalid PNG encoding".to_owned()))),
+        };
+        match crate::map_icons::set(&owner, &name, &bytes) {
+            Ok(sprite) => Ok((Some(sprite), None)),
+            Err(why) => Ok((None, Some(why))),
+        }
+    })
+}
+
 /// `map.marks(list)`: this resource's marks on the map, a list of
 /// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
 /// also stand as the game's checkpoint beam). Nil or an empty list takes them
@@ -726,7 +757,12 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
         }
         let mut sh = place_shared.borrow_mut();
         let now = std::time::Instant::now();
-        if sh.placed_peds.get(&owner).map_or(want.is_empty(), |old| *old == want) {
+        let same = |old: &Vec<org::Want>| org::same_people(old, &want);
+        if sh.placed_peds.get(&owner).map_or(want.is_empty(), same) {
+            // Facing another way: turned where they stand, as often as asked.
+            if let Some(old) = sh.placed_peds.get_mut(&owner) {
+                *old = want;
+            }
             // The same people: only what they wear may have changed. They
             // are dressed again, not made again, a few times a second at most.
             if sh.placed_clothes.get(&owner).map_or(true, |old| *old == clothes) {
@@ -749,6 +785,8 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             return Ok((false, Some("changed less than a second ago")));
         }
         sh.placed_changed.insert(owner.clone(), now);
+        // What is known is of the people before.
+        sh.placed_states.remove(&owner);
         if want.is_empty() {
             sh.placed_peds.remove(&owner);
             sh.placed_clothes.remove(&owner);
@@ -770,6 +808,27 @@ fn placed_peds(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result
             }
         }
         Ok(t)
+    })?;
+    let (states_shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("peds", "states", move |lua, ()| {
+        let (states, missing) = (lua.create_table()?, lua.create_table()?);
+        let sh = states_shared.borrow();
+        // Those just asked for have no state before the next frame.
+        let asked = sh.placed_peds.get(&owner).map_or(0, Vec::len);
+        let known = sh.placed_states.get(&owner).map(Vec::as_slice).unwrap_or(&[]);
+        for i in 0..asked {
+            let (state, unknown) = match known.get(i) {
+                Some(org::PlacedState::Here) => ("here", None),
+                Some(org::PlacedState::Failed(look)) => ("failed", look.as_ref().map(|l| &l.unknown)),
+                Some(org::PlacedState::Waiting) | None => ("waiting", None),
+            };
+            states.raw_set(i + 1, state)?;
+            match unknown {
+                Some(u) => missing.raw_set(i + 1, u.iter().map(|p| format!("{p:08x}")).collect::<Vec<_>>())?,
+                None => missing.raw_set(i + 1, false)?,
+            }
+        }
+        Ok((states, missing))
     })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("peds", "clear", move |_, ()| {
@@ -1213,7 +1272,15 @@ fn screen_fade(
     shared: &Rc<RefCell<Shared>>,
     now: Rc<dyn Fn() -> f64>,
     can_draw: fn() -> bool,
+    shown: fn() -> bool,
 ) -> Result<(), String> {
+    // `screen.faded()`: this resource's own cover as it is drawn now, how
+    // dark (0 to 1) and where it is going. Nothing while nothing is drawn:
+    // before the first frame, or once drawing failed.
+    let (faded, owner, clock) = (shared.clone(), vm.name().to_owned(), now.clone());
+    vm.function("screen", "faded", move |_, ()| {
+        Ok(if shown() { faded.borrow().fades.state(&owner, clock()) } else { (0.0, 0.0) })
+    })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("screen", "fade", move |_, (to, ms): (f64, f64)| {
         let (to, ms) = fade_args(to, ms).map_err(mlua::Error::runtime)?;
@@ -1975,6 +2042,8 @@ struct Runtime {
     race_organizers: crate::race_organizers::Organizers,
     /// The people the other resources placed, a set for each.
     placed_peds: crate::race_organizers::Placed,
+    /// Whether the looks the FasterMP before this one left were taken over.
+    looks_adopted: bool,
     /// The game prompt shown for the race resource (handle, words), and how
     /// the focused organizer was last seen.
     race_prompt: Option<(i32, (String, u32))>,
@@ -2394,11 +2463,23 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
-            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
-            let mine = crate::race::merged(&s.map_marks);
+            crate::map_icons::tick(m);
+            let mut race_marks = s.race_marks.clone();
+            crate::map_icons::resolve(crate::race::RESOURCE, &mut race_marks);
+            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &race_marks);
+            let mut by_resource = s.map_marks.clone();
+            for (owner, marks) in &mut by_resource {
+                crate::map_icons::resolve(owner, marks);
+            }
+            let mine = crate::race::merged(&by_resource);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.map_numbers.tick(m, &s.map_numbers);
+            if !std::mem::replace(&mut rt.looks_adopted, true) {
+                crate::tailor::adopt(m);
+            }
             rt.race_organizers.see(rt.placed_peds.others());
+            let placed = || s.placed_peds.values().flatten().chain(&s.race_organizers);
+            crate::tailor::tick(m, |key| placed().any(|w| w.look == Some(key)));
 
             rt.markers.step(m, &s.markers);
             crate::script_lights::step(m, s.view.as_deref(), &s.lights);
@@ -2407,9 +2488,11 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, running);
         }
         let looks = rt.placed_peds.looks(crate::outfit::preset_of);
+        let states = rt.placed_peds.states();
         {
             let mut s = rt.shared.borrow_mut();
             s.placed_looks = looks;
+            s.placed_states = states;
             if let Some(car) = s.race_seat.take() {
                 // Out of the race (left, finished): a move to its grid not
                 // yet started never comes.
@@ -2553,6 +2636,7 @@ pub fn stop_all(m: &Mod) {
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
         rt.map_numbers.clear(m);
+        crate::map_icons::release_all();
         crate::labels::release_all();
 
         rt.shared.borrow_mut().markers.release_all();
@@ -2601,9 +2685,11 @@ pub fn stop_all(m: &Mod) {
 /// FasterMP unloading: every resource stopped, and nothing left for a next tick.
 pub fn unload(m: &Mod) {
     stop_all(m);
+    crate::map_icons::finish(m);
     with_rt(|rt| {
         rt.race_organizers.unload(m);
         rt.placed_peds.unload(m);
+        crate::tailor::unload(m);
         crate::ped_hide::unload(m);
     });
     crate::hide_nudity::unload(m);
@@ -3019,6 +3105,7 @@ impl Runtime {
         // Its map marks go with it; the next tick takes them off the map.
         s.map_marks.remove(name);
         s.map_numbers.release(name);
+        crate::map_icons::release(name);
         // So do the people it placed: those that have stood their time at
         // once, the rest as they come.
         s.release_peds(name);
@@ -3896,6 +3983,10 @@ impl Runtime {
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
         map_numbers(vm, &self.shared, crate::map_numbers::supported(m))?;
+        // Only the PNGs: a bundle can also carry megabytes of models.
+        let pngs = b.files.iter().filter(|(p, _)| p.to_ascii_lowercase().ends_with(".png")).map(|(p, d)| (p.clone(), d.clone())).collect();
+        map_icon(vm, pngs, crate::race::supported(m)
+            && crate::MAP_ICON_HOST_SUPPORTED.load(std::sync::atomic::Ordering::Acquire))?;
         placed_peds(vm, &self.shared, crate::race::supported(m))?;
 
         label_calls(vm)?;
@@ -3912,7 +4003,7 @@ impl Runtime {
         seat_leave(vm, m)?;
 
         let clock = m.clone();
-        screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade)?;
+        screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade, crate::ui::fade_shown)?;
         screen_effects(vm, &self.shared, crate::screen_fx::supported(m))?;
 
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
@@ -4721,11 +4812,67 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         let k = key("map.loaded", part)?;
         Ok(mm.call(n::IS_IPL_ACTIVE_HASH, &Args::new().u64(k)).is_some_and(|r| r.bool()))
     })?;
+    let mm = m.clone();
+    vm.function("map", "waypoint", waypoint_fn(move |place| match place {
+        Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
+        None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+    }))?;
     Ok(())
 }
 
+/// `map.waypoint` as Lua calls it: the arguments are checked as they came,
+/// before `set` touches the waypoint, so a stray nil or extra argument
+/// raises instead of clearing or moving the player's waypoint.
+fn waypoint_fn(set: impl Fn(Option<(f32, f32, f32)>) -> bool) -> impl Fn(&Lua, Variadic<Value>) -> mlua::Result<bool> {
+    move |_, args| Ok(set(waypoint_place(&args).map_err(mlua::Error::runtime)?))
+}
+
+/// `map.waypoint(x, y, z)` sets the player's waypoint, as a click on the
+/// pause map does, so the game draws its GPS route there; `map.waypoint()`
+/// takes it away. Exactly three numbers or nothing: no nil, string or extra.
+fn waypoint_place(args: &[Value]) -> Result<Option<(f32, f32, f32)>, &'static str> {
+    let num = |v: &Value| match *v {
+        Value::Integer(i) => Some(i as f64),
+        Value::Number(n) => Some(n),
+        _ => None,
+    }.filter(|n| n.is_finite() && n.abs() < 100_000.0);
+    match args {
+        [] => Ok(None),
+        [x, y, z] => match (num(x), num(y), num(z)) {
+            (Some(x), Some(y), Some(z)) => Ok(Some((x as f32, y as f32, z as f32))),
+            _ => Err("map.waypoint: x, y and z, or nothing"),
+        },
+        _ => Err("map.waypoint: x, y and z, or nothing"),
+    }
+}
+
+#[test]
+fn map_waypoint_leaves_the_waypoint_alone_on_a_bad_call() {
+    // The registered function itself, with `set` recording what the game would get.
+    use std::{cell::RefCell, rc::Rc};
+    let lua = Lua::new();
+    let waypoint = Rc::new(RefCell::new(Some((1., 2., 3.))));
+    let w = waypoint.clone();
+    let f = lua.create_function(waypoint_fn(move |place| { *w.borrow_mut() = place; true })).unwrap();
+    lua.globals().set("waypoint", f).unwrap();
+    let call = |src: &str| lua.load(src).eval::<bool>();
+    assert_eq!(call("return waypoint(-1731, -3975.8, 0.4)").unwrap(), true);
+    assert_eq!(*waypoint.borrow(), Some((-1731., -3975.8, 0.4)));
+    for bad in [
+        "waypoint(nil)", "waypoint(nil, nil, nil)", "waypoint(1, 2, nil)", "waypoint(1, nil, 3)",
+        "waypoint(1, 2, 3, 4)", "waypoint(1, 2, 3, nil)", "waypoint(nil, nil, nil, nil)", "waypoint(1, 2)", "waypoint(1)",
+        "waypoint('1', 2, 3)", "waypoint(1, 2, '3')", "waypoint(true, 2, 3)", "waypoint({}, 2, 3)",
+        "waypoint(0/0, 2, 3)", "waypoint(1, math.huge, 3)", "waypoint(1, 2, -100000)",
+    ] {
+        assert!(lua.load(bad).exec().is_err(), "{bad} should raise");
+        assert_eq!(*waypoint.borrow(), Some((-1731., -3975.8, 0.4)), "{bad} changed the waypoint");
+    }
+    assert_eq!(call("return waypoint()").unwrap(), true);
+    assert_eq!(*waypoint.borrow(), None);
+}
+
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
-/// `anim.stop([blend])` and `anim.playing()`: a clip on our own ped only, by
+/// `anim.stop([blend, dict, clip])`, `anim.playing()` and `anim.is(dict, clip)`: a clip on our own ped only, by
 /// its names. The others see it through the pose; which clips a server
 /// allows is the server's to say.
 fn anim_api(vm: &Vm) -> Result<(), String> {
@@ -4743,12 +4890,31 @@ fn anim_api(vm: &Vm) -> Result<(), String> {
         },
     )?;
     let owner = vm.name().to_owned();
-    vm.function("anim", "stop", move |_, blend: Option<f32>| {
-        Ok(crate::anim::request_stop(&owner, blend.unwrap_or(1.)))
-    })?;
+    vm.function(
+        "anim",
+        "stop",
+        move |_, (blend, dict, clip): (Option<f32>, Option<String>, Option<String>)| {
+            let blend = blend.unwrap_or(1.);
+            Ok(match (dict, clip) {
+                (None, None) => crate::anim::request_stop(&owner, blend),
+                (Some(dict), Some(clip)) => {
+                    crate::anim::request_stop_named(&owner, blend, &dict, &clip)
+                }
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "anim.stop: a dictionary and a clip, or neither",
+                    ));
+                }
+            })
+        },
+    )?;
     let owner = vm.name().to_owned();
     vm.function("anim", "playing", move |_, ()| {
         Ok(crate::anim::playing_for(&owner))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("anim", "is", move |_, (dict, clip): (String, String)| {
+        Ok(crate::anim::is_for(&owner, &dict, &clip))
     })
 }
 
@@ -6010,6 +6176,40 @@ mod input_tests {
     }
 
     #[test]
+    fn peds_place_takes_a_look_made_to_measure_and_turns_without_making_again() {
+        let (vm, shared) = people_vm("shop", true);
+        vm.load(
+            "made",
+            r#"
+            function who(heading, face)
+                return {{x=1, y=2, z=3, heading=heading, model='0c5b4035', pieces={face or 'c83bab95', '5f119040:1e2f0834'}}}
+            end
+            assert(peds.place(who(0)))
+            local states, missing = peds.states()
+            assert(#states == 1 and states[1] == "waiting" and missing[1] == false)
+            for _, bad in {{'xyz'}, {}, {'1', '1:2'}, 'c83bab95', {''}} do
+                assert(not pcall(peds.place, {{x=1, y=2, z=3, model='0c5b4035', pieces=bad}}))
+            end
+            assert(not pcall(peds.place, {{x=1, y=2, z=3, model='0c5b4035', preset='00000001', pieces={'1'}}}))
+            "#,
+        )
+        .unwrap();
+        let stamp = shared.borrow().placed_changed["shop"];
+        // Turned as often as a mouse moves: the same person.
+        vm.load("turn", "for i = 1, 90 do assert(peds.place(who(i))) end").unwrap();
+        assert_eq!(shared.borrow().placed_peds["shop"][0].heading, 90.0);
+        assert_eq!(shared.borrow().placed_changed["shop"], stamp);
+        // Another face is another person, within the limit.
+        vm.load("face", "assert(not peds.place(who(90, '00000001')))").unwrap();
+        // The list read back says who can't be made, and what is missing.
+        shared.borrow_mut().placed_states.insert(
+            "shop".into(),
+            vec![crate::race_organizers::PlacedState::Failed(Some(crate::tailor::Failed { why: "", unknown: vec![0xab] }))],
+        );
+        vm.load("failed", "local s, m = peds.states() assert(s[1] == 'failed' and m[1][1] == '000000ab')").unwrap();
+    }
+
+    #[test]
     fn peds_place_keeps_a_list_and_the_same_list_again_does_nothing() {
         let (vm, shared) = people_vm("shop", true);
         vm.load(
@@ -6124,7 +6324,7 @@ mod input_tests {
     #[test]
     fn peds_place_shares_the_games_sixty_four_with_the_race_and_other_resources() {
         let (vm, shared) = people_vm("shop", true);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         let want = |n: usize| vec![one; n];
         {
             let mut s = shared.borrow_mut();
@@ -6154,7 +6354,7 @@ mod input_tests {
     fn the_race_has_the_games_sixty_four_less_what_resources_placed() {
         let mut shared = Shared::default();
         assert_eq!(shared.race_room(), 64);
-        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let one = crate::race_organizers::Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         shared.placed_peds.insert("shop".into(), vec![one; 30]);
         assert_eq!(shared.race_room(), 34);
         shared.placed_peds.insert("bus".into(), vec![one; 16]);
@@ -6175,7 +6375,7 @@ mod input_tests {
     #[test]
     fn a_failed_start_takes_its_people_away_and_leaves_the_others() {
         let (vm, shared) = people_vm("taxi", true);
-        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2, preset: None, dressed: false };
+        let other = crate::race_organizers::Want { at: [1.0; 3], heading: 0.0, model: 2, preset: None, dressed: false, look: None };
         shared.borrow_mut().placed_peds.insert("bus".into(), vec![other]);
         // The first script places people; a later one fails to load.
         vm.load("first", &format!("assert(peds.place({}))", people(2, 0))).unwrap();
@@ -6195,7 +6395,7 @@ mod input_tests {
         let mut rt = Runtime::default();
         let taxi = larp_mod_api::Guid { low: 7, high: 1 };
         let bus = larp_mod_api::Guid { low: 8, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         for (name, ped) in [("people-stop-taxi", taxi), ("people-stop-bus", bus)] {
             let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
             placed_peds(&vm, &rt.shared, true).unwrap();
@@ -6227,12 +6427,32 @@ mod input_tests {
     }
 
     #[test]
+    fn turning_people_doesnt_keep_the_ones_before_them_longer() {
+        use crate::race_organizers::{Organizers, Placed, Want};
+        use std::collections::BTreeMap;
+        let m = larp_mod_api::Mod::new(&bare_host::API, "turn-test").unwrap();
+        let want = |x, heading| Want { at: [x, 0.0, 0.0], heading, model: 5, preset: None, dressed: false, look: Some(1) };
+        let race = Organizers::default();
+        let mut placed = Placed::default();
+        let mut turn = |placed: &mut Placed, w| {
+            placed.tick(&m, &race, &BTreeMap::from([("shop".to_owned(), vec![w])]), &BTreeMap::new(), |_| true);
+            placed.waiting_until("shop")
+        };
+        placed.stand("shop", want(0.0, 0.0), larp_mod_api::Guid { low: 41, high: 1 });
+        let first = turn(&mut placed, want(1.0, 0.0));
+        assert_eq!(first.len(), 1, "in sight until the next one is");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(turn(&mut placed, want(1.0, 90.0)), first, "only turned");
+        assert!(turn(&mut placed, want(2.0, 90.0)) > first, "someone else is asked for");
+    }
+
+    #[test]
     fn each_set_is_told_of_the_races_people_and_request_every_turn() {
         use crate::race_organizers::{Organizers, Placed, Want};
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-told-test").unwrap();
         let (race_ped, shop_ped) = (larp_mod_api::Guid { low: 21, high: 1 }, larp_mod_api::Guid { low: 22, high: 1 });
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         let mut placed = Placed::default();
         placed.stand("shop", want, shop_ped);
         let wants = BTreeMap::from([("shop".to_owned(), vec![want])]);
@@ -6256,7 +6476,7 @@ mod input_tests {
         use std::collections::BTreeMap;
         let m = larp_mod_api::Mod::new(&bare_host::API, "tick-running-test").unwrap();
         let ped = larp_mod_api::Guid { low: 23, high: 1 };
-        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false };
+        let want = Want { at: [0.0; 3], heading: 0.0, model: 1, preset: None, dressed: false, look: None };
         let race = Organizers::default();
         let mut placed = Placed::default();
         // A list left behind by a resource that is not running makes no set.
@@ -6536,8 +6756,13 @@ mod input_tests {
         let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
         let clock = Rc::new(std::cell::Cell::new(0.0));
         let now = clock.clone();
-        super::screen_fade(&vm, shared, Rc::new(move || now.get()), can).unwrap();
+        super::screen_fade(&vm, shared, Rc::new(move || now.get()), can, || SHOWN.with(|s| s.get())).unwrap();
         (vm, clock)
+    }
+
+    thread_local! {
+        /// Whether the test's egui draws frames now.
+        static SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     fn dark(shared: &Rc<RefCell<Shared>>, now: f64) -> f32 {
@@ -6584,6 +6809,51 @@ mod input_tests {
         assert!((dark(&shared, 8.0) - 0.5).abs() < 1e-4);
         assert_eq!(dark(&shared, 9.0), 0.0);
         assert!(shared.borrow().fades.is_empty(), "clear again keeps nothing");
+    }
+
+    /// `screen.faded()` is the cover as drawn: none when it could not be
+    /// drawn, the same after a repeated ask, and clear once it lifts itself.
+    #[test]
+    fn screen_faded_is_the_cover_as_it_is_drawn() {
+        let read = |vm: &Vm| -> (f64, f64) {
+            let v = vm.eval("return { screen.faded() }").unwrap();
+            (v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
+        };
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (vm, clock) = fader("scene", &shared, || true);
+        assert_eq!(read(&vm), (0.0, 0.0));
+        vm.load("a", "screen.fade(1, 1000)").unwrap();
+        clock.set(0.5);
+        assert_eq!(read(&vm), (0.5, 1.0));
+        // Asked again, the cover goes on as it was.
+        vm.load("b", "screen.fade(1, 1000)").unwrap();
+        clock.set(1.0);
+        assert_eq!(read(&vm), (1.0, 1.0));
+        // Held past the safety bound, it lifts: clearing, and going clear.
+        clock.set(1.0 + crate::ui::fade::HOLD + 0.5);
+        let (a, to) = read(&vm);
+        assert!(a > 0.0 && a < 1.0 && to == 0.0, "lifting: {a} {to}");
+        clock.set(1.0 + crate::ui::fade::HOLD + 2.0);
+        assert_eq!(read(&vm), (0.0, 0.0));
+        // Another resource's cover is not this one's.
+        let (other, _) = fader("other", &shared, || true);
+        assert_eq!(read(&other), (0.0, 0.0));
+        // Where egui does not draw, nothing is asked and nothing shows.
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (blind, _) = fader("scene", &shared, || false);
+        assert_eq!(blind.eval("return screen.fade(1, 0)").unwrap(), serde_json::json!(false));
+        assert_eq!(read(&blind), (0.0, 0.0));
+        // Taken before the first frame, and drawing then fails: never black.
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (early, _) = fader("scene", &shared, || true);
+        SHOWN.with(|s| s.set(false));
+        assert_eq!(early.eval("return screen.fade(1, 0)").unwrap(), serde_json::json!(true));
+        assert_eq!(read(&early), (0.0, 0.0), "taken is not drawn");
+        SHOWN.with(|s| s.set(true));
+        assert_eq!(read(&early), (1.0, 1.0), "drawn from the first frame");
+        SHOWN.with(|s| s.set(false));
+        assert_eq!(read(&early), (0.0, 0.0), "drawing failed: not black");
+        SHOWN.with(|s| s.set(true));
     }
 
     #[test]
@@ -8490,4 +8760,72 @@ fn a_death_tells_the_player_and_the_killer_only_when_named() {
     let (_, death) = rt.death_args(4, None, 0);
     assert_eq!(death, serde_json::json!({"weapon": 0}));
     assert!(matches!(&death, Json::Object(o) if !o.contains_key("killer")));
+}
+
+#[cfg(test)]
+mod map_icon_api_tests {
+    use super::{map_icon, Limits, Vm};
+    use base64::Engine as _;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn resource_files_are_required_and_bad_images_fail() {
+        let files = BTreeMap::from([
+            ("bad.png".into(), "bm90IGEgcG5n".into()),
+            ("large.png".into(), "A".repeat(409_601)),
+        ]);
+        let vm = Vm::new("map-api-validation-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, files, true).unwrap();
+        vm.load("test", r#"
+            local function rejected(path)
+                local sprite, why = map.icon("test", path)
+                assert(sprite == nil and type(why) == "string")
+            end
+            rejected("https://example.invalid/icon.png")
+            rejected("../icon.png")
+            rejected("missing.png")
+            rejected("bad.png")
+            rejected("large.png")
+        "#).unwrap();
+    }
+
+    #[test]
+    fn declared_png_registers_and_can_be_removed() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(&[255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        }
+        let files = BTreeMap::from([("icons/test.png".into(), base64::engine::general_purpose::STANDARD.encode(bytes))]);
+        let _turn = crate::map_icons::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = Vm::new("map-api-register-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, files, true).unwrap();
+        vm.load("test", r#"
+            local icon, why = map.icon("test", "icons/test.png")
+            assert(type(icon) == "string" and why == nil)
+            assert(map.icon("test", "icons/test.png") == icon)
+            assert(map.icon("test", nil) == nil)
+        "#).unwrap();
+        crate::map_icons::wait_made("map-api-register-test");
+        crate::map_icons::release("map-api-register-test");
+    }
+
+    #[test]
+    fn guarded_example_uses_native_sprite_on_old_clients() {
+        let vm = Vm::new("map-api-legacy-test", Limits::CLIENT, |_| {}).unwrap();
+        vm.load("old client", r#"
+            map = {}
+            local icon = map.icon and map.icon("meet", "icons/meet.png")
+            assert((icon or "blip_race") == "blip_race")
+        "#).unwrap();
+    }
+
+    #[test]
+    fn unavailable_api_returns_a_reason() {
+        let vm = Vm::new("map-api-old-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, BTreeMap::new(), false).unwrap();
+        vm.load("test", r#"local icon, why = map.icon("test", "test.png"); assert(icon == nil and why)"#).unwrap();
+    }
 }

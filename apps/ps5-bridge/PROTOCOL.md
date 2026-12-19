@@ -50,6 +50,16 @@ type 9 CMD    : u8 kind, then
                            apply to your own character (APPLY_DAMAGE_TO_PED)
                 4 CAPTURE  u8 on, u8 typing: while on, a script's box is open: keep the
                            controller from the game (resent every second while on)
+                5 CAR      (M15b54) u32 id, u64 model, f32 x, y, z, heading, u8 auto_place: make the
+                           vehicle the server made for our player (only with `--pnut cars`)
+                6 UNCAR    (M15b54) u32 id: remove that vehicle again
+                7 WORLD    (M15b54) u8 bits (1 ambient, 2 empty world), u8 hour, minute, second,
+                           u32 ms per game minute, u32 weather, u8 traffic %, u8 people %
+                           (255: the server doesn't set it); four times a second, `--pnut world`
+                8 SWING    (M15b54) u32 from (player id), u32 target (0: none): play that player's
+                           punch on their puppet (`--pnut swings`)
+                With `--pnut hits`, 3 DAMAGE is 30 bytes in all: damage clamped to 1-1000, then
+                three zero bytes.
 
 ### PS5 -> bridge
 type 10 PAD   : u32 buttons held (PS layout: up 0x10, right 0x20, down 0x40, left 0x80,
@@ -90,6 +100,20 @@ port 30181 (the relay treats 127.0.0.1 as the game, so the packets never leave t
 `http://<laptop>:30182/?t=<token>` (printed by the bridge at start; every request
 needs the token): chat and /commands typed on a phone or the laptop, the server
 browser (the public list, or `--list URL`), what the TV shows, the scripts' log.
+
+## M15b56: outfits and the ported extras (types 15-16)
+Leonida Duo M15b54 or newer reads these; older game sides ignore the types.
+
+type 15 LOOK  : bridge -> PS5. u32 id, u64 model, u32 preset (0: none), u8 n (<= 40),
+                n x (u32 item, u32 variant; 0: the item's base). What player `id` wears, from
+                FasterMP's looks; sent when it changes and again every 5 s.
+type 16 SWING : PS5 -> bridge. u32 target player id (0: none). Our player swung a fist; read only
+                with `--pnut swings`, at most one in 400 ms, and sent to the server as Melee.
+
+The `--pnut` words (`hits world cars swings punch gate mode summon`, or `all`) are all off by default.
+Server effects (skin, teleport, notices, menus) first pass the player's `caps.txt` in the bridge's
+folder: `<server | *> cap -cap all -all` per line, read in order on top of the defaults (on: fx.teleport,
+fx.skin, fx.map, fx.marker, fx.notice, ui.menu; off: fx.car, fx.weapon), again on every join.
 
 ## M15c: no new messages
 Everything in M15c is the bridge's: the PS5 side (Leonida Duo M15b) is unchanged and speaks the same SXB1.

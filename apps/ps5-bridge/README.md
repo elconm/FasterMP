@@ -32,6 +32,10 @@ Needs a jailbroken PS5 with an ELF loader on port 9021, and the game at PPSA3850
 
 - **Chat:** L1 + Right opens the chat box and the PS5 keyboard. Circle closes a box. L1 + Left opens the ped menu.
 - **Voice:** with Leonida Duo M15b5 or newer, through the DualSense's mic and the TV. **Off unless `--ps5-voice` is in `args.txt`**, until the game side stops its mic by itself when the bridge goes quiet. Hold the touchpad to talk, or press R1 + Left for an open mic, which ends when you leave or change servers or the link drops. The server decides who hears you, as on PC.
+- **Your name** always ends in ` [PS5]` on the server, and the join says the client is the PS5 bridge, so server owners can tell PS5 players apart.
+- **Outfits and server effects:** with Leonida Duo M15b54 or newer you see other players' outfits, and server scripts can change your skin, teleport you and show notices. `caps.txt` in `/data/sixm-bridge/` decides which effects each server may use (see [PROTOCOL.md](PROTOCOL.md)).
+- **Mod menus:** a server mod's web-page menu shows as a list you work with the controller (`ui.menu` in `caps.txt`). Not yet tried on a console.
+- **Extras, off by default:** `--pnut` in `args.txt` turns on ported extras one word at a time (`hits world cars swings punch gate mode summon`). See [CREDITS-PNUT.md](CREDITS-PNUT.md).
 - **Logs:** `/data/sixm-bridge/bridge.log`, over FTP.
 - **Companion page:** `http://<PS5-IP>:30182/?t=<token>` from a phone on the same network, for the server browser and the scripts' log. The token is in `bridge.log`, and every request needs it. `--no-companion` turns it off.
 - **Stopping:** nothing can stop a payload from outside. The bridge leaves cleanly at `--exit-after`, or when its main loop hangs for 60 s.
@@ -43,6 +47,7 @@ Test on your own server first.
 ## Building
 
 - **Linux (for tests):** `cargo build --release -p sixm-ps5-bridge`. Add `--features voice` for a laptop's microphone and speakers (needs ALSA's headers), or `--features voice-link` for the PS5's mic and speakers over the game link (tests with a fake console).
+- **A failing resource can't take the bridge down:** [`tests/robust.sh`](tests/robust.sh) (no PS5, no network). The PS5 build makes Luau report errors with longjmp (`-DLUA_USE_LONGJMP=1` in `build-bridge-ps5.sh`) because the payload's unwinder finds no frames, so any C++ throw aborts it.
 - **The PS5 payload:** [`ps5/build-bridge-ps5.sh`](ps5/build-bridge-ps5.sh), with Rust nightly and `rust-src`, [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) v0.50 and LLVM 18. `PS5_FEATURES=ps5-voice` builds it with voice, as releases do. [`ps5/ci-build.sh`](ps5/ci-build.sh) is what CI runs on Ubuntu.
 - **The test with no PS5:** [`tests/no_ps5.sh`](tests/no_ps5.sh) runs a private server, a bot as the PC player and a fake PS5 ([`tests/fake_ps5.py`](tests/fake_ps5.py)) on one Linux machine. Nothing leaves it.
 

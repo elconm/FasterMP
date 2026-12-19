@@ -27,6 +27,9 @@ voice = ["dep:cpal", "dep:opus-pure", "dep:nnnoiseless"]
 # Runs on the PS5 itself as a payload: settings from /data/sixm-bridge/args.txt,
 # log to a file, game link over the console's own address.
 ps5 = ["dep:ps5-std-rt"]
+# Tests only: makes the C++ unwinder find no frames, as on the PS5 (ps5-std-rt's dl_iterate_phdr reports no
+# loaded objects), so any Luau error that is a C++ throw aborts the test. tests/robust.sh uses it.
+sim-ps5-unwind = []
 # The PS5 payload with voice: Leonida Duo opens the mic and speakers inside the game and moves 16 kHz audio over
 # SXB1 (MIC / SPEAK); this side is the laptop bridge's voice pipeline (Opus, noise suppression, mixing) unchanged.
 ps5-voice = ["ps5", "voice-link"]

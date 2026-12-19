@@ -11,6 +11,18 @@ use serde::{Deserialize, Serialize};
 
 /// The protocol's version; a server refuses clients of another.
 pub const VERSION: u32 = 11;
+/// The most carried weapons a player's list holds ([`ClientMsg::Carried`]).
+pub const MOST_CARRIED: usize = 32;
+
+/// A carried-weapons list as it is kept and passed on: at most
+/// [`MOST_CARRIED`], no zeros, sorted, each once.
+pub fn carried_list(mut weapons: Vec<u32>) -> Vec<u32> {
+    weapons.retain(|w| *w != 0);
+    weapons.sort_unstable();
+    weapons.dedup();
+    weapons.truncate(MOST_CARRIED);
+    weapons
+}
 /// This version's ALPN; the handshake offers the older ones too (`tls`), so
 /// a mismatch is refused with a reason, not a failed handshake.
 pub const ALPN: &[u8] = b"sixm/9";
@@ -953,6 +965,9 @@ pub enum ClientMsg {
         /// Only read from pre-release games. New clients wait for Challenge.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fluxer: Option<crate::fluxer::Pass>,
+        /// M15b51m: the client program, self-reported (`sixm-ps5-bridge M15b51m`); older servers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
     },
     /// The server's challenge signed with the key (hex).
     Proof {
@@ -989,6 +1004,9 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         variants: Option<LookVariants>,
     },
+    /// The weapons our player carries now, stowed or in hand (32-bit
+    /// hashes), sent when it changes. Only with [`crate::world::CARRIED_WEAPONS`].
+    Carried { weapons: Vec<u32> },
     /// We died, killed by player `killer` if one was.
     Died { killer: Option<u32>, weapon: u64 },
     Respawned,
@@ -1125,6 +1143,9 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         variants: Option<LookVariants>,
     },
+    /// The weapons player `from` carries ([`ClientMsg::Carried`]). Only with
+    /// [`crate::world::CARRIED_WEAPONS`].
+    Carried { from: u32, weapons: Vec<u32> },
     /// Player `id` died, killed by `killer` if a player did it.
     Died { id: u32, killer: Option<u32>, weapon: u64 },
     Respawned { id: u32 },
@@ -2114,13 +2135,21 @@ mod tests {
         let pass = crate::fluxer::Pass::issue(&issuer, account, &"f".repeat(64), u64::MAX / 2);
         let msg = ClientMsg::Hello {
             name: "\u{1f600}".repeat(32), key: "f".repeat(64), version: VERSION,
-            outfits: Some(true), street: Some(true), build: Some(u32::MAX), mod_v1: Some(1), things: None, fluxer: Some(pass),
+            outfits: Some(true), street: Some(true), build: Some(u32::MAX), mod_v1: Some(1), things: None, fluxer: Some(pass), client: Some("x".repeat(64)),
         };
         let bytes = serde_json::to_vec(&msg).unwrap();
         assert!(bytes.len() <= MAX_HELLO && MAX_HELLO == 4096, "{} bytes", bytes.len());
         let Legacy::Hello { name, key, version, outfits, street } = serde_json::from_slice(&bytes).unwrap();
         assert_eq!((name, key, version, outfits, street), ("\u{1f600}".repeat(32), "f".repeat(64), 11, Some(true), Some(true)));
         assert_eq!(serde_json::from_slice::<ClientMsg>(&bytes).unwrap(), msg);
+    }
+
+    /// M15b51m: a Hello with a field this server doesn't know (the PS5 bridge's `client`) is still read.
+    #[test]
+    fn hello_with_an_unknown_field_is_accepted() {
+        let j = r#"{"t":"hello","name":"Sam [PS5]","key":"ab","version":11,"build":199,"client":"sixm-ps5-bridge M15b51m","future":{"x":1}}"#;
+        let msg: ClientMsg = serde_json::from_str(j).unwrap();
+        assert!(matches!(msg, ClientMsg::Hello { ref name, build: Some(199), .. } if name == "Sam [PS5]"));
     }
 
     #[test]

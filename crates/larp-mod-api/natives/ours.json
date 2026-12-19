@@ -2781,5 +2781,8 @@
   {"name": "_GET_CELL_CAM_NUM_FILTERS", "hash": "0x82ed7fbc8826b3c3", "return_type": "int", "params": [{"type": "Ped", "name": "ped"}], "comment": "Static only, title+0x4C13230 -> 0x4C20170. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).", "tested": false},
   {"name": "_GET_CELL_CAM_NUM_LENSES", "hash": "0xed5232186b69fb6c", "return_type": "int", "params": [{"type": "Ped", "name": "ped"}], "comment": "Static only, title+0x4C13290 -> 0x4C20110. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).", "tested": false},
   {"name": "_GET_MOBILE_PHONE_FILTER_COUNT", "hash": "0x7adc4412c0653115", "return_type": "int", "params": [], "comment": "Static only, title+0x4C135A0, a jump to title+0x24BC760. Takes nothing. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).", "tested": false}
+ ],
+ "MAP": [
+  {"name": "_SET_NEW_WAYPOINT_AT_COORD", "hash": "0x43d5f41aed047ff0", "return_type": "void", "params": [{"type": "float", "name": "x"}, {"type": "float", "name": "y"}, {"type": "float", "name": "z"}, {"type": "int", "name": "flags"}], "comment": "Static only, title+0x44C3730 -> 0x44EDDA0. Sets the player's map waypoint as a click on the pause map does: its blip, and a GPS route to it (the CGpsManager's slot 0, the player's route). x, y and z are three float slots, not a packed Vector3. What flags does is not known; 0 is what others pass. SET_WAYPOINT_OFF takes it away. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage); layout and the GPS request from moooohung/pqpnavi (gtaVI/docs/gta6-natives.md), whose driving runs set it and follow the route it makes.", "tested": false}
  ]
 }

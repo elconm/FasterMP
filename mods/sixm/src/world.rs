@@ -113,6 +113,12 @@ fn ped_args(model:u64,at:Vector3,heading_degrees:f32,d:[u32;3]) -> Args {
         .u64(first).u64(u64::from(d[2])).u64(0).u64(0).u64(0).u64(ID_BOX)
 }
 
+/// [`request_ped`], in a look made to measure (`crate::outfit::made`).
+pub(crate) fn request_ped_made(m: &Mod, model: u64, at: Vector3, heading_degrees: f32, name: [u32; 3]) -> bool {
+    let args = ped_args(model, at, heading_degrees, name);
+    crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Ped, || m.call(n::CREATE_PED, &args).is_some())
+}
+
 pub(crate) fn request_ped_with_preset(m:&Mod, model:u64, at:Vector3, heading_degrees:f32, key:Option<u32>) -> (bool,Option<u32>) {
     let descriptor=key.and_then(|k|crate::outfit::spawn_preset_descriptor(model,k));
     let actual=key.filter(|_|descriptor.is_some());
@@ -1129,6 +1135,31 @@ fn a_weapon_is_found_in_the_hand_or_stowed() {
     assert_eq!(carried_at(0x29e4_8687, holds), Some(0));
     assert_eq!(carried_at(0x13a8_dc79, holds), Some(9));
     assert_eq!(carried_at(0x362c_337e, holds), None);
+}
+
+/// Off with `SIXM_NO_CARRIED_WEAPONS=1`: ours aren't sent and copies keep
+/// whatever they were handed, as before carried weapons were shared.
+pub fn carried_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("SIXM_NO_CARRIED_WEAPONS").as_deref() == Ok("1"))
+}
+
+/// Every weapon `ped` carries, in the hand or stowed, as the game says at
+/// each carry place: 32-bit hashes, without unarmed. None when the game
+/// answered at no place (no ped, or not now).
+pub fn carried(m: &Mod, ped: Guid) -> Option<Vec<u32>> {
+    let mut answered = false;
+    let mut out = Vec::new();
+    for at in CARRIED_AT {
+        let mut hash = 0u64;
+        let r = m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false));
+        answered |= r.is_some();
+        if r.is_some_and(|r| r.bool()) {
+            let w = (hash & 0xffff_ffff) as u32;
+            if w != 0 && u64::from(w) != UNARMED { out.push(w); }
+        }
+    }
+    answered.then(|| larp_net::proto::carried_list(out))
 }
 
 /// Takes `weapon` from `ped`, in the hand or stowed. None: it carries none

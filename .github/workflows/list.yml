@@ -55,6 +55,6 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: for-tests
         # A skipped test counts as a failure here: this step is there to run it.
         run: |
-          node --test --test-reporter=tap test/upstash.test.js | tee /tmp/redis.tap
+          node --test --test-reporter=tap test/upstash.test.js test/mongo.test.js | tee /tmp/redis.tap
           grep -qx '# skipped 0' /tmp/redis.tap
         shell: bash

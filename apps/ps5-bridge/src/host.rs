@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use larp_net::{Bundle, Client, Event, ResourceRef, View};
 use mlua::{Table, Value, Variadic};
@@ -69,6 +70,11 @@ enum Out {
 
 #[derive(Default)]
 struct Shared {
+    /// M15b49m: server effect capabilities (CAP_* bits) allowed for this server, the last use of each, the ones
+    /// already reported as off (one notice each).
+    caps: u8,
+    cap_last: [Option<std::time::Instant>; CAPS.len()],
+    cap_said: u8,
     me: Option<(u32, String)>,
     view: Option<View>,
     out: Vec<Out>,
@@ -105,11 +111,72 @@ struct Shared {
     roster: Vec<Json>,
     roster_head: Json,
     skin: Option<u64>,
+    /// Robust (b194r): NUI calls from resources with no page on the PS5, already noted once ("resource:function"),
+    /// and the notes waiting for the host's log.
+    noted: BTreeSet<String>,
+    notes: Vec<String>,
+    /// M15b50m: NUI fallback menus (nui_menu.rs) by resource, the picks waiting for their resource, and the
+    /// resources using their own adapter (`ps5menu`).
+    nui_menus: BTreeMap<String, crate::nui_menu::Menu>,
+    nui_q: Vec<(String, crate::nui_menu::Pick)>,
+    adapters: BTreeSet<String>,
 }
 
 /// M15c: the HTML pages the PS5 can't show, drawn as panels instead. Only FasterMP's own player list
 /// (roster: left box) and voice range map (voice: the hud) are known; any other page says no.
 const NUI_PANELS: &[&str] = &["roster", "voice"];
+/// M15b49m: named server-effect capabilities, with the least time between two uses (ms). Default on: the first 5.
+const CAPS: [(&str, u64); 8] = [("fx.teleport", 1000), ("fx.skin", 1000), ("fx.map", 100), ("fx.marker", 50), ("fx.notice", 250), ("fx.car", 1000), ("fx.weapon", 1000), ("ui.menu", 0)];
+const CAP_TELEPORT: usize = 0;
+const CAP_SKIN: usize = 1;
+const CAP_NOTICE: usize = 4;
+const CAP_MENU: usize = 7; // M15b50m: NUI pages as pad menus (nui_menu.rs)
+const CAPS_DEFAULT: u8 = 0b1001_1111;
+
+/// M15b49m: caps.txt (in the bridge's folder; never sent anywhere): `<server|*> cap cap -cap ...`, `#` comments.
+/// Lines are read in order from the defaults; a line counts when its first word is `*` or this server's address.
+/// `all` and `-all` stand for every capability.
+pub fn caps_for(text: &str, server: &str) -> u8 {
+    let mut c = CAPS_DEFAULT;
+    for l in text.lines() {
+        let l = l.split('#').next().unwrap_or("");
+        let mut w = l.split_whitespace();
+        match w.next() { Some(k) if k == "*" || k == server => {}, _ => continue }
+        for x in w {
+            let (off, n) = match x.strip_prefix('-') { Some(n) => (true, n), None => (false, x) };
+            let bits = if n == "all" { 0xff } else { match CAPS.iter().position(|(c, _)| *c == n) { Some(i) => 1u8 << i, None => continue } };
+            if off { c &= !bits } else { c |= bits }
+        }
+    }
+    c
+}
+
+/// M15b49m: the gate every server effect passes first (Duo checks again): allowed here, and not too soon.
+fn cap(s: &mut Shared, k: usize) -> mlua::Result<()> {
+    let (name, gap) = CAPS[k];
+    if s.caps & (1 << k) == 0 {
+        if s.cap_said & (1 << k) == 0 {
+            s.cap_said |= 1 << k;
+            log!("capability off: {name}");
+            s.to_ps5.push(ToPs5::Notify(format!("This server asked for {name} (off in caps.txt)"), 5000));
+        }
+        return Err(mlua::Error::runtime(format!("capability off: {name}")));
+    }
+    let now = std::time::Instant::now();
+    if s.cap_last[k].is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(gap)) {
+        return Err(mlua::Error::runtime(format!("{name}: too fast (one each {gap} ms)")));
+    }
+    s.cap_last[k] = Some(now);
+    Ok(())
+}
+
+/// Robust (b194r): NUI functions other resources may call; harmless no-ops here (SendNUIMessage, IsNuiReady
+/// and IsNuiFocused have their own answers).
+const NUI_STUBS: &[&str] = &[
+    "RegisterNUICallback", "RegisterNuiCallbackType", "RegisterNuiCallback", "SetNuiFocus", "SetNuiFocusKeepInput",
+    "SetNuiCursorLocation", "SetCursorLocation", "SendNuiMessage", "DoesNuiExist", "CloseNui",
+    "SetNuiPersistent", "SetNuiVisible", "SetNuiRect", // M15b43m: xel_character, xel_core call these unguarded
+];
 
 fn roster_panel(head: &Json, rows: &[Json]) -> Panel {
     let cut = |t: &str, n: usize| -> String { t.chars().filter(|c| !c.is_control()).take(n).collect() };
@@ -350,11 +417,21 @@ fn pad_bits(name: &str) -> Option<(u32, u32)> {
 struct Running {
     vm: Vm,
     hash: String,
+    /// Script errors lately: (window start, count). Too many too fast and the resource is switched off.
+    errors: (Instant, u32),
 }
+
+/// A resource that throws this many errors within ERROR_WINDOW is stopped and not started again (until
+/// the server sends a different version): one bad resource must not cost the PS5 player the others.
+const MAX_ERRORS: u32 = 25;
+const ERROR_WINDOW: Duration = Duration::from_secs(60);
 
 pub struct Host {
     running: BTreeMap<String, Running>,
     wanted: BTreeMap<String, String>,
+    /// Resources switched off after too many errors, or that failed to start: name -> hash. Not retried
+    /// at the same hash (a server's resource list arrives again at every join).
+    disabled: BTreeMap<String, String>,
     shared: Rc<RefCell<Shared>>,
     cache: PathBuf,
     /// Lines for the log / the companion page's console.
@@ -435,9 +512,111 @@ fn panel(columns: u16, rows: Table) -> mlua::Result<Panel> {
     Ok(p)
 }
 
+/// M15b50m: a resource's fallback menu taken down (its page lost the controller).
+fn menu_off(s: &mut Shared, owner: &str) {
+    s.nui_focus.remove(owner);
+    s.capture.remove(owner);
+    s.nui_menus.remove(owner);
+    s.put(0, owner, None);
+}
+fn is_close(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["close", "exit", "hide", "escape", "cancel"].iter().any(|w| n.contains(w))
+}
+/// The NUI callbacks a resource registered (vm.enable_nui_callbacks' table), sorted.
+fn nui_callbacks(lua: &mlua::Lua) -> Vec<String> {
+    let Ok(t) = lua.named_registry_value::<Table>("sixm:nui:handlers") else { return Vec::new() };
+    let mut v: Vec<String> = t.pairs::<String, Value>().filter_map(|p| p.ok().map(|p| p.0)).take(128).collect();
+    v.sort();
+    v
+}
+
 impl Host {
     pub fn new(cache: PathBuf) -> Host {
-        Host { running: BTreeMap::new(), wanted: BTreeMap::new(), shared: Rc::default(), cache, lines: VecDeque::new() }
+        Host { running: BTreeMap::new(), wanted: BTreeMap::new(), disabled: BTreeMap::new(), shared: Rc::new(std::cell::RefCell::new(Shared { caps: CAPS_DEFAULT, ..Default::default() })), cache, lines: VecDeque::new() }
+    }
+
+    /// M15b49m: the capabilities for this server, from caps.txt (no file: the defaults). Logs the names only.
+    pub fn set_server(&mut self, caps_file: &std::path::Path, server: &str) {
+        let text = std::fs::read_to_string(caps_file).unwrap_or_default();
+        let mut s = self.shared.borrow_mut();
+        s.caps = caps_for(&text, server);
+        s.cap_said = 0;
+        let on: Vec<&str> = CAPS.iter().enumerate().filter(|(i, _)| s.caps & (1 << i) != 0).map(|(_, c)| c.0).collect();
+        log!("capabilities: {}", if on.is_empty() { "none".to_string() } else { on.join(" ") });
+    }
+
+    /// M15b50m: a page the PS5 can't draw, as a pad menu. A resource that draws its own panels when there is
+    /// no page (its scripts call `ui.show`) keeps them: IsNuiReady stays false for it.
+    fn nui_fallback(&self, vm: &Vm, b: &Bundle) -> Result<(), String> {
+        let name = b.name.clone();
+        let native = b.scripts.iter().any(|p| b.files.get(p).is_some_and(|t| t.contains("ui.show(")));
+        if !b.scripts.iter().any(|p| b.files.get(p).is_some_and(|t| t.contains("NUI") || t.contains("Nui"))) { return Ok(()); }
+        vm.enable_nui_callbacks()?;
+        let (shared, owner) = (self.shared.clone(), name.clone());
+        vm.function("", "IsNuiReady", move |_, ()| Ok(!native && !shared.borrow().adapters.contains(&owner)))?;
+        let (shared, owner) = (self.shared.clone(), name.clone());
+        vm.function("", "IsNuiFocused", move |_, ()| Ok(shared.borrow().nui_focus.contains(&owner)))?;
+        vm.function("", "SetNuiFocusKeepInput", |_, _: Variadic<Value>| Ok(()))?;
+        let (shared, owner) = (self.shared.clone(), name.clone());
+        vm.function("", "SetNuiFocus", move |_, (focus, _cursor): (bool, Option<bool>)| {
+            let mut s = shared.borrow_mut();
+            if s.adapters.contains(&owner) { return Ok(false); }
+            if focus {
+                s.nui_focus.insert(owner.clone());
+                s.capture.insert(owner.clone());
+                if let Some(m) = s.nui_menus.get(&owner) { let p = crate::nui_menu::draw(m); s.put(0, &owner, Some(p)); }
+            } else { menu_off(&mut s, &owner); }
+            Ok(true)
+        })?;
+        let (shared, owner) = (self.shared.clone(), name.clone());
+        vm.function("", "SendNUIMessage", move |lua, msg: Value| {
+            use crate::nui_menu as nm;
+            let Ok(m) = sixm_script::nui::message(msg) else { return Ok((false, Some("bad message".to_string()))) };
+            if shared.borrow().adapters.contains(&owner) { return Ok((false, Some("no page on the PS5 (adapter)".to_string()))); }
+            let kind = m["action"].as_str().or(m["type"].as_str()).unwrap_or("").to_owned();
+            let mut s = shared.borrow_mut();
+            let menu = match kind.as_str() {
+                nm::SHOW => Some(nm::from_mod(&m, s.nui_menus.get(&owner))),
+                nm::HIDE => { s.nui_menus.remove(&owner); s.put(0, &owner, None); return Ok((true, None)); }
+                _ => {
+                    // the page's one callback that isn't a close (names as registered)
+                    let cbs = nui_callbacks(lua);
+                    let picks: Vec<&String> = cbs.iter().filter(|c| !is_close(c)).collect();
+                    nm::from_generic(&owner, &m, (picks.len() == 1).then(|| picks[0].clone()))
+                }
+            };
+            if let Some(menu) = menu {
+                if s.nui_focus.contains(&owner) { let p = nm::draw(&menu); s.put(0, &owner, Some(p)); }
+                s.nui_menus.insert(owner.clone(), menu);
+            }
+            Ok((true, None))
+        })?;
+        Ok(())
+    }
+
+    /// M15b50m: the adapter API: `ps5menu.show(title, rows, onpick)` (rows `{id, label, detail?, disabled?, kind?="section"}`,
+    /// `onpick(id)`), `ps5menu.hide()`, `ps5menu.open()` (is one showing). Using it turns this resource's automatic fallback off.
+    fn ps5menu_api(&self, vm: &Vm, name: &str) -> Result<(), String> {
+        let (shared, owner) = (self.shared.clone(), name.to_owned());
+        vm.function("ps5menu", "show", move |lua, (title, rows, pick): (String, Table, mlua::Function)| {
+            let rows = to_json(lua, Variadic::from_iter([Value::Table(rows)]))?.pop().unwrap_or_default();
+            lua.set_named_registry_value("ps5menu:pick", pick)?;
+            let mut s = shared.borrow_mut();
+            s.adapters.insert(owner.clone());
+            let m = crate::nui_menu::from_adapter(&title, &rows);
+            s.nui_focus.insert(owner.clone());
+            s.capture.insert(owner.clone());
+            let p = crate::nui_menu::draw(&m);
+            s.put(0, &owner, Some(p));
+            s.nui_menus.insert(owner.clone(), m);
+            Ok(true)
+        })?;
+        let (shared, owner) = (self.shared.clone(), name.to_owned());
+        vm.function("ps5menu", "hide", move |_, ()| { menu_off(&mut shared.borrow_mut(), &owner); Ok(()) })?;
+        let (shared, owner) = (self.shared.clone(), name.to_owned());
+        vm.function("ps5menu", "open", move |_, ()| Ok(shared.borrow().nui_menus.contains_key(&owner) && shared.borrow().adapters.contains(&owner)))?;
+        Ok(())
     }
 
     fn say(&mut self, text: String) {
@@ -445,6 +624,31 @@ impl Host {
         self.lines.push_back(text);
         while self.lines.len() > 200 {
             self.lines.pop_front();
+        }
+    }
+
+    /// Script errors, as (resource, message): logged, counted per resource; a resource that keeps failing
+    /// is switched off (the bridge and the other resources go on).
+    fn report(&mut self, errs: Vec<(String, String)>) {
+        let notes = std::mem::take(&mut self.shared.borrow_mut().notes);
+        for n in notes {
+            self.say(n);
+        }
+        let now = Instant::now();
+        let mut off = Vec::new();
+        for (name, e) in errs {
+            self.say(format!("[{name}] {e}"));
+            let Some(r) = self.running.get_mut(&name) else { continue };
+            if now.duration_since(r.errors.0) > ERROR_WINDOW { r.errors = (now, 0); }
+            r.errors.1 += 1;
+            // a script that ran out of time or memory is not given another go
+            let fatal = e.contains("took longer than") || e.contains("out of memory");
+            if (fatal || r.errors.1 >= MAX_ERRORS) && !off.contains(&name) { off.push(name); }
+        }
+        for name in off {
+            if let Some(r) = self.running.get(&name) { self.disabled.insert(name.clone(), r.hash.clone()); }
+            self.say(format!("resource {name} switched off after script errors (it stays off until the server changes it)"));
+            self.stop(&name);
         }
     }
 
@@ -484,7 +688,7 @@ impl Host {
     /// A network event (those for resources; the rest are ignored).
     pub fn event(&mut self, client: &Client, e: &Event) {
         match e {
-            Event::Disconnected(_) | Event::Refused(_) => self.stop_all(),
+            Event::Disconnected(_) | Event::Refused(_) => { self.stop_all(); self.disabled.clear(); }
             Event::Resources(list) => {
                 let gone: Vec<String> = self.running.keys().filter(|n| !list.iter().any(|r| &r.name == *n)).cloned().collect();
                 for n in gone {
@@ -517,12 +721,10 @@ impl Host {
                 let mut errs = Vec::new();
                 for (rname, r) in &self.running {
                     if r.vm.listens(name) {
-                        errs.extend(r.vm.fire_net(name, None, args).into_iter().map(|e| format!("[{rname}] {e}")));
+                        errs.extend(r.vm.fire_net(name, None, args).into_iter().map(|e| (rname.clone(), e)));
                     }
                 }
-                for e in errs {
-                    self.say(e);
-                }
+                self.report(errs);
             }
             Event::Notice(text) => self.fire_all("server_notice", &[Json::from(text.clone())]),
             Event::Joined(p) => self.fire_all("player_joined", &[serde_json::json!({"id": p.id, "name": p.name})]),
@@ -537,15 +739,16 @@ impl Host {
     fn fire_all(&mut self, event: &str, args: &[Json]) {
         let mut errs = Vec::new();
         for (name, r) in &self.running {
-            errs.extend(r.vm.fire(event, args).into_iter().map(|e| format!("[{name}] {e}")));
+            errs.extend(r.vm.fire(event, args).into_iter().map(|e| (name.clone(), e)));
         }
-        for e in errs {
-            self.say(e);
-        }
+        self.report(errs);
     }
 
     fn want(&mut self, client: &Client, r: ResourceRef) {
         if self.running.get(&r.name).is_some_and(|x| x.hash == r.hash) {
+            return;
+        }
+        if self.disabled.get(&r.name) == Some(&r.hash) {
             return;
         }
         match self.cached(&r) {
@@ -579,6 +782,9 @@ impl Host {
             s.text.retain(|w| w != name);
             s.menu.withdraw(name);
             s.nui_focus.remove(name);
+            s.nui_menus.remove(name); // M15b50m
+            s.adapters.remove(name);
+            s.nui_q.retain(|(o, _)| o != name);
             for k in 0..2u8 { s.put(k, name, None); }
             s.arbitrate();
         }
@@ -588,6 +794,7 @@ impl Host {
     fn start(&mut self, b: Bundle) {
         let name = b.name.clone();
         self.stop(&name);
+        if self.disabled.get(&name) == Some(&b.hash) { return; }
         if b.files.contains_key(sixm_script::fivem::INDEX) {
             self.say(format!("resource {name}: a FiveM resource; not run on the PS5 yet (its natives need the game)"));
             return;
@@ -600,18 +807,27 @@ impl Host {
                 let source = b.files.get(path).ok_or_else(|| format!("{path}: not sent"))?;
                 vm.load(path, source).map_err(|e| format!("{path}: {e}"))?;
             }
+            // M15b50m: a shipped PS5 adapter (in `files`, not a client script), run last
+            if self.shared.borrow().caps & (1 << CAP_MENU) != 0 && !b.scripts.iter().any(|p| p == "ps5_menu.luau") {
+                if let Some(src) = b.files.get("ps5_menu.luau") { vm.load("ps5_menu.luau", src).map_err(|e| format!("ps5_menu.luau: {e}"))?; }
+            }
             Ok(vm)
         })();
         match made {
             Ok(vm) => {
                 let errs = vm.fire("resource_started", &[Json::from(name.clone())]);
-                self.running.insert(name.clone(), Running { vm, hash: b.hash.clone() });
-                for e in errs {
-                    self.say(format!("[{name}] {e}"));
+                self.running.insert(name.clone(), Running { vm, hash: b.hash.clone(), errors: (Instant::now(), 0) });
+                self.report(errs.into_iter().map(|e| (name.clone(), e)).collect());
+                if self.running.contains_key(&name) {
+                    self.say(format!("resource {name} running ({})", &b.hash[..8.min(b.hash.len())]));
                 }
-                self.say(format!("resource {name} running ({})", &b.hash[..8.min(b.hash.len())]));
             }
-            Err(e) => self.say(format!("resource {name} not run: {e}")),
+            Err(e) => {
+                // its scripts failed to load: off, and not tried again at this version
+                self.disabled.insert(name.clone(), b.hash.clone());
+                self.say(format!("resource {name} not run: {e}"));
+                self.report(Vec::new());
+            }
         }
     }
 
@@ -660,7 +876,21 @@ impl Host {
             vm.function("", "IsNuiReady", |_, ()| Ok(false))?;
             vm.function("", "IsNuiFocused", |_, ()| Ok(false))?;
             vm.function("", "SendNUIMessage", |_, _: Value| Ok((false, Some("no page on the PS5".to_string()))))?;
+            // Robust (b194r): FiveM-style resources (KiwiRP...) call these at load; with no page they are
+            // no-ops, noted once per resource and function, so the script goes on instead of failing.
+            for f in NUI_STUBS {
+                let (shared, owner) = (self.shared.clone(), name.clone());
+                vm.function("", f, move |_, _: Variadic<Value>| {
+                    let mut s = shared.borrow_mut();
+                    if s.noted.insert(format!("{owner}:{f}")) {
+                        s.notes.push(format!("[{owner}] {f}: no page on the PS5, ignored"));
+                    }
+                    Ok(())
+                })?;
+            }
+            if self.shared.borrow().caps & (1 << CAP_MENU) != 0 { self.nui_fallback(vm, b)?; }
         }
+        if self.shared.borrow().caps & (1 << CAP_MENU) != 0 { self.ps5menu_api(vm, &name)?; }
         let shared = self.shared.clone();
         vm.function("net", "emit", move |lua, (event, args): (String, Variadic<Value>)| {
             shared.borrow_mut().out.push(Out::Emit(event, to_json(lua, args)?));
@@ -684,6 +914,21 @@ impl Host {
             let k = surface(&surf)?;
             shared.borrow_mut().put(k, &owner, None);
             Ok(())
+        })?;
+        let shared = self.shared.clone();
+        // M15b49m: the game's own notices are not on the PS5 yet: shown with Duo's ticker, title and line in one.
+        vm.function("ui", "game_notice", move |_, (kind, title, line, secs): (String, String, Option<String>, Option<f64>)| {
+            if !matches!(kind.as_str(), "big" | "toast" | "tip" | "card" | "banner") {
+                return Err(mlua::Error::runtime(format!("ui.game_notice: unknown kind {kind}")));
+            }
+            let mut s = shared.borrow_mut();
+            cap(&mut s, CAP_NOTICE)?;
+            let cut = |t: &str| -> String { t.chars().filter(|c| !c.is_control()).take(200).collect() };
+            let mut text = cut(&title);
+            if let Some(l) = line.as_deref().filter(|l| !l.is_empty()) { text.push_str(": "); text.push_str(&cut(l)); }
+            let ms = (secs.filter(|v| v.is_finite()).unwrap_or(4.0).clamp(0.5, 30.0) * 1000.0) as u32;
+            s.to_ps5.push(ToPs5::Notify(ps5_words(&text).chars().take(300).collect(), ms.min(15_000)));
+            Ok(true)
         })?;
         let shared = self.shared.clone();
         vm.function("ui", "notify", move |_, (text, ms): (String, Option<u32>)| {
@@ -816,6 +1061,7 @@ impl Host {
         vm.function("skin", "set", move |_, model: String| {
             let model = u64::from_str_radix(model.trim_start_matches("0x"), 16).map_err(|_| mlua::Error::runtime("not a model hash"))?;
             let mut s = shared.borrow_mut();
+            cap(&mut s, CAP_SKIN)?;
             s.skin = Some(model);
             s.to_ps5.push(ToPs5::Skin(Some(model)));
             Ok(())
@@ -823,6 +1069,7 @@ impl Host {
         let shared = self.shared.clone();
         vm.function("skin", "reset", move |_, ()| {
             let mut s = shared.borrow_mut();
+            cap(&mut s, CAP_SKIN)?;
             s.skin = None;
             s.to_ps5.push(ToPs5::Skin(None));
             Ok(())
@@ -834,7 +1081,9 @@ impl Host {
             if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 return Err(mlua::Error::runtime("not a place"));
             }
-            shared.borrow_mut().to_ps5.push(ToPs5::Teleport([x, y, z]));
+            let mut s = shared.borrow_mut();
+            cap(&mut s, CAP_TELEPORT)?;
+            s.to_ps5.push(ToPs5::Teleport([x, y, z]));
             Ok(())
         })?;
         vm.function("teleport", "busy", |_, ()| Ok(false))?;
@@ -886,6 +1135,18 @@ impl Host {
             let roster_key = action("roster").map_or(0, |a| a.1);
             let close_roster = s.nui_focus.contains("roster") && pad_action(pad_pressed, pad_down, 0, roster_key);
             if close_roster { s.nui_focus.remove("roster"); s.capture.remove("roster"); }
+            // M15b50m: the fallback menu shown on the left panel takes the pad (its O goes to it, not the close-all below)
+            let mut pad_pressed = pad_pressed;
+            let shown = s.surfaces[0].clone().filter(|o| s.nui_menus.contains_key(o) && s.nui_focus.contains(o));
+            if let Some(o) = shown {
+                if let Some(m) = s.nui_menus.get_mut(&o) {
+                    let pick = crate::nui_menu::press(m, pad_pressed);
+                    let p = crate::nui_menu::draw(m);
+                    s.put(0, &o, Some(p));
+                    if let Some(k) = pick { s.nui_q.push((o.clone(), k)); }
+                }
+                pad_pressed &= !pad::CIRCLE;
+            }
             if pad_pressed & pad::CIRCLE != 0 && !s.nui_focus.is_empty() {
                 let gone = std::mem::take(&mut s.nui_focus);
                 for g in gone { s.capture.remove(&g); }
@@ -893,22 +1154,7 @@ impl Host {
             s.pad_pressed = pad_pressed;
             s.pad_down = pad_down;
         }
-        let mut errs = Vec::new();
-        for (rname, r) in &self.running {
-            let mut e = r.vm.fire("tick", &[]);
-            e.extend(r.vm.tick());
-            errs.extend(e.into_iter().map(|e| format!("[{rname}] {e}")));
-        }
-        // a row picked in the F3 menu goes to the resource whose page it is (FasterMP: `menu_select`)
-        let picked = self.shared.borrow_mut().menu.take();
-        if let Some((owner, id)) = picked {
-            if let Some(r) = self.running.get(&owner) {
-                errs.extend(r.vm.fire("menu_select", &[Json::from(id)]).into_iter().map(|e| format!("[{owner}] {e}")));
-            }
-        }
-        for e in errs {
-            self.say(e);
-        }
+        self.run_scripts();
         self.flush(client);
         let mut s = self.shared.borrow_mut();
         s.arbitrate();
@@ -916,6 +1162,53 @@ impl Host {
         // Text no resource took this tick is dropped, as in FasterMP.
         s.typed.clear();
         std::mem::take(&mut s.to_ps5)
+    }
+
+    /// One tick of every resource's scripts; their errors are reported per resource.
+    fn run_scripts(&mut self) {
+        let mut errs = Vec::new();
+        for (rname, r) in &self.running {
+            let mut e = r.vm.fire("tick", &[]);
+            e.extend(r.vm.tick());
+            errs.extend(e.into_iter().map(|e| (rname.clone(), e)));
+        }
+        // M15b50m: fallback menu picks, to the resource's page callback or adapter (no borrow held: they call back in)
+        let picks = std::mem::take(&mut self.shared.borrow_mut().nui_q);
+        for (owner, pick) in picks {
+            let Some(r) = self.running.get(&owner) else { continue };
+            use crate::nui_menu::Pick;
+            let res = match pick {
+                Pick::Callback(cb, data) => {
+                    let sh = self.shared.clone();
+                    r.vm.dispatch_nui(&cb, &data, move |reply| {
+                        // the page shows a refusal as a note; here it goes to the ticker
+                        if let Ok(j) = reply { if j["ok"] == Json::Bool(false) {
+                            let e = j["error"].as_str().unwrap_or("refused").chars().take(160).collect::<String>();
+                            sh.borrow_mut().to_ps5.push(ToPs5::Notify(ps5_words(&e), 3000));
+                        } }
+                    })
+                }
+                Pick::Adapter(id) => r.vm.guarded(|| {
+                    let f: mlua::Function = r.vm.lua().named_registry_value("ps5menu:pick")?;
+                    f.call::<()>(to_lua(r.vm.lua(), &id)?)
+                }),
+                Pick::Close => {
+                    let close = nui_callbacks(r.vm.lua()).into_iter().find(|c| is_close(c));
+                    let res = match close { Some(c) => r.vm.dispatch_nui(&c, &Json::Object(Default::default()), |_| {}), None => Ok(()) };
+                    menu_off(&mut self.shared.borrow_mut(), &owner);
+                    res
+                }
+            };
+            if let Err(e) = res { errs.push((owner.clone(), format!("menu pick: {e}"))); }
+        }
+        // a row picked in the F3 menu goes to the resource whose page it is (FasterMP: `menu_select`)
+        let picked = self.shared.borrow_mut().menu.take();
+        if let Some((owner, id)) = picked {
+            if let Some(r) = self.running.get(&owner) {
+                errs.extend(r.vm.fire("menu_select", &[Json::from(id)]).into_iter().map(|e| (owner.clone(), e)));
+            }
+        }
+        self.report(errs);
     }
 
     fn flush(&mut self, client: &Client) {
@@ -945,14 +1238,216 @@ impl Host {
         for (rname, r) in &self.running {
             match r.vm.command(cmd, me, &args, line) {
                 None => continue,
-                Some(Err(e)) => err = Some(format!("[{rname}] /{cmd}: {e}")),
+                Some(Err(e)) => err = Some((rname.clone(), format!("/{cmd}: {e}"))),
                 Some(Ok(())) => {}
             }
             if let Some(e) = err {
-                self.say(e);
+                self.report(vec![e]);
             }
             return;
         }
         self.shared.borrow_mut().out.push(Out::Command(line.to_owned()));
+    }
+}
+
+/// Tests only (feature sim-ps5-unwind): the PS5 payload's unwinder finds no frames (its `dl_iterate_phdr` stub
+/// reports no loaded objects), so a C++ throw has no handler and the process aborts ("phase 1 unwinding").
+/// This makes the same true on Linux: a Luau build that reports errors by C++ throw dies in the tests below;
+/// one built with `-DLUA_USE_LONGJMP=1` (what `ps5/build-bridge-ps5.sh` does) does not.
+#[cfg(all(test, feature = "sim-ps5-unwind"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn _Unwind_Find_FDE(_pc: *const std::ffi::c_void, _bases: *mut std::ffi::c_void) -> *const std::ffi::c_void {
+    std::ptr::null()
+}
+
+#[cfg(test)]
+mod robust_tests {
+    use super::*;
+
+    fn bundle(name: &str, script: &str) -> Bundle {
+        let mut files = BTreeMap::new();
+        files.insert("client.luau".to_string(), script.to_string());
+        Bundle::new(name, vec!["client.luau".to_string()], files)
+    }
+
+    fn lines(h: &Host) -> String {
+        h.lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    /// KiwiRP's kiwi_rideau/client.luau:109: RegisterNUICallback at load, in a resource with no page.
+    #[test]
+    fn no_page_nui_calls_are_noted_once_and_ignored() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        h.shared.borrow_mut().caps &= !(1 << CAP_MENU); // M15b50m: as before the fallback menus (ui.menu off)
+        h.start(bundle("kiwi_rideau", "RegisterNUICallback('a', function() end)\nRegisterNUICallback('b', function() end)\nSetNuiFocus(true, true)\nSendNUIMessage({type='x'})\non('tick', function() SetNuiFocus(false, false) end)"));
+        assert_eq!(h.running(), vec!["kiwi_rideau".to_string()], "{}", lines(&h));
+        h.run_scripts();
+        h.run_scripts();
+        let l = lines(&h);
+        assert_eq!(l.matches("RegisterNUICallback: no page").count(), 1, "{l}");
+        assert_eq!(l.matches("SetNuiFocus: no page").count(), 1, "{l}");
+    }
+
+    /// The same calls, but the function is one nobody defined: the load fails, the resource is off, the rest run.
+    #[test]
+    fn a_script_that_fails_at_load_is_not_run_and_the_others_are() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        h.start(bundle("good", "n = 0\non('tick', function() n = n + 1; if n == 2 then execute('') end end)"));
+        h.start(bundle("nil_call", "NoSuchFunction('x')"));
+        h.start(bundle("syntax", "local = = ("));
+        h.start(bundle("thrower", "error('boom at load')"));
+        h.start(bundle("table_error", "error({code = 7})"));
+        assert_eq!(h.running(), vec!["good".to_string()], "{}", lines(&h));
+        h.run_scripts();
+        let l = lines(&h);
+        for n in ["nil_call", "syntax", "thrower", "table_error"] {
+            assert!(l.contains(&format!("resource {n} not run")), "{n}: {l}");
+        }
+        // a failed one is not tried again at the same version
+        let b = bundle("nil_call", "NoSuchFunction('x')");
+        h.start(b.clone());
+        assert!(!h.running().contains(&"nil_call".to_string()));
+    }
+
+    /// An error in every tick: reported, counted, and the resource switched off after MAX_ERRORS; the good one keeps going.
+    #[test]
+    fn a_resource_that_keeps_throwing_is_switched_off() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        h.start(bundle("good", "ticks = 0\non('tick', function() ticks = ticks + 1 end)"));
+        h.start(bundle("bad", "RegisterNUICallback('x', function() end)\non('tick', function() error('tick failed') end)"));
+        assert_eq!(h.running().len(), 2, "{}", lines(&h));
+        for _ in 0..(MAX_ERRORS + 5) {
+            h.run_scripts();
+        }
+        assert_eq!(h.running(), vec!["good".to_string()], "{}", lines(&h));
+        let l = lines(&h);
+        assert!(l.contains("resource bad switched off"), "{l}");
+        assert_eq!(l.matches("tick failed").count() as u32, MAX_ERRORS, "{l}");
+        // and the good one's scripts still run
+        let good = h.running.get("good").unwrap();
+        assert_eq!(good.vm.eval("ticks").unwrap(), serde_json::json!(MAX_ERRORS + 5));
+    }
+
+    /// An error inside a network event handler, and inside a stopping handler.
+    #[test]
+    fn event_and_stop_handler_errors_are_contained() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        h.start(bundle("evil", "on('player_joined', function() error('joined') end)\non('resource_stopping', function() error('stopping') end)"));
+        for _ in 0..3 { h.fire_all("player_joined", &[serde_json::json!({"id": 1, "name": "x"})]); }
+        h.stop_all();
+        let l = lines(&h);
+        assert_eq!(l.matches("client.luau:1: joined").count(), 3, "{l}");
+        assert!(l.contains("stopping"), "{l}");
+        assert!(h.running().is_empty());
+    }
+
+    /// A script that never ends is stopped by the VM's time limit and the resource switched off.
+    #[test]
+    fn a_script_stuck_in_a_loop_is_switched_off() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        h.start(bundle("good", "on('tick', function() end)"));
+        h.start(bundle("loop", "on('tick', function() while true do end end)"));
+        assert_eq!(h.running().len(), 2, "{}", lines(&h));
+        h.run_scripts();
+        assert_eq!(h.running(), vec!["good".to_string()], "{}", lines(&h));
+    }
+
+    #[test]
+    fn caps_file() {
+        assert_eq!(caps_for("", "a:1"), CAPS_DEFAULT);
+        assert_eq!(caps_for("* -fx.skin\nb:2 fx.car", "a:1"), CAPS_DEFAULT & !2);
+        assert_eq!(caps_for("* -all  # nothing\na:1 fx.notice fx.car", "a:1"), (1 << CAP_NOTICE) | (1 << 5));
+    }
+
+    // ---- M15b50m: NUI fallback menus ----
+    fn eval(h: &Host, name: &str, e: &str) -> Json { h.running.get(name).unwrap().vm.eval(e).unwrap() }
+    fn press(h: &mut Host, name: &str, bits: u32) {
+        let mut s = h.shared.borrow_mut();
+        let pick = crate::nui_menu::press(s.nui_menus.get_mut(name).expect("menu shown"), bits);
+        if let Some(p) = pick { s.nui_q.push((name.to_string(), p)); }
+        drop(s);
+        h.run_scripts();
+    }
+
+    /// SixM's own menu library (peds/menu.luau, verbatim) behind its HTML page: drawn and worked with the pad.
+    #[test]
+    fn sixm_mod_menu_on_the_pad() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        let mut files = BTreeMap::new();
+        files.insert("menu.luau".to_string(), include_str!("../tests-data/sixm_mod_menu.luau").to_string());
+        files.insert("client.luau".to_string(), r#"
+            hits, tog = 0, false
+            local m = SixMModMenu.new({ title = "Test", pages = {
+                main = { title = "Main", items = {
+                    { id = "hi", label = "Say hi", kind = "button", onSelect = function() hits += 1 end },
+                    { id = "t", label = "Toggle", kind = "toggle", value = false, onSelect = function(v) tog = v end },
+                    { id = "sub", label = "More", kind = "submenu", page = "more" } } },
+                more = { title = "More", items = { { id = "no", label = "Nope", kind = "button", onSelect = function() return false, "not today" end } } } } })
+            opened = m.open()
+        "#.to_string());
+        files.insert("ui/index.html".to_string(), "<html></html>".to_string());
+        h.start(Bundle::new("zz_menu", vec!["menu.luau".to_string(), "client.luau".to_string()], files));
+        assert_eq!(h.running(), vec!["zz_menu".to_string()], "{}", lines(&h));
+        assert_eq!(eval(&h, "zz_menu", "opened"), Json::Bool(true));
+        assert!(h.shared.borrow().capture.contains("zz_menu"));
+        assert_eq!(h.shared.borrow().nui_menus["zz_menu"].items.len(), 3);
+        press(&mut h, "zz_menu", pad::CROSS);
+        assert_eq!(eval(&h, "zz_menu", "hits"), Json::from(1));
+        press(&mut h, "zz_menu", pad::DOWN);
+        press(&mut h, "zz_menu", pad::CROSS);
+        assert_eq!(eval(&h, "zz_menu", "tog"), Json::Bool(true));
+        assert_eq!(h.shared.borrow().nui_menus["zz_menu"].items[1].value, Json::Bool(true), "redrawn from the page's new message");
+        press(&mut h, "zz_menu", pad::DOWN);
+        press(&mut h, "zz_menu", pad::CROSS); // submenu
+        assert_eq!(h.shared.borrow().nui_menus["zz_menu"].page, "More");
+        press(&mut h, "zz_menu", pad::CROSS); // declined: a ticker note
+        assert!(h.shared.borrow().to_ps5.iter().any(|t| matches!(t, ToPs5::Notify(n, _) if n.contains("not today"))));
+        press(&mut h, "zz_menu", pad::CIRCLE); // back to Main
+        assert_eq!(h.shared.borrow().nui_menus["zz_menu"].page, "Main");
+        press(&mut h, "zz_menu", pad::CIRCLE); // closes
+        let s = h.shared.borrow();
+        assert!(s.nui_menus.is_empty() && s.nui_focus.is_empty() && !s.capture.contains("zz_menu"), "{}", lines(&h));
+    }
+
+    /// A resource with its own panels (ui.show) keeps them; one with a plain page gets a list from its messages.
+    #[test]
+    fn native_panels_kept_and_generic_pages_listed() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        h.start(bundle("own", "ready = IsNuiReady()\nif not ready then ui.show('left', 20, {}) end"));
+        assert_eq!(eval(&h, "own", "ready"), Json::Bool(false));
+        h.start(bundle("shop", r#"
+            bought = nil
+            RegisterNUICallback('buy', function(d, cb) bought = d.name; cb({ok = true}) end)
+            RegisterNUICallback('close', function(d, cb) closed = true; cb({}) end)
+            ready = IsNuiReady()
+            SetNuiFocus(true, true)
+            SendNUIMessage({type = 'open', items = {{name = 'Bread'}, {name = 'Milk'}}})
+        "#));
+        assert_eq!(eval(&h, "shop", "ready"), Json::Bool(true));
+        press(&mut h, "shop", pad::DOWN);
+        press(&mut h, "shop", pad::CROSS);
+        assert_eq!(eval(&h, "shop", "bought"), Json::from("Milk"));
+        press(&mut h, "shop", pad::CIRCLE);
+        assert_eq!(eval(&h, "shop", "closed"), Json::Bool(true));
+        assert!(h.shared.borrow().nui_menus.is_empty());
+    }
+
+    /// A shipped ps5_menu.luau adapter; and ui.menu off in caps.txt: no fallback at all.
+    #[test]
+    fn adapter_and_cap_off() {
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        let mut files = BTreeMap::new();
+        files.insert("client.luau".to_string(), "SendNUIMessage({type='x'})".to_string());
+        files.insert("ps5_menu.luau".to_string(), "ps5menu.show('Garage', {{id = 1, label = 'Car A'}, {id = 2, label = 'Car B'}}, function(id) got = id end)".to_string());
+        h.start(Bundle::new("garage", vec!["client.luau".to_string()], files));
+        press(&mut h, "garage", pad::DOWN);
+        press(&mut h, "garage", pad::CROSS);
+        assert_eq!(eval(&h, "garage", "got"), Json::from(2));
+        let mut h = Host::new(std::env::temp_dir().join("sixm-robust-cache"));
+        h.shared.borrow_mut().caps = caps_for("* -ui.menu", "x");
+        h.start(bundle("shop", "RegisterNUICallback('buy', function() end)\nready = IsNuiReady()\nSetNuiFocus(true, true)\nSendNUIMessage({items = {{name = 'A'}}})\nhas = ps5menu ~= nil"));
+        assert_eq!(eval(&h, "shop", "ready"), Json::Bool(false));
+        assert_eq!(eval(&h, "shop", "has"), Json::Bool(false));
+        assert!(h.shared.borrow().nui_menus.is_empty());
     }
 }

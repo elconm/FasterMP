@@ -48,14 +48,21 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 const FOUND_WITHIN: f32 = 1.5;
 /// Left free this long once found, to settle on the ground, then held.
 const SETTLE: Duration = Duration::from_millis(1500);
+/// How far someone made to measure may be from their spot before they are
+/// put back: a camera is on them.
+const OFF_BY: f32 = 0.02;
+/// Whether a ped looks at what goes on around it: (ped, on). Tried live.
+const AMBIENT_LOOKS: u64 = 0xED71_1D80_4A7D_349C;
 /// How long before an interaction the game would not make is tried again.
 const RETRY_PROMPT: Duration = Duration::from_secs(2);
 /// The longest a placed person in clothes of the script's stays out of sight
 /// while they go on: then it shows, dressed or not.
 const VEIL_FOR: Duration = Duration::from_secs(10);
 /// The longest a person no longer asked for stays in sight while the people
-/// asked for instead are on their way.
+/// asked for instead are on their way, and the longest in all when others
+/// still are asked for meanwhile.
 const NEXT_FOR: Duration = Duration::from_secs(8);
+const NEXT_AT_MOST: Duration = Duration::from_secs(30);
 
 /// One organizer the script asked for: where, facing which way (degrees,
 /// 0 north, counter-clockwise), and who.
@@ -71,6 +78,21 @@ pub(crate) struct Want {
     /// it is dressed in can change without it being made again; being
     /// dressed or not can't, as its own clothes don't come back.
     pub dressed: bool,
+    /// A look made to measure (`pieces`): its key with `tailor`.
+    pub look: Option<u64>,
+}
+
+impl Want {
+    /// The same person in the same place, whichever way they face: they are
+    /// turned, not made again.
+    fn same_person(&self, other: &Want) -> bool {
+        Want { heading: other.heading, ..*self } == *other
+    }
+}
+
+/// Whether two lists ask for the same people, whichever way each faces.
+pub(crate) fn same_people(a: &[Want], b: &[Want]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_person(b))
 }
 
 /// `race.organizers({{x=, y=, z=, heading=, model="hex"}, ...})`.
@@ -131,9 +153,20 @@ fn parse_within(
             Value::String(s) => Some(preset_key(&s.to_str()?)?),
             _ => return Err(mlua::Error::runtime("a preset is 8 hex digits, as skin.preset gives it")),
         };
+        let look = match t.get::<Value>("pieces")? {
+            Value::Nil => None,
+            Value::Table(list) => {
+                Some(crate::outfit::made::pieces_of(&list).map_err(|e| mlua::Error::runtime(format!("pieces: {e}")))?)
+            }
+            _ => return Err(mlua::Error::runtime("pieces is a list of hex names")),
+        };
+        if look.is_some() && preset.is_some() {
+            return Err(mlua::Error::runtime("a person has a preset or pieces, not both"));
+        }
         if out.len() < most {
             let dressed = !matches!(t.get::<Value>("items")?, Value::Nil);
-            out.push(Want { at, heading: heading.rem_euclid(360.0), model, preset, dressed });
+            let look = look.map(|pieces| crate::tailor::order(model, pieces));
+            out.push(Want { at, heading: heading.rem_euclid(360.0), model, preset, dressed, look });
         }
     }
     Ok(out)
@@ -163,8 +196,9 @@ pub(crate) fn may_change(last: Option<Instant>, now: Instant) -> bool {
 enum State {
     /// Not here: too far, or waiting its turn.
     Away,
-    /// Asked of the game; the peds there before.
-    Asked { before: HashSet<Guid>, since: Instant },
+    /// Asked of the game; the peds there before, and the number of the
+    /// request with `tailor` for a look made to measure.
+    Asked { before: HashSet<Guid>, since: Instant, request: Option<u64> },
     /// Here, since; held once settled.
     Here { ped: Guid, since: Instant, held: bool },
     Failed { since: Instant },
@@ -187,6 +221,8 @@ struct Organizer {
     prompt_failed: bool,
     /// Why it could not be asked for has been logged: once is enough.
     told: bool,
+    /// Asked to face another way since it was last turned.
+    turn: bool,
 }
 
 impl Organizer {
@@ -198,6 +234,7 @@ impl Organizer {
             tried: None,
             prompt_failed: false,
             told: false,
+            turn: false,
         }
     }
 
@@ -222,19 +259,37 @@ impl Organizer {
 /// way (looked for until `FIND_FOR`), or found then (removed once `SETTLE`
 /// has passed since, unless another part of sixm has them by then). `touched`:
 /// they stood as an organizer, so there is something of ours to undo.
-/// `waits`: it was in sight when its set changed, since then, and stays in
-/// sight while the people asked for instead come (see [`stays`]); `hidden`:
+/// `waits`: it was in sight when its set changed, and stays in sight while the
+/// people asked for instead come (see [`stays`]); `hidden`:
 /// taken out of sight, to be removed.
 enum Orphan {
-    Asked { want: Want, before: HashSet<Guid>, since: Instant },
-    Found { ped: Guid, found: Instant, touched: bool, waits: Option<Instant>, hidden: bool },
+    Asked { want: Want, before: HashSet<Guid>, since: Instant, request: Option<u64> },
+    Found { ped: Guid, found: Instant, touched: bool, waits: Option<Waits>, hidden: bool },
+}
+
+/// How long one in sight waits for those asked for instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Waits {
+    since: Instant,
+    until: Instant,
+}
+
+impl Waits {
+    fn from(now: Instant) -> Waits {
+        Waits { since: now, until: now + NEXT_FOR }
+    }
+
+    /// Someone else is asked for: their time begins again, but not for ever.
+    fn renewed(self, now: Instant) -> Waits {
+        Waits { until: (now + NEXT_FOR).min(self.since + NEXT_AT_MOST), ..self }
+    }
 }
 
 impl Orphan {
     fn waiting(self) -> Orphan {
         match self {
             Orphan::Found { ped, found, touched, hidden, .. } => {
-                Orphan::Found { ped, found, touched, waits: Some(Instant::now()), hidden }
+                Orphan::Found { ped, found, touched, waits: Some(Waits::from(Instant::now())), hidden }
             }
             asked => asked,
         }
@@ -244,7 +299,7 @@ impl Orphan {
 /// An organizer's state given up: what is left to remove.
 fn leave(want: Want, state: State) -> Option<Orphan> {
     match state {
-        State::Asked { before, since } => Some(Orphan::Asked { want, before, since }),
+        State::Asked { before, since, request } => Some(Orphan::Asked { want, before, since, request }),
         State::Here { ped, since, .. } => {
             Some(Orphan::Found { ped, found: since, touched: true, waits: None, hidden: false })
         }
@@ -252,13 +307,13 @@ fn leave(want: Want, state: State) -> Option<Orphan> {
     }
 }
 
-/// Whether a person no longer asked for, in sight since its set changed at
-/// `waits`, stays in sight now: while the people asked for instead are still
-/// `coming`, for at most [`NEXT_FOR`]. Then it goes the moment they show, so
+/// Whether a person no longer asked for, in sight when its set changed, stays
+/// in sight now: while the people asked for instead are still `coming`, for
+/// as long as it `waits`. Then it goes the moment they show, so
 /// the old and the new never stand there together, and nobody is left with an
 /// empty spot while the new one is made and dressed.
-fn stays(waits: Option<Instant>, coming: bool, now: Instant) -> bool {
-    waits.is_some_and(|at| coming && now.saturating_duration_since(at) < NEXT_FOR)
+fn stays(waits: Option<Waits>, coming: bool, now: Instant) -> bool {
+    waits.is_some_and(|w| coming && now < w.until)
 }
 
 /// What to do with a person taken for an organizer.
@@ -297,8 +352,11 @@ fn arrange(old: Vec<Organizer>, want: &[Want]) -> (Vec<Organizer>, Vec<Organizer
     let mut left: Vec<Option<Organizer>> = old.into_iter().map(Some).collect();
     let mut list = Vec::with_capacity(want.len());
     for w in want {
-        let found = left.iter_mut().find(|o| o.as_ref().is_some_and(|o| o.want == *w)).and_then(Option::take);
-        list.push(found.unwrap_or_else(|| Organizer::new(*w)));
+        let found = left.iter_mut().find(|o| o.as_ref().is_some_and(|o| o.want.same_person(w))).and_then(Option::take);
+        let mut o = found.unwrap_or_else(|| Organizer::new(*w));
+        o.turn |= o.want.heading != w.heading;
+        o.want = *w;
+        list.push(o);
     }
     let gone: Vec<Organizer> = left.into_iter().flatten().collect();
     let changed = before.len() != want.len() || before.iter().zip(want).any(|(a, b)| a != b);
@@ -344,10 +402,20 @@ impl Organizers {
         // In the order asked for, as the script numbers them: those no longer
         // asked for go, new ones join. A press is the script's number for
         // one, so one from before a change is dropped.
+        let others = want.iter().any(|w| !self.list.iter().any(|o| o.want.same_person(w)));
         let (list, gone, changed) = arrange(std::mem::take(&mut self.list), want);
         self.list = list;
         if changed {
             self.pressed = None;
+        }
+        if others {
+            // Others are asked for again before the last ones came: who is in
+            // sight waits for these now. Not for one only turned.
+            for o in &mut self.orphans {
+                if let Orphan::Found { waits: Some(w), .. } = o {
+                    *w = w.renewed(Instant::now());
+                }
+            }
         }
         for o in gone {
             let shown = matches!(o.state, State::Here { ped, .. } if !self.veiled.contains(&ped));
@@ -363,7 +431,7 @@ impl Organizers {
         let Some(me) = game::player_ped(m).and_then(|p| game::coords(m, p)) else { return };
         // One request in flight at a time: two near each other could not be
         // told apart.
-        let mut asking = self.others.asking || self.asking();
+        let mut asking = self.others.asking || self.asking() || crate::tailor::asking();
         let held = self.held_with_others();
         let mut leaving = Vec::new();
         let mut came = false;
@@ -393,6 +461,12 @@ impl Organizers {
                     if !held && since.elapsed() >= SETTLE {
                         hold(m, ped, o.want.heading);
                     }
+                    if !held && o.want.look.is_some() {
+                        keep_in_place(m, ped, o.want.at);
+                    }
+                    if std::mem::take(&mut o.turn) {
+                        let _ = world::set_heading(m, ped, o.want.heading);
+                    }
                     if since.elapsed() >= VEIL_FOR && self.veiled.remove(&ped) {
                         // Its clothes are taking too long: shown as it is.
                         seen(m, ped, true);
@@ -401,10 +475,13 @@ impl Organizers {
                     }
                     State::Here { ped, since, held: held || since.elapsed() >= SETTLE }
                 }
-                State::Away if gap <= NEAR && !asking => match ask(m, &o.want) {
-                    Ask::Asked(before) => {
-                        asking = true;
-                        State::Asked { before, since: Instant::now() }
+                State::Away if gap <= NEAR && !asking => match ask(m, &o.want).holding(&mut asking, crate::tailor::asking) {
+                    Ask::Asked(before, request) => {
+                        if request.is_some() {
+                            // The two would push each other off the spot.
+                            self.orphans.iter().for_each(|o| step_aside(m, o));
+                        }
+                        State::Asked { before, since: Instant::now(), request }
                     }
                     Ask::Loading => State::Away,
                     Ask::Refused(why) => {
@@ -421,9 +498,14 @@ impl Organizers {
                         State::Failed { since: Instant::now() }
                     }
                 },
-                State::Asked { before, since } => match find(m, &o.want, &before, &held) {
+                State::Asked { before, since, request } => match find(m, &o.want, &before, &held, request) {
                     Found::One(ped) => {
                         settle(m, ped, o.want.heading);
+                        if let Some(request) = request {
+                            crate::tailor::worn_by(request, ped);
+                            look_ahead(m, ped);
+                        }
+                        o.turn = false;
                         if o.want.dressed {
                             // Its own clothes come off before the script's go
                             // on: out of sight until it is dressed.
@@ -440,16 +522,18 @@ impl Organizers {
                         // Not certain which is ours: none is touched.
                         self.failed += 1;
                         asking = false;
+                        request.map(crate::tailor::not_found);
                         m.log(&format!("race: {n} people could be the organizer at {:?}: left out for now", o.want.at));
                         State::Failed { since: Instant::now() }
                     }
                     Found::None if since.elapsed() > FIND_FOR => {
                         self.failed += 1;
                         asking = false;
+                        request.map(crate::tailor::not_found);
                         m.log(&format!("race: no organizer came at {:?} (model {:016x})", o.want.at, o.want.model));
                         State::Failed { since: Instant::now() }
                     }
-                    Found::None => State::Asked { before, since },
+                    Found::None => State::Asked { before, since, request },
                 },
                 State::Failed { since } if retry_due(since.elapsed()) => State::Away,
                 other => other,
@@ -535,19 +619,27 @@ impl Organizers {
         let now = Instant::now();
         for o in std::mem::take(&mut self.orphans) {
             let keep = match o {
-                Orphan::Asked { want, before, since } => match find(m, &want, &before, &held) {
+                Orphan::Asked { want, before, since, request } => match find(m, &want, &before, &held, request) {
                     // Found: kept a while, in case it is a copy not yet
                     // registered; out of sight, as nobody asks for it now.
                     Found::One(ped) => {
+                        if let Some(request) = request {
+                            crate::tailor::worn_by(request, ped);
+                        }
                         seen(m, ped, false);
                         Some(Orphan::Found { ped, found: now, touched: false, waits: None, hidden: true })
                     }
                     Found::Unsure(n) => {
                         // Not certain which: none is touched.
+                        request.map(crate::tailor::not_found);
                         m.log(&format!("race: {n} people could be an organizer no longer wanted at {:?}: left", want.at));
                         None
                     }
-                    Found::None => (since.elapsed() <= FIND_FOR).then_some(Orphan::Asked { want, before, since }),
+                    Found::None if since.elapsed() > FIND_FOR => {
+                        request.map(crate::tailor::not_found);
+                        None
+                    }
+                    Found::None => Some(Orphan::Asked { want, before, since, request }),
                 },
                 Orphan::Found { ped, found, touched, waits, hidden } => {
                     if world::existence(m, ped) == Some(false) || held.contains(&ped) {
@@ -689,6 +781,8 @@ impl Organizers {
 
     /// FasterMP unloading: no tick comes after this, so those still waiting out
     /// `SETTLE` are decided now. Copies of other players go with sixm too.
+    /// One still on the way in a look made to measure is known by its look, and
+    /// taken away, by the FasterMP loaded next (`tailor::adopt`).
     pub(crate) fn unload(&mut self, m: &Mod) {
         self.clear(m);
         for o in std::mem::take(&mut self.orphans) {
@@ -1044,6 +1138,12 @@ impl Placed {
         crate::outfit::set_placed(here);
     }
 
+    /// How each person every resource placed is doing, in the order it asked
+    /// for them (`peds.states`).
+    pub(crate) fn states(&self) -> BTreeMap<String, Vec<PlacedState>> {
+        self.by_owner.iter().map(|(owner, set)| (owner.clone(), set.list.iter().map(placed_state).collect())).collect()
+    }
+
     /// The look of each person every resource placed, in the order it asked
     /// for them (`peds.presets`): the key `skin.preset` gives, or none while
     /// a person isn't here yet or its look can't be read. `read` is
@@ -1129,12 +1229,25 @@ impl Placed {
 
 /// What came of asking for a person.
 enum Ask {
-    /// Asked of the game; the peds there before.
-    Asked(HashSet<Guid>),
+    /// Asked of the game; the peds there before, and the number of the
+    /// request with `tailor` for a look made to measure.
+    Asked(HashSet<Guid>, Option<u64>),
     /// The model is still on its way: try again next frame.
     Loading,
     /// Not to be asked again for a while, and why.
     Refused(&'static str),
+}
+
+impl Ask {
+    /// Notes in `asking` whether the game has a request in flight after this:
+    /// this one, or for a look still to come, that of its `helper`.
+    fn holding(self, asking: &mut bool, helper: impl FnOnce() -> bool) -> Ask {
+        *asking = match self {
+            Ask::Asked(..) => true,
+            Ask::Loading | Ask::Refused(_) => helper(),
+        };
+        self
+    }
 }
 
 /// The model loaded, the peds here noted, and the ped asked for. A model
@@ -1142,13 +1255,40 @@ enum Ask {
 /// hash costs one call every few seconds, not every frame.
 fn ask(m: &Mod, w: &Want) -> Ask {
     let at = Vector3::new(w.at[0], w.at[1], w.at[2]);
-    choose(
+    // A look made to measure may not be ready, or not be one.
+    let (mut look, mut request) = (None, None);
+    let asked = choose(
         world::model_validity(m, w.model),
         || m.call(larp_mod_api::natives::IS_MODEL_A_PED, &larp_mod_api::Args::new().u64(w.model)).map(|r| r.bool()),
         || world::load_model(m, w.model),
         crate::pool::ped_snapshot,
-        || world::request_ped_with_preset(m, w.model, at, w.heading, w.preset).0,
-    )
+        || match w.look {
+            None => world::request_ped_with_preset(m, w.model, at, w.heading, w.preset).0,
+            Some(key) => match crate::tailor::step(m, w.model, key, at) {
+                crate::tailor::Step::Ready(number, name) => {
+                    let asked = world::request_ped_made(m, w.model, at, w.heading, name);
+                    if asked {
+                        request = Some(number);
+                    } else {
+                        crate::tailor::refused(m, number);
+                    }
+                    asked
+                }
+                crate::tailor::Step::Wait => {
+                    look = Some(Ask::Loading);
+                    false
+                }
+                crate::tailor::Step::Failed(why) => {
+                    look = Some(Ask::Refused(why));
+                    false
+                }
+            },
+        },
+    );
+    match look.unwrap_or(asked) {
+        Ask::Asked(before, _) => Ask::Asked(before, request),
+        other => other,
+    }
 }
 
 /// What to do about a person asked for, given the game's answers, each asked
@@ -1179,7 +1319,7 @@ fn choose(
     };
     let before: HashSet<Guid> = snapshot.into_iter().collect();
     if request() {
-        Ask::Asked(before)
+        Ask::Asked(before, None)
     } else {
         Ask::Refused("the game would not make one")
     }
@@ -1199,6 +1339,27 @@ fn state_name(state: &State, words: bool, prompted: bool, prompt_failed: bool) -
     }
 }
 
+/// How a placed person is doing, for its script.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PlacedState {
+    /// Not yet, or too far away to be made.
+    Waiting,
+    Here,
+    /// Asked for again in a few seconds, and why if it is the look: the
+    /// pieces its model doesn't have.
+    Failed(Option<crate::tailor::Failed>),
+}
+
+fn placed_state(o: &Organizer) -> PlacedState {
+    let look = o.want.look.and_then(crate::tailor::failed);
+    match o.state {
+        State::Here { .. } => PlacedState::Here,
+        _ if look.is_some() => PlacedState::Failed(look),
+        State::Failed { .. } => PlacedState::Failed(None),
+        _ => PlacedState::Waiting,
+    }
+}
+
 /// What the search for the ped asked for found.
 #[derive(Debug, PartialEq)]
 enum Found {
@@ -1211,8 +1372,9 @@ enum Found {
 /// The ped asked for: new since the request, of the model, at the spot, made
 /// by this script and by no other part of sixm (another player's copy, the
 /// shared people, a spawned one). Only when exactly one is: a passer-by is
-/// never this script's, and two that could be are both left alone.
-fn find(m: &Mod, w: &Want, before: &HashSet<Guid>, held: &HashSet<Guid>) -> Found {
+/// never this script's, and two that could be are both left alone. One made to
+/// measure, by this `request`, is also known by the look it was made from.
+fn find(m: &Mod, w: &Want, before: &HashSet<Guid>, held: &HashSet<Guid>, request: Option<u64>) -> Found {
     let Some(now) = crate::pool::ped_snapshot() else { return Found::None };
     let candidates: Vec<Guid> = fresh(now, before, held)
         .into_iter()
@@ -1222,6 +1384,7 @@ fn find(m: &Mod, w: &Want, before: &HashSet<Guid>, held: &HashSet<Guid>) -> Foun
                 && m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false)).is_some_and(|r| r.bool())
                 && !crate::puppets::is_puppet(g)
                 && !crate::is_ours(g)
+                && request.is_none_or(|r| crate::tailor::made_by(r, g))
         })
         .collect();
     pick(&candidates)
@@ -1262,11 +1425,37 @@ fn seen(m: &Mod, ped: Guid, on: bool) {
     }
 }
 
+/// While they come down on their feet: over their spot, where whoever took
+/// their place, or they themselves shifting their weight, would move them.
+fn keep_in_place(m: &Mod, ped: Guid, at: [f32; 3]) {
+    if let Some(c) = game::coords(m, ped)
+        && ((c.x - at[0]).powi(2) + (c.y - at[1]).powi(2)).sqrt() > OFF_BY
+    {
+        let _ = world::set_coords_no_offset(m, ped, Vector3::new(at[0], at[1], c.z));
+    }
+}
+
+/// Someone shown for their face looks straight ahead, not at passers-by.
+fn look_ahead(m: &Mod, ped: Guid) {
+    let _ = m.call(AMBIENT_LOOKS, &Args::new().guid(ped).bool(false));
+    let _ = m.call(n::TASK_CLEAR_LOOK_AT, &Args::new().guid(ped));
+}
+
+/// One still in sight until the next has come, on the same spot: nothing runs
+/// into them meanwhile. They are sent away after, or let go solid again.
+fn step_aside(m: &Mod, o: &Orphan) {
+    if let Orphan::Found { ped, waits: Some(_), .. } = o {
+        let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(*ped).bool(false).bool(false));
+        let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(*ped).bool(true));
+    }
+}
+
 /// Freed as the game had them: moving, hurt like anyone, falling.
 fn let_go(m: &Mod, ped: Guid) {
     if world::existence(m, ped) != Some(true) {
         return;
     }
+    let _ = m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(true).bool(true));
     let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(false));
     let _ = game::set_invincible(m, ped, false);
     let _ = m.call(n::SET_PED_CAN_RAGDOLL, &Args::new().guid(ped).int(1));
@@ -1284,7 +1473,7 @@ impl Organizers {
     /// An organizer whose person is being asked of the game.
     pub(crate) fn ask_for_test(&mut self, want: Want) {
         let mut o = Organizer::new(want);
-        o.state = State::Asked { before: HashSet::new(), since: Instant::now() };
+        o.state = State::Asked { before: HashSet::new(), since: Instant::now(), request: None };
         self.list.push(o);
     }
 }
@@ -1293,6 +1482,12 @@ impl Organizers {
 impl Placed {
     pub(crate) fn stand(&mut self, owner: &str, want: Want, ped: Guid) {
         self.by_owner.entry(owner.to_owned()).or_default().stand(want, ped);
+    }
+
+    /// Until when each of `owner`'s people no longer asked for waits for others.
+    pub(crate) fn waiting_until(&self, owner: &str) -> Vec<Instant> {
+        let until = |o: &Orphan| if let Orphan::Found { waits: Some(w), .. } = o { Some(w.until) } else { None };
+        self.by_owner.get(owner).map_or(Vec::new(), |s| s.orphans.iter().filter_map(until).collect())
     }
 
     /// How many of `owner`'s people stand, and how many are on their way to
@@ -1316,6 +1511,17 @@ impl Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn facing_another_way_is_the_same_person() {
+        let mut a = Organizer::new(spot(0.0));
+        a.state = State::Here { ped: Guid { low: 1, high: 1 }, since: Instant::now(), held: true };
+        let turned = Want { heading: 90.0, ..spot(0.0) };
+        assert!(same_people(&[spot(0.0)], &[turned]) && !same_people(&[spot(0.0)], &[spot(1.0)]));
+        let (list, gone, _) = arrange(vec![a], &[turned]);
+        assert!(gone.is_empty() && list[0].turn && list[0].want == turned);
+        assert!(matches!(list[0].state, State::Here { .. }));
+    }
 
     #[test]
     fn only_people_here_and_asked_to_be_dressed_are_dressed() {
@@ -1362,7 +1568,7 @@ mod tests {
     }
 
     fn spot(x: f32) -> Want {
-        Want { at: [x, 0.0, 0.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, dressed: false }
+        Want { at: [x, 0.0, 0.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, dressed: false, look: None }
     }
 
     fn lua_list(code: &str) -> mlua::Result<Vec<Want>> {
@@ -1374,7 +1580,7 @@ mod tests {
     #[test]
     fn a_placed_person_needs_a_model_and_a_list_has_at_most_sixteen() {
         let w = lua_list("return {{x=1, y=2, z=3, heading=-90, model='0c5b4035'}}").unwrap();
-        assert_eq!(w, [Want { at: [1.0, 2.0, 3.0], heading: 270.0, model: 0x0c5b_4035, preset: None, dressed: false }]);
+        assert_eq!(w, [Want { at: [1.0, 2.0, 3.0], heading: 270.0, model: 0x0c5b_4035, preset: None, dressed: false, look: None }]);
         assert!(lua_list("return {{x=1, y=2, z=3}}").is_err(), "no model is refused, not made a visitor");
         assert!(lua_list("return {{x=1, y=2, z=3, model='zz'}}").is_err());
         assert!(lua_list("return {{x=1, y=2, z=3, model=5}}").is_err());
@@ -1470,7 +1676,7 @@ mod tests {
         assert!(race.asking());
         let mut gone = Organizers::default();
         let since = Instant::now();
-        gone.orphans.push(Orphan::Asked { want: spot(2.0), before: HashSet::new(), since });
+        gone.orphans.push(Orphan::Asked { want: spot(2.0), before: HashSet::new(), since, request: None });
         assert!(gone.asking());
         assert!(!Organizers::default().asking());
     }
@@ -1490,11 +1696,38 @@ mod tests {
     #[test]
     fn a_person_in_sight_stays_only_while_the_new_ones_come_and_not_for_long() {
         let now = Instant::now();
-        let changed = now - Duration::from_secs(2);
+        let changed = Waits::from(now - Duration::from_secs(2));
         assert!(stays(Some(changed), true, now), "the new one isn't in sight yet");
         assert!(!stays(Some(changed), false, now), "the new one is in sight: it goes at once");
-        assert!(!stays(Some(now - NEXT_FOR), true, now), "not for longer than NEXT_FOR");
+        assert!(!stays(Some(Waits::from(now - NEXT_FOR)), true, now), "not for longer than NEXT_FOR");
         assert!(!stays(None, true, now), "never in sight, or nothing came instead: it goes");
+    }
+
+    #[test]
+    fn a_person_in_sight_waits_again_for_others_but_not_for_ever() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut waits = Waits::from(start);
+        // Others asked for every 5 s, and none of them ever comes.
+        for s in [5, 10, 15, 20, 25] {
+            waits = waits.renewed(at(s));
+            assert!(stays(Some(waits), true, at(s + 4)));
+        }
+        assert!(!stays(Some(waits), true, start + NEXT_AT_MOST));
+        assert!(!stays(Some(waits.renewed(at(60))), true, at(60)), "its time is over for good");
+    }
+
+    #[test]
+    fn nobody_else_is_asked_for_once_a_helper_is_on_its_way() {
+        let after = |answer: Ask, helper| {
+            let mut asking = false;
+            answer.holding(&mut asking, || helper);
+            asking
+        };
+        assert!(after(Ask::Loading, true), "the next in the list would be asked for beside the helper");
+        assert!(!after(Ask::Loading, false), "a model on its way holds nobody back");
+        assert!(!after(Ask::Refused(""), false));
+        assert!(after(Ask::Asked(HashSet::new(), None), false));
     }
 
     #[test]
@@ -1508,7 +1741,7 @@ mod tests {
         let waits = |o: Option<Orphan>| matches!(o, Some(Orphan::Found { waits: Some(_), .. }));
         assert!(waits(leave(spot(0.0), here().state).map(Orphan::waiting)));
         assert!(!waits(leave(spot(0.0), here().state)), "out of sight: nothing to wait for");
-        let asked = leave(spot(0.0), State::Asked { before: HashSet::new(), since: Instant::now() }).map(Orphan::waiting);
+        let asked = leave(spot(0.0), State::Asked { before: HashSet::new(), since: Instant::now(), request: None }).map(Orphan::waiting);
         assert!(matches!(asked, Some(Orphan::Asked { .. })), "one still on its way is never waited for");
     }
 
@@ -1542,7 +1775,7 @@ mod tests {
         let ped = Guid { low: 1, high: 2 };
         let found = Instant::now();
         assert!(matches!(leave(spot(0.0), State::Here { ped, since: found, held: true }), Some(Orphan::Found { ped: p, found: f, touched: true, waits: None, hidden: false }) if p == ped && f == found));
-        assert!(matches!(leave(spot(0.0), State::Asked { before: HashSet::new(), since: found }), Some(Orphan::Asked { .. })));
+        assert!(matches!(leave(spot(0.0), State::Asked { before: HashSet::new(), since: found, request: None }), Some(Orphan::Asked { .. })));
         assert!(leave(spot(0.0), State::Away).is_none());
         assert!(leave(spot(0.0), State::Failed { since: found }).is_none());
     }
@@ -1628,7 +1861,7 @@ mod tests {
         assert!(matches!(choose(Some(true), || Some(true), || true, || None, || true), Ask::Refused(_)));
         assert!(matches!(choose(None, || Some(true), || true, people, || false), Ask::Refused("the game would not make one")));
         // Loaded and made: asked, with the people there before.
-        let Ask::Asked(before) = choose(Some(true), || Some(true), || true, people, || true) else { panic!("not asked") };
+        let Ask::Asked(before, None) = choose(Some(true), || Some(true), || true, people, || true) else { panic!("not asked") };
         assert_eq!(before, HashSet::from([guid]));
         // A refused request waits out `RETRY_AFTER` and then is asked again.
         assert!(!retry_due(Duration::ZERO));
@@ -1644,8 +1877,8 @@ mod tests {
             .eval()
             .unwrap();
         let w = parse(&list, MOST).unwrap();
-        assert_eq!(w[0], Want { at: [1.0, 2.0, 3.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, dressed: false });
-        assert_eq!(w[1], Want { at: [4.0, 5.0, 6.0], heading: 270.0, model: 0x0c5b_4035, preset: None, dressed: false });
+        assert_eq!(w[0], Want { at: [1.0, 2.0, 3.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, dressed: false, look: None });
+        assert_eq!(w[1], Want { at: [4.0, 5.0, 6.0], heading: 270.0, model: 0x0c5b_4035, preset: None, dressed: false, look: None });
         let bad: Table = lua.load("return {{x=1, y=2}}").eval().unwrap();
         assert!(parse(&bad, MOST).is_err());
         let bad: Table = lua.load("return {{x=1, y=2, z=3, model='zz'}}").eval().unwrap();
