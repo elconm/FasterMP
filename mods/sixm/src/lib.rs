@@ -35,6 +35,7 @@ mod ghost_cars;
 mod game_phone;
 mod phone_held;
 mod game_picture;
+mod map_digits;
 mod map_numbers;
 mod map_zoom;
 mod bc7;
