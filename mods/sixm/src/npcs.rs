@@ -562,7 +562,20 @@ fn calm_guard(m: &Mod, g: Guid, player: Guid, stop: bool) -> bool {
 /// (puppets), not going already, not a shared object, not something sixm or
 /// a resource made (`is_ours`), not one of the shared crowd.
 fn unclaimed(g: Guid, player: Guid) -> bool {
-    cop_kept_because(g, player).is_none() && !crate::objects::is_object(g) && !crate::is_ours(g) && !is_shared(g)
+    !claimed_elsewhere(g, player) && !puppets::retired(g)
+}
+
+/// Whether something other than this sweep has a claim on `g`: a player, one
+/// another player's game runs, a shared object, something sixm or a resource
+/// made, or one of the shared crowd.
+fn claimed_elsewhere(g: Guid, player: Guid) -> bool {
+    g == player
+        || crate::skin::is_own(g)
+        || puppets::player_of(g).is_some()
+        || puppets::is_puppet(g)
+        || crate::objects::is_object(g)
+        || crate::is_ours(g)
+        || is_shared(g)
 }
 
 /// Whether an id still holds the guard noted: there, and the same model.
@@ -587,13 +600,22 @@ enum Next {
     /// Going, read to be still there and the same guard, but the removal
     /// queue no longer holds him: taken again.
     Retry,
+    /// Claimed since by something else (a resource, the shared crowd, a
+    /// shared object, another player's game): never taken by the swap back.
+    /// He is forgotten and left exactly as he is, calm included: whatever
+    /// claimed him owns him now, and calming can't be undone exactly (event
+    /// blocking can't be read here), so nothing more is written to him.
+    HandOver,
 }
 
-/// `queued`: whether the removal queue holds him now (puppets::retired).
-fn calmed_next(exists: Option<bool>, model: Option<u64>, queued: bool, c: Calmed) -> Next {
+/// `queued`: whether the removal queue holds him now (puppets::retired);
+/// `claimed`: whether something else has a claim on him ([`claimed_elsewhere`]).
+fn calmed_next(exists: Option<bool>, model: Option<u64>, queued: bool, claimed: bool, c: Calmed) -> Next {
     match (exists, model) {
         (Some(false), _) => Next::Forget,
         (Some(true), Some(m)) if m != c.model => Next::Forget,
+        // Already in the removal queue, it goes on; otherwise he is theirs.
+        (Some(true), Some(_)) if claimed && !queued => Next::HandOver,
         (Some(true), Some(_)) if !c.going => Next::Take,
         (Some(true), Some(_)) if !queued => Next::Retry,
         _ => Next::Wait,
@@ -607,12 +629,18 @@ fn calmed_next(exists: Option<bool>, model: Option<u64>, queued: bool, c: Calmed
 fn replace_calmed(m: &Mod) {
     let calmed = posts().calmed.clone();
     if calmed.is_empty() { return; }
-    let here = game::player_ped(m).and_then(|p| game::coords(m, p));
+    let player = game::player_ped(m).unwrap_or_default();
+    let here = game::coords(m, player);
     let mut ready: Vec<(f32, Guid)> = Vec::new();
     let mut forget: Vec<Guid> = Vec::new();
     for c in calmed {
-        match calmed_next(world::existence(m, c.who), world::model_of(m, c.who), puppets::retired(c.who), c) {
+        let claimed = claimed_elsewhere(c.who, player);
+        match calmed_next(world::existence(m, c.who), world::model_of(m, c.who), puppets::retired(c.who), claimed, c) {
             Next::Forget => forget.push(c.who),
+            Next::HandOver => {
+                m.log("cops: a calmed guard was claimed by something else since: left as he is, not taken");
+                forget.push(c.who);
+            }
             Next::Wait => {}
             Next::Take | Next::Retry => {
                 let d = match (here, game::coords(m, c.who)) { (Some(a), Some(b)) => a.distance(b), _ => f32::MAX };
@@ -624,7 +652,13 @@ fn replace_calmed(m: &Mod) {
     let now = Instant::now();
     let room = sweep_room(minute_room_now(now));
     // Marked going only once the removal queue holds him.
-    let going: Vec<Guid> = ready.iter().take(room).map(|&(_, g)| g).filter(|&g| delete_ambient(m, g)).collect();
+    // Claims read again just before each removal.
+    let going: Vec<Guid> = ready
+        .iter()
+        .take(room)
+        .map(|&(_, g)| g)
+        .filter(|&g| !claimed_elsewhere(g, player) && delete_ambient(m, g))
+        .collect();
     if !going.is_empty() {
         COP_TAKES.lock().unwrap_or_else(|e| e.into_inner()).extend(std::iter::repeat_n(now, going.len()));
         m.log(&format!("cops: took {} calmed guards for the game to replace ({} more to go)", going.len(), ready.len() - going.len()));
@@ -682,14 +716,19 @@ fn a_calmed_guard_is_forgotten_only_once_gone() {
     let g = Guid { low: 7, high: 0 };
     let calm = Calmed { who: g, model: 7, going: false };
     let going = Calmed { going: true, ..calm };
-    assert_eq!(calmed_next(Some(true), Some(7), false, calm), Next::Take);
-    assert_eq!(calmed_next(Some(true), Some(7), true, going), Next::Wait, "queued, not confirmed gone");
-    assert_eq!(calmed_next(Some(false), Some(7), true, going), Next::Forget, "confirmed gone");
-    assert_eq!(calmed_next(None, None, false, going), Next::Wait, "unread while going: kept, his place too");
-    assert_eq!(calmed_next(Some(true), None, false, going), Next::Wait, "model unread while going");
-    assert_eq!(calmed_next(Some(true), Some(7), false, going), Next::Retry, "the queue let him go: taken again");
-    assert_eq!(calmed_next(None, None, false, calm), Next::Wait, "unread: read again");
-    assert_eq!(calmed_next(Some(true), Some(8), false, calm), Next::Forget, "the id is someone else now");
+    assert_eq!(calmed_next(Some(true), Some(7), false, false, calm), Next::Take);
+    assert_eq!(calmed_next(Some(true), Some(7), true, false, going), Next::Wait, "queued, not confirmed gone");
+    assert_eq!(calmed_next(Some(false), Some(7), true, false, going), Next::Forget, "confirmed gone");
+    assert_eq!(calmed_next(None, None, false, false, going), Next::Wait, "unread while going: kept, his place too");
+    assert_eq!(calmed_next(Some(true), None, false, false, going), Next::Wait, "model unread while going");
+    assert_eq!(calmed_next(Some(true), Some(7), false, false, going), Next::Retry, "the queue let him go: taken again");
+    assert_eq!(calmed_next(None, None, false, false, calm), Next::Wait, "unread: read again");
+    assert_eq!(calmed_next(Some(true), Some(8), false, false, calm), Next::Forget, "the id is someone else now");
+    // Claimed by something else since: handed over, never taken, while not queued.
+    assert_eq!(calmed_next(Some(true), Some(7), false, true, calm), Next::HandOver);
+    assert_eq!(calmed_next(Some(true), Some(7), false, true, going), Next::HandOver, "the queue let him go and he's claimed: theirs");
+    assert_eq!(calmed_next(Some(true), Some(7), true, true, going), Next::Wait, "already queued: his removal goes on");
+    assert_eq!(calmed_next(Some(false), Some(7), false, true, calm), Next::Forget);
 }
 
 #[test]
