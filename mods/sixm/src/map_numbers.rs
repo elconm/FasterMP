@@ -15,11 +15,13 @@
 //! its first part stays as it was: a search already running finds the same.
 //! The game keeps pointers to the records and the list, so neither is freed:
 //! a number used before finds its own again, and [`MOST_PICTURES`] bounds them.
-//! They outlive this DLL too (it can be reloaded in the same game), so the
-//! bound is the game process's, not this DLL's: our copy of the list carries
-//! a [`Note`] just before its first entry, with its room and how many
-//! pictures have sprites in it. A DLL loaded later reads it, adds to that copy
-//! and counts on from there, rather than making a copy and a count of its own.
+//! They outlive this DLL too (it can be reloaded in the same game), and so do
+//! the pictures in the game's store, so the bound is the game process's, not
+//! this DLL's: our copy of the list carries a [`Note`] just before its first
+//! entry, with its room and how many pictures were charged. A picture is
+//! charged before it goes into the store, and the charge stays whatever
+//! happens next (no sprite yet, a refusal, the DLL unloaded). A DLL loaded
+//! later reads the note, adds to that copy and counts on from there.
 //!
 //! A map with every postal on it is unreadable from far out, so fewer show
 //! the further it is zoomed out ([`ranks`], [`crate::map_zoom`]).
@@ -458,8 +460,9 @@ fn checks(base: usize) -> Result<(), String> {
 static LIST: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
 /// What our copy of the list carries in the 16 bytes just before its first
-/// entry: a mark, its room, and how many pictures have sprites in it, in this
-/// game process (every load of this DLL together).
+/// entry: a mark, its room, and how many pictures were charged in this game
+/// process (every load of this DLL together), each before it went into the
+/// game's store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Note {
     room: u32,
@@ -491,19 +494,69 @@ fn note_at(at: usize) -> Option<Note> {
     Note::read(&b)
 }
 
-/// How many pictures have sprites in the game process so far: the note on
-/// the list the game uses now, or none if it uses its own.
-fn pictures_in_process() -> usize {
-    let at = LIST.lock().unwrap_or_else(|e| e.into_inner()).map(|(at, _)| at).or_else(|| {
-        let base = crate::pool::title()?;
-        let mut head = [0u8; 8];
-        crate::pool::copy(base + TABLE, &mut head).then(|| u64::from_le_bytes(head) as usize)
-    });
-    at.and_then(note_at).map_or(0, |n| n.pictures as usize)
+/// Makes sure the game uses our copy of its list, with a note: the one this
+/// load made, one an earlier load made (adopted, with its count), or a new
+/// copy made now with room for `more` entries. The count carries over to a
+/// new copy. The game is given the copy with the same entries, so nothing it
+/// finds changes. Returns where it is, its room, and the table as it was read.
+fn our_list(base: usize, more: usize) -> Result<(usize, usize, Vec<u8>), String> {
+    let (at, table) = read_table(base)?;
+    let had = table.len() / ENTRY;
+    let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+    if let (None, Some(note)) = (*list, note_at(at)) {
+        *list = Some((at, note.room as usize));
+    }
+    if let Some((ours, room)) = *list
+        && ours == at
+        && had + more <= room
+    {
+        return Ok((ours, room, table));
+    }
+    let carried = note_at(at).or_else(|| list.and_then(|(ours, _)| note_at(ours))).map_or(0, |n| n.pictures);
+    let room = (had + more).max(had + MOST_PICTURES * 2);
+    let (entries, _) = table.as_chunks::<ENTRY>();
+    // The note first, then the list: the game is given the list.
+    let note = Note { room: room as u32, pictures: carried }.entry();
+    let mut copy: Vec<Entry> = std::iter::once(note).chain(entries.iter().map(|e| Entry(*e))).collect();
+    copy.resize(room + 1, Entry([0; ENTRY]));
+    let copy = Vec::leak(copy).as_mut_ptr() as usize + ENTRY;
+    publish(base, copy, had)?;
+    *list = Some((copy, room));
+    Ok((copy, room, table))
 }
 
-/// Whether `pending` more pictures fit the game process's bound, `used` having
-/// sprites already.
+/// Points the game at the list at `to` with `count` entries: the place and the
+/// count at once, every other thread stopped.
+fn publish(base: usize, to: usize, count: usize) -> Result<(), String> {
+    let mut head = [0u8; 10];
+    head[..8].copy_from_slice(&(to as u64).to_le_bytes());
+    head[8..].copy_from_slice(&(count as u16).to_le_bytes());
+    crate::pool::patch(base + TABLE, &head);
+    let mut now = [0u8; 10];
+    if !crate::pool::copy(base + TABLE, &mut now) || now != head {
+        return Err("the sprite list could not be changed".into());
+    }
+    Ok(())
+}
+
+/// Charges one picture to the game process's bound, before it goes into the
+/// game's store. The charge is kept whatever happens to the picture after.
+fn charge_picture() -> Result<(), String> {
+    let base = crate::pool::title().ok_or("no title")?;
+    checks(base)?;
+    let (at, room, _) = our_list(base, 0)?;
+    let charged = note_at(at).map_or(0, |n| n.pictures);
+    if !pictures_fit(charged as usize, 0) {
+        return Err(format!("{MOST_PICTURES} different numbers were drawn in this game already"));
+    }
+    let note = Note { room: room as u32, pictures: charged + 1 }.entry();
+    // SAFETY: the 16 bytes before our copy are its note, ours since it was made.
+    unsafe { ((at - ENTRY) as *mut Entry).write(note) };
+    Ok(())
+}
+
+/// Whether `pending` more pictures fit the game process's bound, `used`
+/// charged already.
 fn pictures_fit(used: usize, pending: usize) -> bool {
     used + pending < MOST_PICTURES
 }
@@ -515,8 +568,10 @@ fn add_sprites(pictures: &[(u64, u32)]) -> Result<Vec<u32>, String> {
     }
     let base = crate::pool::title().ok_or("no title")?;
     checks(base)?;
-    let (at, table) = read_table(base)?;
-    let (had, more) = (table.len() / ENTRY, pictures.len() * 2);
+    let more = pictures.len() * 2;
+    // Our copy, with room: the pictures were charged to its note already.
+    let (to, _, table) = our_list(base, more)?;
+    let had = table.len() / ENTRY;
     let first = first_hash(&table, more)?;
     let model = read_record(&table, MODEL)?;
     let model_second = read_record(&table, u32_at(&model.0, SECOND_AT))?;
@@ -528,53 +583,15 @@ fn add_sprites(pictures: &[(u64, u32)]) -> Result<Vec<u32>, String> {
         records.push(with_picture(model_second, key, texture, after));
     }
     let records: &'static [Record] = Vec::leak(records);
-    let new = records.iter().enumerate().map(|(i, r)| {
+    for (i, r) in records.iter().enumerate() {
         let mut e = Entry([0; ENTRY]);
         e.0[..4].copy_from_slice(&(first + i as u32).to_le_bytes());
         e.0[8..].copy_from_slice(&(std::ptr::from_ref(r) as u64).to_le_bytes());
-        e
-    });
-    let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
-    // A copy an earlier load of this DLL made, which the game still uses: ours
-    // to add to, with its count.
-    if let (None, Some(note)) = (*list, note_at(at)) {
-        *list = Some((at, note.room as usize));
+        // SAFETY: our own copy has the room (our_list), and nothing reads past
+        // its count until it is published below.
+        unsafe { (to as *mut Entry).add(had + i).write(e) };
     }
-    // The count so far, carried over even if a new copy has to be made.
-    let before = note_at(at).or_else(|| list.and_then(|(ours, _)| note_at(ours))).map_or(0, |n| n.pictures);
-    let to = match *list {
-        Some((ours, room)) if ours == at && had + more <= room => {
-            for (i, e) in new.enumerate() {
-                // SAFETY: our own copy has the room, and nothing reads past its count yet.
-                unsafe { (ours as *mut Entry).add(had + i).write(e) };
-            }
-            ours
-        }
-        _ => {
-            let room = (had + more).max(had + MOST_PICTURES * 2);
-            let (entries, _) = table.as_chunks::<ENTRY>();
-            // The note first, then the list: the game is given the list.
-            let note = Note { room: room as u32, pictures: 0 }.entry();
-            let mut copy: Vec<Entry> = std::iter::once(note).chain(entries.iter().map(|e| Entry(*e))).chain(new).collect();
-            copy.resize(room + 1, Entry([0; ENTRY]));
-            let copy = Vec::leak(copy).as_mut_ptr() as usize + ENTRY;
-            *list = Some((copy, room));
-            copy
-        }
-    };
-    let room = list.map_or(0, |(_, r)| r) as u32;
-    let note = Note { room, pictures: before + pictures.len() as u32 }.entry();
-    // SAFETY: the 16 bytes before our copy are its note, ours since it was made.
-    unsafe { ((to - ENTRY) as *mut Entry).write(note) };
-    // The place and the count at once, every other thread stopped.
-    let mut head = [0u8; 10];
-    head[..8].copy_from_slice(&(to as u64).to_le_bytes());
-    head[8..].copy_from_slice(&((had + more) as u16).to_le_bytes());
-    crate::pool::patch(base + TABLE, &head);
-    let mut now = [0u8; 10];
-    if !crate::pool::copy(base + TABLE, &mut now) || now != head {
-        return Err("the sprite list could not be changed".into());
-    }
+    publish(base, to, had + more)?;
     Ok((0..pictures.len() as u32).map(|i| first + i * 2).collect())
 }
 
@@ -673,6 +690,9 @@ pub(crate) struct Numbers {
     /// Pictures that have no sprite yet, and the sprites, by their text.
     pictures: HashMap<String, (u64, u32)>,
     sprites: HashMap<String, u32>,
+    /// A number charged whose picture the store refused as too early: not
+    /// charged again when it is tried again.
+    charged: Option<String>,
     /// Why no more pictures are made in this session.
     off: Option<String>,
     zoom: Option<Result<(), String>>,
@@ -796,14 +816,20 @@ impl Numbers {
                 if made && now.elapsed() >= A_FRAME {
                     return "pictures";
                 }
-                // One bound for the game process: what earlier loads of this
-                // DLL left in the list counts too.
-                if !pictures_fit(pictures_in_process(), self.pictures.len()) {
-                    self.give_up(
-                        m,
-                        format!("{MOST_PICTURES} different numbers were drawn already"),
-                    );
-                    break;
+                // Too early: the game has not built its picture store. Nothing
+                // is charged for waiting.
+                if !crate::game_picture::store_built() {
+                    self.wait = Some(now + RETRY);
+                    return "pictures";
+                }
+                // Charged to the game process's bound before it goes in, and
+                // kept whatever happens after.
+                if self.charged.as_deref() != Some(text.as_str()) {
+                    if let Err(e) = charge_picture() {
+                        self.give_up(m, e);
+                        break;
+                    }
+                    self.charged = Some(text.clone());
                 }
                 match picture(&mut self.digits, text) {
                     Ok(p) => {
@@ -954,8 +980,9 @@ mod tests {
     #[test]
     fn one_bound_for_the_process() {
         assert!(pictures_fit(0, 1));
-        assert!(pictures_fit(1353, 1353), "a second load after one list: room left");
-        assert!(!pictures_fit(MOST_PICTURES - 10, 10), "earlier loads used it: refused");
+        assert!(pictures_fit(1353, 0), "a second load after one list: room left");
+        assert!(!pictures_fit(MOST_PICTURES, 0), "earlier loads charged it all: refused");
+        assert!(pictures_fit(MOST_PICTURES - 1, 0), "one left");
         assert!(!pictures_fit(MOST_PICTURES, 0));
     }
 
