@@ -703,8 +703,9 @@ pub fn puppets_can_hurt(m: &Mod, ped: Guid, can: bool) -> bool {
 
 /// Ends `ped`'s tasks the ordinary way (`CLEAR_PED_TASKS(ped, false, 0)`):
 /// what it is doing winds down, unlike [`stop`].
-pub fn end_tasks(m: &Mod, ped: Guid) {
-    m.call(n::CLEAR_PED_TASKS, &Args::new().guid(ped).bool(false).int(0));
+/// Ends a ped's tasks the ordinary way. `None` when the game refused the call.
+pub fn end_tasks(m: &Mod, ped: Guid) -> Option<()> {
+    m.call(n::CLEAR_PED_TASKS, &Args::new().guid(ped).bool(false).int(0)).map(|_| ())
 }
 
 pub fn stop(m: &Mod, ped: Guid) -> Option<()> {
